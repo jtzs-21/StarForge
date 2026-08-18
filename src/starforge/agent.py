@@ -19,7 +19,10 @@ def search_web(query: str) -> str:
 @tool
 def read_webpage(url: str) -> str:
     """下载并提取网页正文内容。"""
-    return fetch_text(url)
+    try:
+        return fetch_text(url)
+    except Exception as exc:
+        return f"抓取失败（{exc}）。这个来源可能无法访问，请换一个来源或基于已有资料继续。"
 
 
 def build_research_agent():

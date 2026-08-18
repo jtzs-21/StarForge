@@ -1,6 +1,7 @@
 from langchain_core.tools import tool
 from langchain_deepseek import ChatDeepSeek
 from langchain.agents import create_agent
+import httpx
 
 
 from starforge.config import settings
@@ -30,11 +31,16 @@ def build_research_agent():
         model=settings.deepseek_model,
         api_key=settings.deepseek_api_key,
         temperature=0.3,
+        http_client=httpx.Client(trust_env=False),  # DeepSeek 国内可达，绕过系统代理
     )
     return create_agent(
         model=model,
         tools=[search_web, read_webpage],
         system_prompt="你是 StarForge 太空研究专家。用户会给出一个太空/天文主题，"
-        "请用搜索和阅读工具收集资料，最后用 Markdown 写一份结构化研究报告"
-        "（含总览和分节）。引用来源链接。",
+        "请用搜索和阅读工具收集资料，最后你必须输出一段纯 JSON（不要用 Markdown "
+        "代码块包裹），结构如下：\n"
+        '{"topic": "主题", "summary": "150字总览", '
+        '"sections": [{"heading": "章节标题", "content": "正文", '
+        '"sources": ["来源url"]}], "sources": ["所有来源url"]}',
+
     )

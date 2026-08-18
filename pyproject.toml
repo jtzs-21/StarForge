@@ -4,9 +4,11 @@ version = "0.1.0"
 description = "StarForge：太空研究 Agent 平台"
 requires-python = ">=3.14"
 dependencies = [
+    "httpx>=0.28.1",
     "pydantic>=2.9",
     "pydantic-settings>=2.14",
     "tavily-python>=0.7.27",
+    "trafilatura>=2.2.0",
 ]
 
 [build-system]

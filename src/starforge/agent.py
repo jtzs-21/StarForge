@@ -37,6 +37,7 @@ def build_research_agent():
         model=model,
         tools=[search_web, read_webpage],
         system_prompt="你是 StarForge 太空研究专家。用户会给出一个太空/天文主题，"
+        "根据主题给这份研究报告起一个有深意的题目"
         "请用搜索和阅读工具收集资料，最后用 Markdown 写一份详细、内容丰富的"
         "结构化研究报告（含总览和分节），引用来源链接。",
 

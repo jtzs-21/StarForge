@@ -14,6 +14,11 @@ def fetch_text(url: str, timeout: float = 15.0) -> str:
     resp = httpx.get(
         url,
         timeout=timeout,
+        #Mozilla/5.0：历史遗留。几乎所有浏览器都自称 Mozilla——因为早年只有 Mozilla 能看复杂网页，服务器只放行 Mozilla，后来所有浏览器为了不被拦都这么自称
+        #Windows NT 10.0; Win64; x64：操作系统：Windows 10/11，64 位
+        #AppleWebKit/537.36：渲染引擎：AppleWebKit（Chrome 的内核源于它）
+        #KHTML, like Gecko：更早的历史：WebKit 源于 KHTML，又故意学 Gecko（Firefox 内核）——全是兼容性历史包袱
+        #Chrome/126.0.0.0 Safari/537.36：具体的浏览器：Chrome 版本 126
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",

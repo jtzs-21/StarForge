@@ -6,6 +6,10 @@ from langchain.agents import create_agent
 from langchain_core.tools import tool
 from langchain_deepseek import ChatDeepSeek
 from langgraph.graph import END, START, StateGraph
+import operator
+from typing import Annotated
+from langgraph.checkpoint.memory import InMemorySaver
+
 
 from starforge.config import settings
 from starforge.tools.search import TavilyProvider
@@ -15,10 +19,10 @@ class AgentState(TypedDict):
     request: str
     next: str
     answer: str
-    review_pass: bool       # 评审是否通过
-    review_comment: str     # 评审意见
-    retry_count: int        # 返修次数
-
+    review_pass: bool        # 评审是否通过
+    review_comment: str      # 评审意见
+    retry_count: int         # 返修次数
+    conversation: Annotated[list[str], operator.add]   # 追加式对话历史
 
 
 def _build_llm() -> ChatDeepSeek:
@@ -65,15 +69,20 @@ researcher_agent = build_researcher()   # 模块级构建一次，Agent 对象�
 
 def researcher_node(state: AgentState) -> dict:
     """研究员专家：调研究 Agent 干活（它会自己决定搜索）。"""
+    history = "\n".join(state.get("conversation", []))
     result = researcher_agent.invoke(
-        {"messages": [{"role": "user", "content": state["request"]}]}
+        {"messages": [
+            {"role": "system", "content": "以下是之前的研究对话，如果用户提到'继续/之前/上面'，结合历史回答：\n" + history},
+            {"role": "user", "content": state["request"]},
+        ]}
     )
     answer = ""
     for msg in reversed(result["messages"]):
         if msg.type == "ai" and msg.content:
             answer = msg.content
             break
-    return {"answer": answer}
+    return {"answer": answer, "conversation": [f"助手：{answer[:200]}"]}
+
 
 
 # ========== 闲聊专家：无工具 ==========
@@ -81,7 +90,8 @@ def researcher_node(state: AgentState) -> dict:
 def chatbot_node(state: AgentState) -> dict:
     llm = _build_llm()
     resp = llm.invoke(f"你是友好的太空闲聊助手。请轻松地回答：{state['request']}")
-    return {"answer": resp.content.strip()}
+    return {"answer": resp.content.strip(), "conversation": [f"助手：{resp.content.strip()[:200]}"]}
+
 
 
 def reviewer_node(state: AgentState) -> dict:
@@ -122,7 +132,8 @@ def supervisor_node(state: AgentState) -> dict:
     )
     resp = llm.invoke(prompt)
     data = json.loads(_extract_json(resp.content))
-    return {"next": data["next"]}
+    return {"next": data["next"], "conversation": [f"用户：{state['request']}"]}
+
 
 
 def route_after_supervisor(state: AgentState) -> str:
@@ -150,19 +161,20 @@ def build_multiagent():
         {"researcher": "researcher", END: END}
     )
     graph.add_edge("chatbot", END)
-    return graph.compile()
+    return graph.compile(checkpointer=InMemorySaver())
 
 
 
 if __name__ == "__main__":
     app = build_multiagent()
-    for request in ["木星大红斑是什么", "今天天气怎么样"]:
-        print(f"\n请求：{request}")
-        result = app.invoke({"request": request, "retry_count": 0})
-        print(f"总指挥路由到：{result['next']}")
-        if result.get("review_pass") is not None:
-            print(f"评审：{'通过' if result['review_pass'] else '未通过'} - {result.get('review_comment', '')[:50]}")
-            print(f"返修次数：{result['retry_count']}")
-        else:
-            print(f"回答：{result['answer'][:100]}")
+    config = {"configurable": {"thread_id": "multi-1"}}   # 同一线程 = 同一段对话
+    q1 = "木星大红斑是什么"
+    print(f"第一问：{q1}")
+    r1 = app.invoke({"request": q1, "retry_count": 0}, config=config)
+    print(f"路由：{r1['next']} | 回答前80字：{r1['answer'][:80]}")
+    q2 = "刚才说的那个风暴，它有多深？"
+    print(f"\n第二问：{q2}（考验记忆）")
+    r2 = app.invoke({"request": q2, "retry_count": 0}, config=config)
+    print(f"路由：{r2['next']} | 回答前150字：{r2['answer'][:150]}")
+
 

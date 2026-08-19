@@ -1,0 +1,168 @@
+import json
+from typing import TypedDict
+
+import httpx
+from langchain.agents import create_agent
+from langchain_core.tools import tool
+from langchain_deepseek import ChatDeepSeek
+from langgraph.graph import END, START, StateGraph
+
+from starforge.config import settings
+from starforge.tools.search import TavilyProvider
+
+
+class AgentState(TypedDict):
+    request: str
+    next: str
+    answer: str
+    review_pass: bool       # 评审是否通过
+    review_comment: str     # 评审意见
+    retry_count: int        # 返修次数
+
+
+
+def _build_llm() -> ChatDeepSeek:
+    return ChatDeepSeek(
+        model=settings.deepseek_model,
+        api_key=settings.deepseek_api_key,
+        temperature=0.3,
+        http_client=httpx.Client(trust_env=False),
+    )
+
+
+def _extract_json(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("```", 2)[1]
+        if text.startswith("json"):
+            text = text[4:]
+    return text.strip()
+
+
+# ========== 研究员专家：完整的 Agent（有搜索工具）==========
+
+@tool
+def search_web(query: str) -> str:
+    """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。"""
+    provider = TavilyProvider(settings.tavily_api_key)
+    results = provider.search(query)
+    return "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
+
+
+def build_researcher():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[search_web],
+        system_prompt="你是 StarForge 太空研究员专家。用户会提出太空/天文问题，"
+        "请用搜索工具收集真实资料后，给出有依据、内容丰富的回答，并附来源。"
+        "判断当前搜索到的资料够不够全面，若不够全面可以再次搜索，直到你认为可以完整回答用户问题为止",
+    )
+
+
+researcher_agent = build_researcher()   # 模块级构建一次，Agent 对象可复用
+
+
+def researcher_node(state: AgentState) -> dict:
+    """研究员专家：调研究 Agent 干活（它会自己决定搜索）。"""
+    result = researcher_agent.invoke(
+        {"messages": [{"role": "user", "content": state["request"]}]}
+    )
+    answer = ""
+    for msg in reversed(result["messages"]):
+        if msg.type == "ai" and msg.content:
+            answer = msg.content
+            break
+    return {"answer": answer}
+
+
+# ========== 闲聊专家：无工具 ==========
+
+def chatbot_node(state: AgentState) -> dict:
+    llm = _build_llm()
+    resp = llm.invoke(f"你是友好的太空闲聊助手。请轻松地回答：{state['request']}")
+    return {"answer": resp.content.strip()}
+
+
+def reviewer_node(state: AgentState) -> dict:
+    """评审专家：检查研究回答质量。"""
+    llm = _build_llm()
+    prompt = (
+        "你是评审专家。检查研究回答：内容是否充分、是否有依据和来源。\n"
+        f"回答：{state['answer'][:2000]}\n"
+        '只输出 JSON：{"pass": true 或 false, "comment": "简短评审意见"}'
+    )
+    resp = llm.invoke(prompt)
+    data = json.loads(_extract_json(resp.content))
+    return {
+        "review_pass": data["pass"],
+        "review_comment": data["comment"],
+        "retry_count": state["retry_count"] + 1,
+    }
+
+
+def route_after_review(state: AgentState) -> str:
+    """评审裁判：不通过且没超 3 次 → 回研究员返修；否则结束。"""
+    if not state["review_pass"] and state["retry_count"] < 3:
+        return "researcher"
+    return END
+
+
+
+# ========== 总指挥 ==========
+
+def supervisor_node(state: AgentState) -> dict:
+    llm = _build_llm()
+    prompt = (
+        "你是总指挥。判断用户请求的类型：\n"
+        "- 想了解太空/天文知识、要一份研究 → research\n"
+        "- 日常闲聊 → chat\n"
+        f"用户请求：{state['request']}\n"
+        '只输出 JSON：{"next": "research"} 或 {"next": "chat"}'
+    )
+    resp = llm.invoke(prompt)
+    data = json.loads(_extract_json(resp.content))
+    return {"next": data["next"]}
+
+
+def route_after_supervisor(state: AgentState) -> str:
+    if state["next"] == "research":
+        return "researcher"
+    return "chatbot"
+
+
+def build_multiagent():
+    graph = StateGraph(AgentState)
+    graph.add_node("supervisor", supervisor_node)
+    graph.add_node("researcher", researcher_node)
+    graph.add_node("chatbot", chatbot_node)
+    graph.add_node("reviewer", reviewer_node)
+    graph.add_edge(START, "supervisor")
+    graph.add_conditional_edges(
+        "supervisor",
+        route_after_supervisor,
+        {"researcher": "researcher", "chatbot": "chatbot"},
+    )
+    graph.add_edge("researcher", "reviewer")
+    graph.add_conditional_edges(
+        "reviewer", 
+        route_after_review, 
+        {"researcher": "researcher", END: END}
+    )
+    graph.add_edge("chatbot", END)
+    return graph.compile()
+
+
+
+if __name__ == "__main__":
+    app = build_multiagent()
+    for request in ["木星大红斑是什么", "今天天气怎么样"]:
+        print(f"\n请求：{request}")
+        result = app.invoke({"request": request, "retry_count": 0})
+        print(f"总指挥路由到：{result['next']}")
+        if result.get("review_pass") is not None:
+            print(f"评审：{'通过' if result['review_pass'] else '未通过'} - {result.get('review_comment', '')[:50]}")
+            print(f"返修次数：{result['retry_count']}")
+        else:
+            print(f"回答：{result['answer'][:100]}")
+

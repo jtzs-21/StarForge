@@ -4,6 +4,7 @@ from typing import TypedDict
 import httpx
 from langchain_deepseek import ChatDeepSeek
 from langgraph.graph import END, START, StateGraph
+from langgraph.checkpoint.memory import InMemorySaver
 
 from starforge.config import settings
 from starforge.tools.search import TavilyProvider
@@ -15,6 +16,7 @@ class ResearchState(TypedDict):
     search_results: list[str]
     notes: list[str]
     report: str
+    retry_count: int  #搜索次数
 
 
 def _build_llm() -> ChatDeepSeek:
@@ -56,7 +58,15 @@ def search_node(state: ResearchState) -> dict:
     for q in state["plan"]:
         for r in provider.search(q, max_results=3):
             results.append(f"- [{r.title}]({r.url})\n{r.content}")
-    return {"search_results": results}
+    return {"search_results": results, "retry_count": state["retry_count"] + 1}
+
+
+def route_after_search(state: ResearchState) -> str:
+    """质检员：搜索没结果且还没重试过 → 回去重搜；否则继续总结。"""
+    if not state["search_results"] and state["retry_count"] < 2:
+        return "search"
+    return "summarize"
+
 
 
 def summarize_node(state: ResearchState) -> dict:
@@ -91,18 +101,27 @@ def build_graph():
     graph.add_node("synthesize", synthesize_node)
     graph.add_edge(START, "plan")
     graph.add_edge("plan", "search")
-    graph.add_edge("search", "summarize")
+    graph.add_conditional_edges(
+        "search", 
+        route_after_search, 
+        {"search": "search", "summarize": "summarize"}
+    )
+
     graph.add_edge("summarize", "synthesize")
     graph.add_edge("synthesize", END)
-    return graph.compile()
+    memory = InMemorySaver()
+    return graph.compile(checkpointer=memory)
+
 
 
 if __name__ == "__main__":
     app = build_graph()
-    result = app.invoke({"topic": "木星大红斑"})
-    print("研究计划：")
-    for q in result["plan"]:
-        print("-", q)
-    print(f"\n搜索到 {len(result['search_results'])} 条资料")
-    print(f"提炼出 {len(result['notes'])} 条要点")
-    print(f"\n===== 最终报告 =====\n{result['report'][:600]}")
+    config = {"configurable": {"thread_id": "research-1"}}  # 给这局起个档案编号
+    result = app.invoke({"topic": "木星大红斑", "retry_count": 0}, config=config)
+    print(f"\n===== 最终报告（前 300 字）=====\n{result['report'][:300]}")
+    state = app.get_state(config)                            # 查档案
+    print("\n===== 存档状态（记忆）=====")
+    print("存档字段:", list(state.values.keys()))
+    print("plan 有", len(state.values["plan"]), "个子问题")
+    print("notes 有", len(state.values["notes"]), "条要点")
+

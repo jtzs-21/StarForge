@@ -12,6 +12,11 @@ class Settings(BaseSettings):
     tavily_api_key: str = ""
     max_queries: int = 5
     log_level: str = "INFO"
+    embedding_api_key: str = ""
+    embedding_base_url: str = ""
+    embedding_model: str = ""
+    milvus_uri: str = "http://localhost:19530"
+
 
 
 settings = Settings()

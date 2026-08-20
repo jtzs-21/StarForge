@@ -13,6 +13,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from starforge.config import settings
 from starforge.tools.search import TavilyProvider
+from starforge.memory import save_research, search_research
 
 
 class AgentState(TypedDict):
@@ -68,11 +69,25 @@ researcher_agent = build_researcher()   # 模块级构建一次，Agent 对象�
 
 
 def researcher_node(state: AgentState) -> dict:
-    """研究员专家：调研究 Agent 干活（它会自己决定搜索）。"""
+    """研究员专家：先查长期记忆（命中引用），再研究，研究完存结论。"""
     history = "\n".join(state.get("conversation", []))
+
+    # ① 查长期记忆：以前研究过相关主题吗？
+    memories = search_research(state["request"])
+    memory_text = "\n".join(
+        f"- {m['entity'].get('text', '')}" for m in memories
+    ) if memories else "（无相关记忆）"
+
+    # ② 研究：把记忆作为背景 + 时效性提醒 一起给模型
     result = researcher_agent.invoke(
         {"messages": [
-            {"role": "system", "content": "以下是之前的研究对话，如果用户提到'继续/之前/上面'，结合历史回答：\n" + history},
+            {"role": "system", "content": (
+                "以下是长期记忆中的研究结论（历史背景）：\n"
+                f"{memory_text}\n"
+                "注意：如果用户问的是最新动态（含'最新/2026/最近'等时效词），"
+                "必须用搜索工具获取最新信息，不能只依赖记忆。\n"
+                "另外参考之前的研究对话：\n" + history
+            )},
             {"role": "user", "content": state["request"]},
         ]}
     )
@@ -81,7 +96,12 @@ def researcher_node(state: AgentState) -> dict:
         if msg.type == "ai" and msg.content:
             answer = msg.content
             break
+
+    # ③ 存结论到长期记忆
+    save_research(state["request"][:50], answer[:200])
+
     return {"answer": answer, "conversation": [f"助手：{answer[:200]}"]}
+
 
 
 

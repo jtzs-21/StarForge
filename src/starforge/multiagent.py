@@ -15,6 +15,7 @@ from starforge.config import settings
 from starforge.tools.search import TavilyProvider
 from starforge.memory import save_research, search_research
 from starforge.astronomy import plan_observation
+from starforge.nasa import apod, neo_browse
 
 
 class AgentState(TypedDict):
@@ -138,6 +139,47 @@ def observer_node(state: AgentState) -> dict:
     return {"answer": answer, "conversation": [f"助手：{answer[:200]}"]}
 
 
+# ========== 数据研究员专家：调 NASA 数据 + 搜索 ==========
+
+@tool
+def nasa_apod(date: str = "") -> str:
+    """获取 NASA 每日天文图片（APOD）的标题、说明和链接。"""
+    return apod(date)
+
+
+@tool
+def nasa_neo(limit: int = 5) -> str:
+    """获取近地天体（小行星）的结构化数据：名称、直径、是否危险。"""
+    return neo_browse(limit)
+
+
+def build_data_researcher():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[nasa_apod, nasa_neo, search_web],   # NASA 数据 + 搜索背景
+        system_prompt="你是 StarForge 航天数据研究员。用户想要权威航天数据（如每日天文图、"
+        "小行星、近地天体）时，用 NASA 工具获取结构化数据，必要时用搜索补充背景。",
+    )
+
+
+data_researcher_agent = build_data_researcher()
+
+
+def data_researcher_node(state: AgentState) -> dict:
+    """数据研究员专家：调数据研究员 Agent（自主决定用 NASA 工具还是搜索）。"""
+    result = data_researcher_agent.invoke(
+        {"messages": [{"role": "user", "content": state["request"]}]}
+    )
+    answer = ""
+    for msg in reversed(result["messages"]):
+        if msg.type == "ai" and msg.content:
+            answer = msg.content
+            break
+    return {"answer": answer, "conversation": [f"助手：{answer[:200]}"]}
+
+
+
 # ========== 闲聊专家：无工具 ==========
 
 def chatbot_node(state: AgentState) -> dict:
@@ -179,11 +221,13 @@ def supervisor_node(state: AgentState) -> dict:
     prompt = (
         "你是总指挥。判断用户请求的类型：\n"
         "- 想了解太空/天文知识、要一份研究 → research\n"
-        "- 问观测（'今晚看什么/几点看/在哪看某天体'）→ observe\n"
+        "- 问观测（'今晚看什么/几点看'）→ observe\n"
+        "- 要航天数据（'NASA/小行星/每日天文图/近地天体'）→ data\n"
         "- 日常闲聊 → chat\n"
         f"用户请求：{state['request']}\n"
-        '只输出 JSON：{"next": "research"} 或 {"next": "observe"} 或 {"next": "chat"}'
+        '只输出 JSON：{"next": "research"} 或 {"next": "observe"} 或 {"next": "data"} 或 {"next": "chat"}'
     )
+
 
     resp = llm.invoke(prompt)
     data = json.loads(_extract_json(resp.content))
@@ -196,7 +240,10 @@ def route_after_supervisor(state: AgentState) -> str:
         return "researcher"
     if state["next"] == "observe":
         return "observer"
+    if state["next"] == "data":
+        return "data_researcher"
     return "chatbot"
+
 
 
 
@@ -206,12 +253,14 @@ def build_multiagent():
     graph.add_node("researcher", researcher_node)
     graph.add_node("chatbot", chatbot_node)
     graph.add_node("observer", observer_node)
+    graph.add_node("data_researcher", data_researcher_node)
     graph.add_node("reviewer", reviewer_node)
     graph.add_edge(START, "supervisor")
     graph.add_conditional_edges(
         "supervisor",
         route_after_supervisor,
-        {"researcher": "researcher", "observer": "observer", "chatbot": "chatbot"},
+        {"researcher": "researcher", "observer": "observer",
+         "data_researcher": "data_researcher", "chatbot": "chatbot"},
     )
     graph.add_edge("researcher", "reviewer")
     graph.add_conditional_edges(
@@ -220,6 +269,7 @@ def build_multiagent():
         {"researcher": "researcher", END: END}
     )
     graph.add_edge("observer", END)
+    graph.add_edge("data_researcher", END)
     graph.add_edge("chatbot", END)
     return graph.compile(checkpointer=InMemorySaver())
 

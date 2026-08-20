@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     embedding_base_url: str = ""
     embedding_model: str = ""
     milvus_uri: str = "http://localhost:19530"
+    nasa_api_key: str = ""
 
 
 

@@ -22,7 +22,7 @@ def embed(text: str) -> list[float]:
     resp = client.embeddings.create(model=settings.embedding_model, input=text)
     return resp.data[0].embedding
 
-
+ 
 def _client() -> MilvusClient:
     """连接 Milvus，确保专用数据库存在并切换到它。"""
     client = MilvusClient(uri=settings.milvus_uri)

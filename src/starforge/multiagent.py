@@ -14,6 +14,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from starforge.config import settings
 from starforge.tools.search import TavilyProvider
 from starforge.memory import save_research, search_research
+from starforge.astronomy import plan_observation
 
 
 class AgentState(TypedDict):
@@ -103,6 +104,38 @@ def researcher_node(state: AgentState) -> dict:
     return {"answer": answer, "conversation": [f"助手：{answer[:200]}"]}
 
 
+# ========== 观星专家：调 plan_observation 工具 ==========
+
+@tool
+def observe_sky(target: str, location: str = "北京") -> str:
+    """生成观星观测计划：给定天体名（如木星/天狼星）和地点（如上海），返回最佳观测时间和方位。"""
+    return plan_observation(target, location)
+
+
+def build_observer():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[observe_sky],
+        system_prompt="你是 StarForge 观星规划专家。用户会问观测问题（如'今晚看木星'），"
+        "请判断目标天体（木星/火星/天狼星等）和地点，调用观测工具生成观测计划。",
+    )
+
+
+observer_agent = build_observer()
+
+
+def observer_node(state: AgentState) -> dict:
+    """观星专家：调观星 Agent（它会自己提取天体/地点并调工具）。"""
+    result = observer_agent.invoke(
+        {"messages": [{"role": "user", "content": state["request"]}]}
+    )
+    answer = ""
+    for msg in reversed(result["messages"]):
+        if msg.type == "ai" and msg.content:
+            answer = msg.content
+            break
+    return {"answer": answer, "conversation": [f"助手：{answer[:200]}"]}
 
 
 # ========== 闲聊专家：无工具 ==========
@@ -146,10 +179,12 @@ def supervisor_node(state: AgentState) -> dict:
     prompt = (
         "你是总指挥。判断用户请求的类型：\n"
         "- 想了解太空/天文知识、要一份研究 → research\n"
+        "- 问观测（'今晚看什么/几点看/在哪看某天体'）→ observe\n"
         "- 日常闲聊 → chat\n"
         f"用户请求：{state['request']}\n"
-        '只输出 JSON：{"next": "research"} 或 {"next": "chat"}'
+        '只输出 JSON：{"next": "research"} 或 {"next": "observe"} 或 {"next": "chat"}'
     )
+
     resp = llm.invoke(prompt)
     data = json.loads(_extract_json(resp.content))
     return {"next": data["next"], "conversation": [f"用户：{state['request']}"]}
@@ -159,7 +194,10 @@ def supervisor_node(state: AgentState) -> dict:
 def route_after_supervisor(state: AgentState) -> str:
     if state["next"] == "research":
         return "researcher"
+    if state["next"] == "observe":
+        return "observer"
     return "chatbot"
+
 
 
 def build_multiagent():
@@ -167,12 +205,13 @@ def build_multiagent():
     graph.add_node("supervisor", supervisor_node)
     graph.add_node("researcher", researcher_node)
     graph.add_node("chatbot", chatbot_node)
+    graph.add_node("observer", observer_node)
     graph.add_node("reviewer", reviewer_node)
     graph.add_edge(START, "supervisor")
     graph.add_conditional_edges(
         "supervisor",
         route_after_supervisor,
-        {"researcher": "researcher", "chatbot": "chatbot"},
+        {"researcher": "researcher", "observer": "observer", "chatbot": "chatbot"},
     )
     graph.add_edge("researcher", "reviewer")
     graph.add_conditional_edges(
@@ -180,6 +219,7 @@ def build_multiagent():
         route_after_review, 
         {"researcher": "researcher", END: END}
     )
+    graph.add_edge("observer", END)
     graph.add_edge("chatbot", END)
     return graph.compile(checkpointer=InMemorySaver())
 

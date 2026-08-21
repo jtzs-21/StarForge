@@ -45,13 +45,28 @@ def _resolve_body(name: str):
     raise ValueError(f"不认识「{name}」，支持太阳系天体或常见恒星（天狼星/织女星…）")
 
 
+_CITY_FALLBACK = {
+    "北京": (39.9, 116.4),
+    "上海": (31.2, 121.5),
+    "广州": (23.1, 113.3),
+    "深圳": (22.5, 114.1),
+    "成都": (30.6, 104.1),
+    "杭州": (30.3, 120.2),
+    "西安": (34.3, 108.9),
+    "武汉": (30.6, 114.3),
+}
+
+
 def _resolve_location(location: str | tuple) -> tuple[float, float]:
     if isinstance(location, tuple):
         return location
+    if location in _CITY_FALLBACK:
+        return _CITY_FALLBACK[location]   # 预置城市离线可用，不依赖联网
     resp = httpx.get(
         "https://nominatim.openstreetmap.org/search",
         params={"q": location, "format": "json", "limit": 1},
         headers={"User-Agent": "StarForge Observation", "Accept-Language": "zh"},
+        timeout=15,
     )
     resp.raise_for_status()
     data = resp.json()

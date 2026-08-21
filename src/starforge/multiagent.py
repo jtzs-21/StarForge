@@ -139,7 +139,10 @@ def researcher_node(state: AgentState) -> dict:
 @tool
 def observe_sky(target: str, location: str = "北京") -> str:
     """生成观星观测计划：给定天体名（如木星/天狼星）和地点（如上海），返回最佳观测时间和方位。"""
-    return plan_observation(target, location)
+    try:
+        return plan_observation(target, location)
+    except Exception as exc:
+        return f"观测规划失败：{exc}。请确认天体名和地点是否正确。"
 
 
 def build_observer():
@@ -147,8 +150,17 @@ def build_observer():
     return create_agent(
         model=model,
         tools=[observe_sky],
-        system_prompt="你是 StarForge 观星规划专家。用户会问观测问题（如'今晚看木星'），"
-        "请判断目标天体（木星/火星/天狼星等）和地点，调用观测工具生成观测计划。",
+        system_prompt=(
+            "你是 StarForge 观星规划专家。用户会问观测问题（如'今晚看木星'），"
+            "请判断目标天体（木星/火星/天狼星等）和地点，调用观测工具生成观测计划。\n"
+            "然后把它组织成**专业与通俗兼顾**的观测指南，分两部分输出：\n"
+            "## 🔭 专业观测参数\n"
+            "- 保留精确数据：天体名称（含英文）、高度角、方位角，用清晰列表/表格列出\n"
+            "## 🌟 通俗解读\n"
+            "- 把专业参数翻译成人话：方位角→'面朝哪个方向'、高度角→'在天上多高'\n"
+            "- 补充实用提示：什么时候看、怎么找、注意什么\n"
+            "- 语气亲切，像朋友教你观星"
+        ),
     )
 
 

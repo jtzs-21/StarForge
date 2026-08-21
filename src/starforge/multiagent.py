@@ -284,7 +284,8 @@ def memory_postprocess_node(state: AgentState) -> dict:
         "只输出 JSON"
     )
     resp = llm.invoke(prompt)
-    return {"save_type": _extract_json(resp.content)}
+    data = json.loads(_extract_json(resp.content))
+    return {"save_type": data.get("save_type", "skip")}
 
 
 @tool
@@ -339,41 +340,36 @@ memory_updater_agent = build_memory_updater()
 
 
 def memory_creator_node(state: AgentState) -> dict:
-    """记忆创建：调 memory_creator_agent 将完整回答压缩存入记忆。"""
-    data = json.loads(state["save_type"])
-    topic = data.get("topic", state["request"][:30])
+    """记忆创建：调 memory_creator_agent 存入新记忆（topic 由 Agent 自己生成）。"""
     memory_creator_agent.invoke(
         {"messages": [
-            {"role": "user", "content": f"请将以下内容存入记忆库，topic 用「{topic}」：\n\n{state['answer'][:10000]}"},
+            {"role": "user", "content": f"请将以下内容存入记忆库（topic 由你根据内容生成）：\n\n{state['answer'][:10000]}"},
         ]}
     )
-    return {}
+    return {"save_type": ""}  # 清掉 save_type，防止污染最终回答
 
 
 def memory_updater_node(state: AgentState) -> dict:
-    """记忆更新：调 memory_updater_agent 合并新旧记忆并覆盖存入。"""
-    data = json.loads(state["save_type"])
-    topic = data.get("topic", state["request"][:30])
+    """记忆更新：调 memory_updater_agent 合并新旧记忆（topic 由 Agent 自己生成）。"""
     old = search_research(state["request"], limit=1)
     old_text = old[0]["entity"].get("text", "") if old else "无"
     memory_updater_agent.invoke(
         {"messages": [
             {"role": "user", "content": (
                 f"旧记忆：{old_text}\n\n新内容：{state['answer'][:10000]}\n\n"
-                f"请合并后调用 memory_save 存入记忆库，topic 用「{topic}」。"
+                f"请合并后调用 memory_save（topic 由你根据内容生成）。"
             )},
         ]}
     )
-    return {}
+    return {"save_type": ""}  # 清掉 save_type，防止污染最终回答
 
 
 def route_after_memory_postprocess(state: AgentState) -> str:
-    """记忆路由：new→creator, update→updater, skip→END。"""
-    try:
-        data = json.loads(state["save_type"])
-        return {"new": "memory_creator", "update": "memory_updater"}.get(data.get("save_type", "skip"), END)
-    except Exception:
-        return END
+    """记忆路由：返回 new/update 让 path_map 映射到节点，skip→END。"""
+    save_type = state.get("save_type", "skip")
+    if save_type in ("new", "update"):
+        return save_type
+    return END
 
 
 # ========== 总指挥 ==========
@@ -436,7 +432,7 @@ def build_multiagent():
     graph.add_conditional_edges(
         "memory_postprocess",
         route_after_memory_postprocess,
-        {"memory_creator": "memory_creator", "memory_updater": "memory_updater", END: END},
+        {"new": "memory_creator", "update": "memory_updater", END: END},
     )
     graph.add_edge("memory_creator", END)
     graph.add_edge("memory_updater", END)
@@ -453,11 +449,15 @@ def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         stream_mode="messages",
         subgraphs=True,   # 透传 create_agent 子图的流（研究员等）
     ):
+        # 子图路径：含 memory_creator/memory_updater 的是记忆子 Agent，跳过
+        path = event[0] if isinstance(event, tuple) else ()
+        if "memory_creator" in str(path) or "memory_updater" in str(path):
+            continue
         inner = event[1]
         msg, meta = inner[0], inner[1]
         node = meta.get("langgraph_node", "")
-        if node in ("supervisor", "reviewer"):
-            continue  # 跳过路由/评审的内部消息
+        if node in ("supervisor", "reviewer", "memory_postprocess"):
+            continue  # 跳过路由/评审/记忆后处理的内部消息
         if getattr(msg, "type", "") == "tool":
             continue  # 跳过工具结果
         if getattr(msg, "content", ""):

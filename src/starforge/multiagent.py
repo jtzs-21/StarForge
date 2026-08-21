@@ -24,6 +24,7 @@ class AgentState(TypedDict):
     review_comment: str
     retry_count: int
     memory_hits: int
+    save_type: str
     conversation: Annotated[list[str], operator.add]
 
 
@@ -269,16 +270,17 @@ def memory_postprocess_node(state: AgentState) -> dict:
     prompt = (
         "你是记忆管理员。判断以下对话是否值得存入长期记忆。\n"
         f"用户请求：{state['request']}\n"
-        f"助手回答：{state['answer'][:5000]}\n"
+        f"助手回答：{state['answer'][:10000]}\n"
         f"已有相关记忆：{old_text or '无'}\n\n"
         "判断标准：\n"
-        "1. 有长期价值的信息（研究报告/用户偏好/知识/关键词触发）→ 值得存\n"
+        "1. 有长期价值的信息（研究结论/用户偏好/知识/关键词触发）→ 值得存\n"
         "2. 短时效信息（日期/时间相关）、无意义闲聊 → 不存\n\n"
+        "3. 若跟以上标准无关，则自行判断是否应该存"
         "判断类型：\n"
         "- skip：不值得存（闲聊/短时效/无价值）\n"
         "- new：全新话题，无旧记忆\n"
         "- update：已有相关记忆，新内容更详细\n\n"
-        '输出 JSON：{"save_type": "skip/new/update", "content": "待存入的记忆内容（skip时为空）"}'
+        '输出 JSON：{"save_type": "skip/new/update", "topic": "主题名（简短，5-15字）"}'
         "只输出 JSON"
     )
     resp = llm.invoke(prompt)
@@ -286,10 +288,10 @@ def memory_postprocess_node(state: AgentState) -> dict:
 
 
 @tool
-def memory_save(content: str) -> str:
-    """将内容存入长期记忆库。"""
-    save_research("auto", content)
-    return "已存入"
+def memory_save(content: str, topic: str = "auto") -> str:
+    """将内容存入长期记忆库。topic 用于标识记忆主题。"""
+    save_research(topic, content)
+    return f"已存入「{topic}」"
 
 
 @tool
@@ -308,10 +310,10 @@ def build_memory_creator():
         tools=[memory_save],
         system_prompt=(
             "你是记忆创建专家。根据内容类型决定如何处理并存入记忆：\n"
-            "- 研究报告：压缩成摘要（300字左右），保留主要发现、数据和结论\n"
+            "- 研究报告：将全文压缩成摘要（300字左右），保留主要发现、数据和结论\n"
             "- 用户偏好（位置/兴趣/习惯）：直接提取关键信息（一句话）\n"
             "- 其他知识：提取核心要点（1-3句话）\n"
-            "处理完后调用 memory_save 工具存入记忆库。"
+            "处理完后调用 memory_save(content=处理后内容, topic=主题) 工具存入记忆库。"
         ),
     )
 
@@ -327,7 +329,7 @@ def build_memory_updater():
             "- 研究报告：合并摘要，保留旧记忆的重要信息+新内容的补充（300字左右）\n"
             "- 用户偏好：直接替换（新值覆盖旧值）\n"
             "- 其他知识：追加或合并成更完整的版本\n"
-            "合并完后调用 memory_save 工具覆盖存入记忆库。"
+            "合并完后调用 memory_save(content=合并后内容, topic=主题) 工具覆盖存入记忆库。"
         ),
     )
 
@@ -337,13 +339,12 @@ memory_updater_agent = build_memory_updater()
 
 
 def memory_creator_node(state: AgentState) -> dict:
-    """记忆创建：调 memory_creator_agent 压缩内容并存入记忆。"""
+    """记忆创建：调 memory_creator_agent 将完整回答压缩存入记忆。"""
     data = json.loads(state["save_type"])
-    if not data.get("content"):
-        return {}
+    topic = data.get("topic", state["request"][:30])
     memory_creator_agent.invoke(
         {"messages": [
-            {"role": "user", "content": f"请将以下内容存入记忆库：\n\n{data['content']}"},
+            {"role": "user", "content": f"请将以下内容存入记忆库，topic 用「{topic}」：\n\n{state['answer'][:10000]}"},
         ]}
     )
     return {}
@@ -352,15 +353,14 @@ def memory_creator_node(state: AgentState) -> dict:
 def memory_updater_node(state: AgentState) -> dict:
     """记忆更新：调 memory_updater_agent 合并新旧记忆并覆盖存入。"""
     data = json.loads(state["save_type"])
-    if not data.get("content"):
-        return {}
+    topic = data.get("topic", state["request"][:30])
     old = search_research(state["request"], limit=1)
     old_text = old[0]["entity"].get("text", "") if old else "无"
     memory_updater_agent.invoke(
         {"messages": [
             {"role": "user", "content": (
-                f"旧记忆：{old_text}\n\n新内容：{data['content']}\n\n"
-                "请合并后调用 memory_save 存入记忆库。"
+                f"旧记忆：{old_text}\n\n新内容：{state['answer'][:10000]}\n\n"
+                f"请合并后调用 memory_save 存入记忆库，topic 用「{topic}」。"
             )},
         ]}
     )
@@ -371,9 +371,9 @@ def route_after_memory_postprocess(state: AgentState) -> str:
     """记忆路由：new→creator, update→updater, skip→END。"""
     try:
         data = json.loads(state["save_type"])
+        return {"new": "memory_creator", "update": "memory_updater"}.get(data.get("save_type", "skip"), END)
     except Exception:
         return END
-    return {"new": "memory_creator", "update": "memory_updater"}.get(data.get("save_type", "skip"), END)
 
 
 # ========== 总指挥 ==========
@@ -430,9 +430,9 @@ def build_multiagent():
         route_after_review,
         {"researcher": "researcher", "memory_postprocess": "memory_postprocess", END: END}
     )
-    graph.add_edge("observer", END)
-    graph.add_edge("data_researcher", END)
-    graph.add_edge("chatbot", END)
+    graph.add_edge("observer", "memory_postprocess")
+    graph.add_edge("data_researcher", "memory_postprocess")
+    graph.add_edge("chatbot", "memory_postprocess")
     graph.add_conditional_edges(
         "memory_postprocess",
         route_after_memory_postprocess,

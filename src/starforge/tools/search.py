@@ -34,6 +34,8 @@ class TavilyProvider(SearchProvider):
 
 
 class StubProvider(SearchProvider):
+    """测试用：返回固定结果，不联网。"""
+
     def __init__(self, results: list[SearchResult]):
         self._results = results
 

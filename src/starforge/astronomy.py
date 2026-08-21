@@ -4,11 +4,12 @@ import httpx
 from skyfield.api import load, wgs84
 from skyfield.starlib import Star
 
-_ts = load.timescale()
-_eph = load('de421.bsp')
-_earth = _eph['earth']
+from starforge.config import settings
 
-# 太阳系天体（行星走历表）
+_ts = load.timescale()
+_eph = load("de421.bsp")
+_earth = _eph["earth"]
+
 _ALIASES = {
     "木星": "jupiter barycenter",
     "火星": "mars barycenter",
@@ -18,7 +19,6 @@ _ALIASES = {
     "太阳": "sun",
 }
 
-# 常见恒星（太阳系外，RA 赤经/Dec 赤纬固定）
 _STARS = {
     "天狼星": Star(ra_hours=6.75, dec_degrees=-16.72),
     "织女星": Star(ra_hours=18.62, dec_degrees=38.78),
@@ -36,7 +36,6 @@ def _az_text(az: float) -> str:
 
 
 def _resolve_body(name: str):
-    """解析天体：太阳系天体走历表，恒星走星表，英文名也支持。"""
     if name in _ALIASES:
         return _eph[_ALIASES[name]]
     if name in _STARS:
@@ -47,7 +46,6 @@ def _resolve_body(name: str):
 
 
 def _resolve_location(location: str | tuple) -> tuple[float, float]:
-    """位置：tuple=(lat,lon) 直接用；城市名用地理编码 API 查坐标。"""
     if isinstance(location, tuple):
         return location
     resp = httpx.get(

@@ -1,15 +1,15 @@
 import hashlib
 
 import httpx
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from openai import OpenAI
 from pymilvus import MilvusClient
 
 from starforge.config import settings
 
-DATABASE = "starforge"        # 专用数据库（隔离 StarForge 的记忆）
+DATABASE = "starforge"
 COLLECTION = "research_memories"
 DIM = 1024
-
 
 
 def embed(text: str) -> list[float]:
@@ -22,7 +22,7 @@ def embed(text: str) -> list[float]:
     resp = client.embeddings.create(model=settings.embedding_model, input=text)
     return resp.data[0].embedding
 
- 
+
 def _client() -> MilvusClient:
     """连接 Milvus，确保专用数据库存在并切换到它。"""
     client = MilvusClient(uri=settings.milvus_uri)
@@ -32,7 +32,6 @@ def _client() -> MilvusClient:
     return client
 
 
-
 def ensure_collection() -> None:
     """确保记忆集合存在（没有就建）。"""
     client = _client()
@@ -40,29 +39,39 @@ def ensure_collection() -> None:
         client.create_collection(
             collection_name=COLLECTION,
             dimension=DIM,
-            metric_type="COSINE",     # 余弦相似度
-            enable_dynamic_field=True,  #允许存附加字段（text，source）
+            metric_type="COSINE",
+            enable_dynamic_field=True,
         )
 
 
+def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> list[str]:
+    """把长文本切成适合向量化的块（标准 RAG 切分）。"""
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        length_function=len,
+    )
+    return splitter.split_text(text)
 
-def save_research(topic: str, summary: str, sources: list[str] | None = None) -> None:
-    """把一条研究结论存入记忆库。"""
+
+def save_research(topic: str, content: str | list[str], sources: list[str] | None = None) -> None:
+    """存研究结论：长内容先切分，每块一条记忆。"""
     ensure_collection()
     client = _client()
-    text = f"{topic}：{summary}"
-    topic_id = int(hashlib.md5(topic.encode()).hexdigest()[:8], 16)  # 同一主题稳定 id
-    client.upsert(
-        collection_name=COLLECTION,
-        data=[{
-            "id": topic_id,
+    texts = content if isinstance(content, list) else split_text(content)
+    data = []
+    for i, text in enumerate(texts):
+        data.append({
+            "id": int(hashlib.md5(f"{topic}:{i}".encode()).hexdigest()[:8], 16),
+            "topic": topic,
             "text": text,
             "vector": embed(text),
             "sources": sources or [],
-        }],
-    )
-    client.flush(collection_name=COLLECTION)   # Milvus 不即时落盘，手动确保写入
-
+            "chunk_index": i,
+        })
+    if data:
+        client.upsert(collection_name=COLLECTION, data=data)
+        client.flush(collection_name=COLLECTION)
 
 
 def search_research(query: str, limit: int = 3) -> list[dict]:
@@ -76,3 +85,10 @@ def search_research(query: str, limit: int = 3) -> list[dict]:
         output_fields=["text", "sources"],
     )
     return hits[0] if hits else []
+
+
+def memory_count() -> int:
+    """返回记忆库当前记录数。"""
+    ensure_collection()
+    client = _client()
+    return client.get_collection_stats(COLLECTION)["row_count"]

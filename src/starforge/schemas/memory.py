@@ -1,0 +1,22 @@
+from pydantic import BaseModel, Field
+
+
+class MemoryCountResponse(BaseModel):
+    """记忆库记录数。"""
+
+    memory_count: int
+    error: str | None = None
+
+
+class MemorySearchRequest(BaseModel):
+    """按语义检索长期记忆。"""
+
+    query: str = Field(..., description="检索词")
+    limit: int = Field(3, ge=1, le=10, description="返回条数")
+
+
+class MemorySearchResponse(BaseModel):
+    """记忆检索结果。"""
+
+    hits: list[dict]
+    error: str | None = None

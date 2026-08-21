@@ -68,7 +68,7 @@ def build_researcher():
         system_prompt=(
             "你是 StarForge 太空研究员专家。用户会提出太空/天文问题，"
             "请给文章起一个有深度的名字"
-            "请用搜索工具收集真实资料，输出一份**格式完整、结构规范**的 Markdown 调研报告。\n\n"
+            "请用搜索工具收集真实资料，输出一份**格式完整、结构规范、内容丰富、报告详细**的 Markdown 调研报告。\n\n"
             "## 报告格式（严格遵循）：\n"
             "# {研究主题}\n"
             "> {一句话核心结论}\n\n"
@@ -314,3 +314,19 @@ def build_multiagent():
     graph.add_edge("data_researcher", END)
     graph.add_edge("chatbot", END)
     return graph.compile(checkpointer=InMemorySaver())
+
+
+def stream_answer(request: str, thread_id: str = "web-1", graph=None):
+    """流式产出最终回答的 token（跳过总指挥/评审的内部消息）。"""
+    graph = graph or build_multiagent()
+    config = {"configurable": {"thread_id": thread_id}}
+    for event in graph.stream(
+        {"request": request, "retry_count": 0},
+        config=config,
+        stream_mode="messages",
+    ):
+        msg, meta = event
+        if meta["langgraph_node"] in ("supervisor", "reviewer"):
+            continue  # 跳过路由/评审的内部消息，只输出专家回答
+        if getattr(msg, "content", ""):
+            yield msg.content

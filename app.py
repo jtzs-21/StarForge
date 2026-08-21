@@ -4,7 +4,7 @@ import re
 import streamlit as st
 
 from starforge.memory import memory_count
-from starforge.multiagent import build_multiagent
+from starforge.multiagent import build_multiagent, stream_answer
 
 
 def linkify(text: str) -> str:
@@ -47,13 +47,7 @@ if prompt := st.chat_input("问它任何太空问题：木星大红斑是什么 
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        with st.spinner("Agent 思考中…"):
-            result = st.session_state.agent.invoke(
-                {"request": prompt, "retry_count": 0},
-                config={"configurable": {"thread_id": "web-1"}},
-            )
-        if result.get("memory_hits", 0) > 0:
-            st.caption(f"📚 本回答引用了 {result['memory_hits']} 条历史研究记忆")
-        reply = f"**路由：{result['next']}**\n\n{result['answer']}"
-        st.markdown(linkify(reply))
+        reply = st.write_stream(
+            stream_answer(prompt, "web-1", graph=st.session_state.agent)
+        )
         st.session_state.messages.append({"role": "assistant", "content": reply})

@@ -1,13 +1,29 @@
 import hashlib
+import json
+import sqlite3
+from pathlib import Path
 
 import httpx
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langgraph.store.memory import InMemoryStore
 from openai import OpenAI
 
 from starforge.config import settings
 
-NAMESPACE = ("research",)
+DB_PATH = Path(__file__).parent.parent.parent / "starforge_memory.db"
+
+
+def _get_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS memories (
+            id TEXT PRIMARY KEY,
+            topic TEXT,
+            content TEXT,
+            sources TEXT,
+            embedding BLOB
+        )
+    """)
+    return conn
 
 
 def _embed(text: str) -> list[float]:
@@ -19,39 +35,50 @@ def _embed(text: str) -> list[float]:
     return client.embeddings.create(model=settings.embedding_model, input=text).data[0].embedding
 
 
-_store = InMemoryStore(index={"dims": 1024, "embed": _embed})
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = sum(x * x for x in a) ** 0.5
+    norm_b = sum(x * x for x in b) ** 0.5
+    return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
 
 
 def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> list[str]:
-    """把长文本切成适合向量化的块（标准 RAG 切分）。"""
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        length_function=len,
+        chunk_size=chunk_size, chunk_overlap=chunk_overlap, length_function=len,
     )
     return splitter.split_text(text)
 
 
 def save_research(topic: str, content: str | list[str], sources: list[str] | None = None) -> None:
-    """存研究结论：长内容先切分，每块一条记忆。"""
     texts = content if isinstance(content, list) else split_text(content)
+    conn = _get_db()
     for i, text in enumerate(texts):
         key = hashlib.md5(f"{topic}:{i}".encode()).hexdigest()[:12]
-        _store.put(
-            NAMESPACE,
-            key=key,
-            value={"topic": topic, "text": text, "sources": sources or []},
-            index=[text],   # 传文本，store 内部用 embed 函数自动转成向量
+        emb = _embed(text)
+        conn.execute(
+            "REPLACE INTO memories (id, topic, content, sources, embedding) VALUES (?, ?, ?, ?, ?)",
+            (key, topic, text, json.dumps(sources or []), json.dumps(emb)),
         )
+    conn.commit()
+    conn.close()
 
 
 def search_research(query: str, limit: int = 3) -> list[dict]:
-    """按语义检索相关研究结论。"""
-    results = _store.search(NAMESPACE, query=query, limit=limit)
-    return [{"entity": r.value} for r in results] if results else []
+    query_emb = _embed(query)
+    conn = _get_db()
+    rows = conn.execute("SELECT id, topic, content, sources, embedding FROM memories").fetchall()
+    conn.close()
+    scored = []
+    for row in rows:
+        emb = json.loads(row[4])
+        score = _cosine_similarity(query_emb, emb)
+        scored.append({"entity": {"topic": row[1], "text": row[2], "sources": json.loads(row[3])}, "score": score})
+    scored.sort(key=lambda x: x["score"], reverse=True)
+    return scored[:limit]
 
 
 def memory_count() -> int:
-    """返回记忆库当前记录数。"""
-    results = _store.search(NAMESPACE, limit=1000)
-    return len(results) if results else 0
+    conn = _get_db()
+    count = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    conn.close()
+    return count

@@ -11,13 +11,19 @@ import sys
 
 def run_web():
     """启动 Streamlit Web 界面（浏览器交互）。"""
-    subprocess.run([sys.executable, "-m", "streamlit", "run", "app.py"])
+    try:
+        subprocess.run([sys.executable, "-m", "streamlit", "run", "app.py"])
+    except KeyboardInterrupt:
+        print("\nWeb 服务已停止。")
 
 
 def run_api():
     """启动 FastAPI 后端服务（程序接口）。"""
     import uvicorn
-    uvicorn.run("starforge.api:app", host="127.0.0.1", port=8000)
+    try:
+        uvicorn.run("starforge.api:app", host="127.0.0.1", port=8000)
+    except KeyboardInterrupt:
+        print("\n后端服务已停止。")
 
 
 if __name__ == "__main__":

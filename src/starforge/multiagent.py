@@ -91,7 +91,8 @@ def build_researcher():
             "3. 每段一个核心观点，不超过 4 句\n"
             "4. 3 项以上数据对比时用 Markdown 表格\n"
             "5. 内容基于搜索到的真实资料，绝不编造\n"
-            "6. 先判断资料是否够全面，不够就继续搜索，直到能完整回答"
+            "6. 先判断资料是否够全面，不够就继续搜索，直到能完整回答\n"
+            "7. 调用搜索工具时静默执行，不要输出'我来搜索/让我搜索'等过程性文字，只在最后一次性输出完整报告"
         ),
     )
 
@@ -125,8 +126,6 @@ def researcher_node(state: AgentState) -> dict:
         if msg.type == "ai" and msg.content:
             answer = msg.content
             break
-
-    save_research(state["request"][:50], answer[:200])
 
     if memories:
         answer = answer + f"\n\n> 📚 来源：本回答参考了 {len(memories)} 条历史研究记忆"
@@ -256,7 +255,34 @@ def reviewer_node(state: AgentState) -> dict:
 def route_after_review(state: AgentState) -> str:
     if not state["review_pass"] and state["retry_count"] < 3:
         return "researcher"
-    return END
+    return "memory_postprocess"
+
+
+# ========== 记忆后处理 ==========
+
+def memory_postprocess_node(state: AgentState) -> dict:
+    """记忆后处理：LLM 判断是否存入长期记忆，压缩后存储。"""
+    llm = _build_llm()
+    prompt = (
+        "你是记忆管理员。判断以下对话是否值得存入长期记忆。\n"
+        f"用户请求：{state['request']}\n"
+        f"助手回答：{state['answer'][:5000]}\n\n"
+        "判断标准（符合任一即可存）：\n"
+        "1. 研究结论：将报告压缩成全面摘要（150-200字），包含主要发现、数据和结论\n"
+        "2. 用户偏好：提取用户提到的个人偏好（位置/兴趣/习惯）\n"
+        "3. 关键词触发：用户明确说'记住/以后/别'等关键词\n"
+        "4. 有价值的信息：回答中有值得长期保留的知识点\n\n"
+        "如果值得存：输出 JSON {\"save\": true, \"content\": \"压缩后的记忆内容\"}\n"
+        "如果不值得存：输出 JSON {\"save\": false, \"content\": \"\"}\n"
+        "只输出 JSON，不要其他内容"
+    )
+    resp = llm.invoke(prompt)
+    data = json.loads(_extract_json(resp.content))
+
+    if data.get("save") and data.get("content"):
+        save_research(state["request"][:30], data["content"])
+
+    return {}
 
 
 # ========== 总指挥 ==========
@@ -297,6 +323,7 @@ def build_multiagent():
     graph.add_node("observer", observer_node)
     graph.add_node("data_researcher", data_researcher_node)
     graph.add_node("reviewer", reviewer_node)
+    graph.add_node("memory_postprocess", memory_postprocess_node)
     graph.add_edge(START, "supervisor")
     graph.add_conditional_edges(
         "supervisor",
@@ -308,25 +335,31 @@ def build_multiagent():
     graph.add_conditional_edges(
         "reviewer",
         route_after_review,
-        {"researcher": "researcher", END: END}
+        {"researcher": "researcher", "memory_postprocess": "memory_postprocess", END: END}
     )
     graph.add_edge("observer", END)
     graph.add_edge("data_researcher", END)
     graph.add_edge("chatbot", END)
+    graph.add_edge("memory_postprocess", END)
     return graph.compile(checkpointer=InMemorySaver())
 
 
 def stream_answer(request: str, thread_id: str = "web-1", graph=None):
-    """流式产出最终回答的 token（跳过总指挥/评审的内部消息）。"""
+    """流式产出最终回答的 token（跳过总指挥/评审/工具结果）。"""
     graph = graph or build_multiagent()
     config = {"configurable": {"thread_id": thread_id}}
     for event in graph.stream(
         {"request": request, "retry_count": 0},
         config=config,
         stream_mode="messages",
+        subgraphs=True,   # 透传 create_agent 子图的流（研究员等）
     ):
-        msg, meta = event
-        if meta["langgraph_node"] in ("supervisor", "reviewer"):
-            continue  # 跳过路由/评审的内部消息，只输出专家回答
+        inner = event[1]
+        msg, meta = inner[0], inner[1]
+        node = meta.get("langgraph_node", "")
+        if node in ("supervisor", "reviewer"):
+            continue  # 跳过路由/评审的内部消息
+        if getattr(msg, "type", "") == "tool":
+            continue  # 跳过工具结果
         if getattr(msg, "content", ""):
             yield msg.content

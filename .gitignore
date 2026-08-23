@@ -12,4 +12,7 @@ wheels/
 # Secrets
 .env
 
+# Runtime data
+*.db
+
 de421.bsp

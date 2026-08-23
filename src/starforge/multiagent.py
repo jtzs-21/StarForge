@@ -8,10 +8,11 @@ from langchain_core.tools import tool
 from langchain_deepseek import ChatDeepSeek
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Overwrite
 
 from starforge.config import settings
 from starforge.astronomy import plan_observation
-from starforge.memory import save_research, search_research
+from starforge.memory import load_profiles, save_profile, save_research, search_research
 from starforge.nasa import apod, neo_browse
 from starforge.tools.search import TavilyProvider
 
@@ -25,6 +26,8 @@ class AgentState(TypedDict):
     retry_count: int
     memory_hits: int
     save_type: str
+    profiles: list
+    summary: str
     conversation: Annotated[list[str], operator.add]
 
 
@@ -47,8 +50,12 @@ def _extract_json(text: str) -> str:
 
 
 def _history_text(state: AgentState) -> str:
-    history = "\n".join(state.get("conversation", []))
-    return f"\n\n以下是之前的对话历史，请结合上下文理解用户意图：\n{history}" if history else ""
+    parts = []
+    if state.get("summary"):
+        parts.append(f"【之前的对话摘要】{state['summary']}")
+    if state.get("conversation"):
+        parts.append("\n".join(state["conversation"]))
+    return f"\n\n以下是之前的对话历史，请结合上下文理解用户意图：\n" + "\n".join(parts) if parts else ""
 
 
 # ========== 研究员专家：完整的 Agent（有搜索工具）==========
@@ -104,8 +111,12 @@ researcher_agent = build_researcher()
 def researcher_node(state: AgentState) -> dict:
     """研究员专家：先查长期记忆（命中引用），再研究，研究完存结论。"""
     history = "\n".join(state.get("conversation", []))
+    profiles = load_profiles()
+    profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
 
-    memories = search_research(state["request"])
+    # 用户显式询问历史（去年/以前/之前/很久）时，才检索超过 30 天的旧记忆
+    _asks_old = any(w in state["request"] for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
+    memories = search_research(state["request"], include_old=_asks_old)
     memory_text = "\n".join(
         f"- {m['entity'].get('text', '')}" for m in memories
     ) if memories else "（无相关记忆）"
@@ -113,6 +124,8 @@ def researcher_node(state: AgentState) -> dict:
     result = researcher_agent.invoke(
         {"messages": [
             {"role": "system", "content": (
+                ("以下是与用户相关的画像（L3），回答时结合：\n" + profile_text + "\n")
+                if profile_text else ""
                 "以下是长期记忆中的研究结论（历史背景）：\n"
                 f"{memory_text}\n"
                 "注意：如果用户问的是最新动态（含'最新/2026/最近'等时效词），"
@@ -131,7 +144,7 @@ def researcher_node(state: AgentState) -> dict:
     if memories:
         answer = answer + f"\n\n> 📚 来源：本回答参考了 {len(memories)} 条历史研究记忆"
 
-    return {"answer": answer, "memory_hits": len(memories), "conversation": [f"助手：{answer[:200]}"]}
+    return {"answer": answer, "memory_hits": len(memories), "conversation": [f"助手：{answer}"]}
 
 
 # ========== 观星专家：调 plan_observation 工具 ==========
@@ -179,7 +192,7 @@ def observer_node(state: AgentState) -> dict:
         if msg.type == "ai" and msg.content:
             answer = msg.content
             break
-    return {"answer": answer, "conversation": [f"助手：{answer[:200]}"]}
+    return {"answer": answer, "conversation": [f"助手：{answer}"]}
 
 
 # ========== 数据研究员专家：调 NASA 数据 + 搜索 ==========
@@ -221,18 +234,21 @@ def data_researcher_node(state: AgentState) -> dict:
         if msg.type == "ai" and msg.content:
             answer = msg.content
             break
-    return {"answer": answer, "conversation": [f"助手：{answer[:200]}"]}
+    return {"answer": answer, "conversation": [f"助手：{answer}"]}
 
 
 # ========== 闲聊专家：无工具 ==========
 
 def chatbot_node(state: AgentState) -> dict:
     llm = _build_llm()
+    profiles = load_profiles()
+    profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
     resp = llm.invoke(
         f"你是友好的太空闲聊助手。请轻松地回答：{state['request']}"
         f"{_history_text(state)}"
+        + (f"\n(已知用户画像：{profile_text}，回答可结合)" if profile_text else "")
     )
-    return {"answer": resp.content.strip(), "conversation": [f"助手：{resp.content.strip()[:200]}"]}
+    return {"answer": resp.content.strip(), "conversation": [f"助手：{resp.content.strip()}"]}
 
 
 # ========== 评审专家 ==========
@@ -241,7 +257,7 @@ def reviewer_node(state: AgentState) -> dict:
     llm = _build_llm()
     prompt = (
         "你是评审专家。检查研究回答：内容是否充分、是否有依据和来源。\n"
-        f"回答：{state['answer'][:2000]}\n"
+        f"回答：{state['answer']}\n"
         '只输出 JSON：{"pass": true 或 false, "comment": "简短评审意见"}'
     )
     resp = llm.invoke(prompt)
@@ -270,7 +286,7 @@ def memory_postprocess_node(state: AgentState) -> dict:
     prompt = (
         "你是记忆管理员。判断以下对话是否值得存入长期记忆。\n"
         f"用户请求：{state['request']}\n"
-        f"助手回答：{state['answer'][:10000]}\n"
+        f"助手回答：{state['answer']}\n"
         f"已有相关记忆：{old_text or '无'}\n\n"
         "判断标准：\n"
         "1. 有长期价值的信息（研究结论/用户偏好/知识/关键词触发）→ 值得存\n"
@@ -280,12 +296,22 @@ def memory_postprocess_node(state: AgentState) -> dict:
         "- skip：不值得存（闲聊/短时效/无价值）\n"
         "- new：全新话题，无旧记忆\n"
         "- update：已有相关记忆，新内容更详细\n\n"
-        '输出 JSON：{"save_type": "skip/new/update", "topic": "主题名（简短，5-15字）"}'
+        "另外，从对话中提取用户画像（L3）——用户主动透露的持久个人信息：\n"
+        "- 家乡/居住地（如'我在武汉/我住在上海'）\n"
+        "- 兴趣/职业/身份（如'我是天文爱好者'）\n"
+        "- 长期偏好（如'我喜欢用望远镜观测'）\n"
+        "- 不含：一次性消息、临时状态、与用户无关的知识\n"
+        '输出 JSON：{"save_type": "skip/new/update", "topic": "主题名（简短，5-15字）", '
+        '"profiles": [{"key": "家乡", "value": "武汉"}]}\n'
+        "profiles 无提取到时为空数组 []。"
         "只输出 JSON"
     )
     resp = llm.invoke(prompt)
     data = json.loads(_extract_json(resp.content))
-    return {"save_type": data.get("save_type", "skip")}
+    return {
+        "save_type": data.get("save_type", "skip"),
+        "profiles": data.get("profiles", []),
+    }
 
 
 @tool
@@ -311,7 +337,7 @@ def build_memory_creator():
         tools=[memory_save],
         system_prompt=(
             "你是记忆创建专家。根据内容类型决定如何处理并存入记忆：\n"
-            "- 研究报告：将全文压缩成摘要（300字左右），保留主要发现、数据和结论\n"
+            "- 研究报告：压缩成精炼摘要，务必保留：核心结论、关键数据、重要发现、来源信息；能覆盖问题即可，不过度展开\n"
             "- 用户偏好（位置/兴趣/习惯）：直接提取关键信息（一句话）\n"
             "- 其他知识：提取核心要点（1-3句话）\n"
             "处理完后调用 memory_save(content=处理后内容, topic=主题) 工具存入记忆库。"
@@ -327,7 +353,7 @@ def build_memory_updater():
         system_prompt=(
             "你是记忆更新专家。用户会给你旧记忆和新内容。\n"
             "根据内容类型决定如何合并：\n"
-            "- 研究报告：合并摘要，保留旧记忆的重要信息+新内容的补充（300字左右）\n"
+            "- 研究报告：合并摘要，保留旧记忆的重要信息+新内容的补充。务必保留：核心结论、关键数据、重要发现、来源信息；能覆盖问题即可，不过度展开\n"
             "- 用户偏好：直接替换（新值覆盖旧值）\n"
             "- 其他知识：追加或合并成更完整的版本\n"
             "合并完后调用 memory_save(content=合并后内容, topic=主题) 工具覆盖存入记忆库。"
@@ -343,25 +369,34 @@ def memory_creator_node(state: AgentState) -> dict:
     """记忆创建：调 memory_creator_agent 存入新记忆（topic 由 Agent 自己生成）。"""
     memory_creator_agent.invoke(
         {"messages": [
-            {"role": "user", "content": f"请将以下内容存入记忆库（topic 由你根据内容生成）：\n\n{state['answer'][:10000]}"},
+            {"role": "user", "content": f"请将以下内容存入记忆库（topic 由你根据内容生成）：\n\n{state['answer']}"},
         ]}
     )
-    return {"save_type": ""}  # 清掉 save_type，防止污染最终回答
+    return {} 
 
 
 def memory_updater_node(state: AgentState) -> dict:
     """记忆更新：调 memory_updater_agent 合并新旧记忆（topic 由 Agent 自己生成）。"""
     old = search_research(state["request"], limit=1)
     old_text = old[0]["entity"].get("text", "") if old else "无"
+    old_topic = old[0]["entity"].get("topic", "") if old else ""
     memory_updater_agent.invoke(
         {"messages": [
             {"role": "user", "content": (
-                f"旧记忆：{old_text}\n\n新内容：{state['answer'][:10000]}\n\n"
-                f"请合并后调用 memory_save（topic 由你根据内容生成）。"
+                f"旧记忆：{old_text}\n\n新内容：{state['answer']}\n\n"
+                f"合并后调用 memory_save 工具存入记忆库。topic 参数必须填「{old_topic}」——这是旧记忆的主题，用于覆盖更新，禁止生成新主题。"
             )},
         ]}
     )
-    return {"save_type": ""}  # 清掉 save_type，防止污染最终回答
+    return {} 
+
+
+def profile_updater_node(state: AgentState) -> dict:
+    """用户画像（L3）：把 postprocess 提取的画像写入 SQLite。"""
+    for p in state.get("profiles", []):
+        if isinstance(p, dict) and p.get("key") and p.get("value"):
+            save_profile(p["key"], p["value"])
+    return {}
 
 
 def route_after_memory_postprocess(state: AgentState) -> str:
@@ -370,6 +405,32 @@ def route_after_memory_postprocess(state: AgentState) -> str:
     if save_type in ("new", "update"):
         return save_type
     return END
+
+
+# ========== 对话摘要 ==========
+
+SUMMARY_THRESHOLD = 10  # 达到 10 轮对话触发摘要
+
+
+def summarize_node(state: AgentState) -> dict:
+    """对话摘要：达到 10 轮时，把历史压缩成摘要，保留最近一轮对话。"""
+    conv = state.get("conversation", [])
+    turns = sum(1 for c in conv if c.startswith("用户："))
+    if turns < SUMMARY_THRESHOLD:
+        return {}
+    recent = conv[-2:]  # 保留最近一轮（用户+助手）
+    old = state.get("summary", "")
+    llm = _build_llm()
+    resp = llm.invoke(
+        "你是对话摘要助手。把下面这段对话历史压缩成精炼摘要，"
+        "保留关键信息、用户偏好、已解决问题的结论：\n"
+        f"已有摘要：{old or '（无）'}\n"
+        f"对话历史：{chr(10).join(conv)}"
+    )
+    return {
+        "summary": resp.content.strip(),
+        "conversation": Overwrite(recent),
+    }
 
 
 # ========== 总指挥 ==========
@@ -402,8 +463,10 @@ def route_after_supervisor(state: AgentState) -> str:
     return "chatbot"
 
 
+#path 是 LangGraph 在流式输出时，给每条消息贴的一个“地址标签”，告诉你这条消息是哪一层、哪个节点发出来的。
 def build_multiagent():
     graph = StateGraph(AgentState)
+    graph.add_node("summarize", summarize_node)
     graph.add_node("supervisor", supervisor_node)
     graph.add_node("researcher", researcher_node)
     graph.add_node("chatbot", chatbot_node)
@@ -411,9 +474,11 @@ def build_multiagent():
     graph.add_node("data_researcher", data_researcher_node)
     graph.add_node("reviewer", reviewer_node)
     graph.add_node("memory_postprocess", memory_postprocess_node)
+    graph.add_node("profile_updater", profile_updater_node)
     graph.add_node("memory_creator", memory_creator_node)
     graph.add_node("memory_updater", memory_updater_node)
-    graph.add_edge(START, "supervisor")
+    graph.add_edge(START, "summarize")
+    graph.add_edge("summarize", "supervisor")
     graph.add_conditional_edges(
         "supervisor",
         route_after_supervisor,
@@ -429,8 +494,9 @@ def build_multiagent():
     graph.add_edge("observer", "memory_postprocess")
     graph.add_edge("data_researcher", "memory_postprocess")
     graph.add_edge("chatbot", "memory_postprocess")
+    graph.add_edge("memory_postprocess", "profile_updater")
     graph.add_conditional_edges(
-        "memory_postprocess",
+        "profile_updater",
         route_after_memory_postprocess,
         {"new": "memory_creator", "update": "memory_updater", END: END},
     )
@@ -439,26 +505,72 @@ def build_multiagent():
     return graph.compile(checkpointer=InMemorySaver())
 
 
+def _is_process_text(text: str) -> bool:
+    """判断是否为研究员工具循环中的过程性文字（非最终报告）。
+
+    create_agent 在调用工具前常输出"我来搜索..."这类过程话，
+    这些不是报告内容。保守策略：只跳过明确以过程性动词开头的短句，
+    避免误杀报告开头的正常内容。
+    """
+    stripped = text.strip()
+    if len(stripped) > 60:          # 长文本一定是报告正文
+        return False
+    for prefix in ("我来", "让我", "现在", "我将", "正在", "根据这", "让我继续"):
+        if stripped.startswith(prefix):
+            return True
+    return False
+
+
 def stream_answer(request: str, thread_id: str = "web-1", graph=None):
-    """流式产出最终回答的 token（跳过总指挥/评审/工具结果）。"""
+    """流式输出各专家的最终回答。
+
+    消息分两类（用 subgraphs 路径区分）：
+    - 子图消息（PATH 非空）：研究员/观星/数据的 create_agent 内部输出
+      → 过滤工具结果、工具调用请求、过程性短句后放行
+    - 主图消息（PATH 空）：闲聊等直接调 LLM 的专家
+      → 排除 supervisor/reviewer/memory_postprocess 后放行
+    - 记忆子Agent（memory_creator/memory_updater）→ 永远排除
+
+    单条事件异常不影响整体流（try/except 兜底）。
+    """
+
+    #开启了父图的 graph.stream(..., stream_mode="messages", subgraphs=True)，
+    # LangGraph 的执行运行时（Runtime） 会自动检测并穿透这个内部的 invoke 调用，将其内部产生的流式消息（LLM Token、工具调用等）实时透传出来，
+    # 并为它们打上 ('researcher:<run_id>', ...) 这样的路径标签。
     graph = graph or build_multiagent()
     config = {"configurable": {"thread_id": thread_id}}
     for event in graph.stream(
         {"request": request, "retry_count": 0},
         config=config,
         stream_mode="messages",
-        subgraphs=True,   # 透传 create_agent 子图的流（研究员等）
+        subgraphs=True,
     ):
-        # 子图路径：含 memory_creator/memory_updater 的是记忆子 Agent，跳过
-        path = event[0] if isinstance(event, tuple) else ()
-        if "memory_creator" in str(path) or "memory_updater" in str(path):
-            continue
-        inner = event[1]
-        msg, meta = inner[0], inner[1]
-        node = meta.get("langgraph_node", "")
-        if node in ("supervisor", "reviewer", "memory_postprocess"):
-            continue  # 跳过路由/评审/记忆后处理的内部消息
-        if getattr(msg, "type", "") == "tool":
-            continue  # 跳过工具结果
-        if getattr(msg, "content", ""):
-            yield msg.content
+        try:
+            path = event[0]  # tuple：空=主图，非空=子图
+            inner = event[1]
+            msg = inner[0]
+            meta = inner[1] if len(inner) > 1 else {}
+
+            if path:  # 子图消息
+                path_str = str(path)
+                # 记忆子Agent 永远排除
+                if "memory_creator" in path_str or "memory_updater" in path_str:
+                    continue
+                # 只放行专家子图（研究员/观星/数据）
+                if not any(p in path_str for p in ("researcher:", "observer:", "data_researcher:")):
+                    continue
+                if getattr(msg, "type", "") == "tool":
+                    continue
+                c = getattr(msg, "content", "") or ""
+                if not c or getattr(msg, "tool_call_chunks", None) or _is_process_text(c):
+                    continue
+                yield c
+            else:  # 主图消息（闲聊等直接 LLM 的专家）
+                node = meta.get("langgraph_node", "")
+                if node in ("summarize", "supervisor", "reviewer", "memory_postprocess", "profile_updater"):
+                    continue
+                c = getattr(msg, "content", "") or ""
+                if c:
+                    yield c
+        except Exception:
+            continue  # 单条事件异常不影响整体

@@ -34,20 +34,24 @@ st.sidebar.metric("🧠 记忆库记录数", memory_count())
 if "agent" not in st.session_state:
     st.session_state.agent = build_multiagent()
     st.session_state.messages = []
+    st.session_state.processing = False  # 防止重复触发标志
 
 # 显示历史消息
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(linkify(msg["content"]))
 
-# 输入框
+# 输入框（用 processing 标志防止重复触发）
 if prompt := st.chat_input("问它任何太空问题：木星大红斑是什么 / 今晚在北京看木星 / 查小行星数据…"):
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
+    if not st.session_state.processing:
+        st.session_state.processing = True
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
 
-    with st.chat_message("assistant"):
-        reply = st.write_stream(
-            stream_answer(prompt, "web-1", graph=st.session_state.agent)
-        )
-        st.session_state.messages.append({"role": "assistant", "content": reply})
+        with st.chat_message("assistant"):
+            reply = st.write_stream(
+                stream_answer(prompt, "web-1", graph=st.session_state.agent)
+            )
+            st.session_state.messages.append({"role": "assistant", "content": reply})
+        st.session_state.processing = False

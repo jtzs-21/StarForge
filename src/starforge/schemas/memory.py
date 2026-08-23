@@ -20,3 +20,19 @@ class MemorySearchResponse(BaseModel):
 
     hits: list[dict]
     error: str | None = None
+
+
+class MemoryDeleteResponse(BaseModel):
+    """按主题删除记忆的结果。"""
+
+    topic: str
+    deleted: int
+    error: str | None = None
+
+
+class MemoryProfileResponse(BaseModel):
+    """用户画像查询结果。"""
+
+    profiles: list[dict]
+    error: str | None = None
+

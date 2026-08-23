@@ -1,107 +1,184 @@
 """
-长期记忆模块 —— 基于 SQLite 的向量检索存储
+长期记忆模块 —— 基于 Mem0 + Milvus 的分层记忆系统
 
-设计思路：
-  - 用 SQLite 持久化（文件存储，重启不丢）
-  - 用余弦相似度做语义检索（不依赖外部向量数据库）
-  - 支持 RAG 切分：长文本自动切块再存储
+设计思路（腾讯 L0-L3 语义金字塔）：
+  L0 原始对话   → LangGraph conversation 字段（短期）
+  L1 原子事实   → Mem0 add() 内部 LLM 自动从回答提取
+  L2 场景块     → Mem0 + Milvus 向量库（长期，跨会话）
+  L3 用户画像   → SQLite user_profile 表（家乡/兴趣/偏好）
 
 存储结构：
-  memories 表 = (id, topic, content, sources, embedding)
-  - id       : 唯一标识（MD5(topic:i)，同 topic 的不同块不会冲突）
-  - topic    : 记忆主题（如"用户家乡"、"木星大红斑"）
-  - content  : 记忆正文
-  - sources  : 来源链接（JSON）
-  - embedding: 1024 维向量（JSON）
+  - Milvus collection "starforge_memory"：Mem0 管理，存向量 + metadata(topic/sources)
+  - SQLite starforge_memory.db：user_profile 表存用户画像
 """
 
-import hashlib
-import json
+import os
 import sqlite3
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
-import httpx
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from openai import OpenAI
+# 必须在 import mem0 前禁用遥测（mem0.telemetry 在模块导入时读取该变量）
+os.environ["MEM0_TELEMETRY"] = "false"
+
+from mem0 import Memory
+from pymilvus import MilvusClient
 
 from starforge.config import settings
 
 # 数据库文件位置：项目根目录下的 starforge_memory.db
 DB_PATH = Path(__file__).parent.parent.parent / "starforge_memory.db"
 
+# Mem0 collection 名
+COLLECTION = "starforge_memory"
+USER_ID = "starforge"
+
+_mem: Memory | None = None
+
+
+def _get_memory() -> Memory:
+    """懒加载 Mem0（连接 Milvus + 阿里云 embedding + DeepSeek 提取）。"""
+    global _mem
+    if _mem is None:
+        _mem = Memory.from_config({
+            "llm": {
+                "provider": "openai",
+                "config": {
+                    "model": settings.deepseek_model,
+                    "api_key": settings.deepseek_api_key,
+                    "openai_base_url": settings.deepseek_base_url,
+                },
+            },
+            "embedder": {
+                "provider": "openai",
+                "config": {
+                    "model": settings.embedding_model,
+                    "api_key": settings.embedding_api_key,
+                    "openai_base_url": settings.embedding_base_url,
+                    "embedding_dims": 1024,
+                },
+            },
+            "vector_store": {
+                "provider": "milvus",
+                "config": {
+                    "url": settings.milvus_uri,
+                    "token": "",
+                    "collection_name": COLLECTION,
+                    "embedding_model_dims": 1024,
+                    "metric_type": "COSINE",
+                },
+            },
+        })
+    return _mem
+
+
+def _milvus_client() -> MilvusClient:
+    """直连 Milvus 做统计/删除（绕过 Mem0 的事实提取）。"""
+    return MilvusClient(uri=settings.milvus_uri, token="")
+
 
 # ============================================================
-# 数据库基础操作
+# L2 长期记忆（Mem0 + Milvus）
 # ============================================================
 
-def _get_db() -> sqlite3.Connection:
+def save_research(topic: str, content: str | list[str], sources: list[str] | None = None) -> None:
     """
-    获取 SQLite 数据库连接（每次操作都开/关，简单可靠）。
+    存研究结论（L2 场景块）。Mem0 内部会自动提取事实（L1）。
 
-    "CREATE TABLE IF NOT EXISTS" 是幂等操作：
-    表存在 → 跳过；表不存在 → 新建。
-    多次调用不会重复建表。
+    content 为长字符串时先切分，每块一条记忆（RAG 定位更准）。
     """
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS memories (
-            id TEXT PRIMARY KEY,
-            topic TEXT,
-            content TEXT,
-            sources TEXT,
-            embedding BLOB
+    texts = content if isinstance(content, list) else split_text(content)
+    mem = _get_memory()
+    for text in texts:
+        mem.add(
+            text,
+            user_id=USER_ID,
+            metadata={"topic": topic, "sources": sources or []},
         )
-    """)
-    return conn
 
 
-# ============================================================
-# 向量化（Embedding）
-# ============================================================
+# 时间衰减配置
+DECAY_DAYS = 30          # 超过 30 天开始衰减
+DECAY_RATE = 0.02        # 每天衰减 2%（指数衰减，约 35 天后权重降到一半）
 
-def _embed(text: str) -> list[float]:
+
+def _age_days(created_at: str | None) -> float:
+    """把 Mem0 的 created_at 字符串转成"距今多少天"。"""
+    if not created_at:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - dt).total_seconds() / 86400
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def search_research(
+    query: str,
+    limit: int = 5,
+    include_old: bool = False,
+) -> list[dict]:
+    """按语义检索相关研究结论（L2 检索），含相关度阈值 + 时间衰减 + 软删除。
+
+    返回格式：[{"entity": {"topic": ..., "text": ..., "sources": ...}, "score": 0.829}, ...]
+
+    规则：
+    1. 相关度阈值：score < 0.75 直接丢弃
+    2. 时间衰减：超过 30 天的记忆，score 乘 exp(-DECAY_RATE * 超出的天数)
+    3. 软删除：超过 30 天的旧记忆默认不返回（除非 include_old=True，
+       即用户显式询问历史时）
     """
-    把文字转成 1024 维向量（调用阿里云 embedding API）。
+    mem = _get_memory()
+    # 多取一些候选，供衰减后重排
+    hits = mem.search(query, limit=max(limit * 3, 10), filters={"user_id": USER_ID})
+    results = hits.get("results", []) if isinstance(hits, dict) else hits
+    out = []
+    for h in results:
+        meta = h.get("metadata", {}) if isinstance(h, dict) else {}
+        score = h.get("score", 0) if isinstance(h, dict) else 0
+        if score < 0.75:  # 相关度阈值：低于 0.75 不相关，丢弃
+            continue
+        age = _age_days(h.get("created_at", "")) if isinstance(h, dict) else 0.0
+        if age > DECAY_DAYS and not include_old:  # 软删除：旧记忆默认不返回
+            continue
+        if age > DECAY_DAYS:  # 时间衰减：旧记忆权重下降
+            score *= 0.98 ** (age - DECAY_DAYS)
+        out.append({
+            "entity": {
+                "topic": meta.get("topic", ""),
+                "text": h.get("memory", "") if isinstance(h, dict) else str(h),
+                "sources": meta.get("sources", []),
+            },
+            "score": score,
+        })
+    out.sort(key=lambda x: x["score"], reverse=True)
+    return out[:limit]
 
-    向量的作用：让计算机理解"语义"。
-    例：'木星大红斑' 和 '木星风暴' 的向量很接近，
-        而 '木星' 和 '用户家乡' 的向量距离很远。
-    这样就能用向量距离判断"相关性"。
-    """
-    client = OpenAI(
-        api_key=settings.embedding_api_key,
-        base_url=settings.embedding_base_url,
-        http_client=httpx.Client(trust_env=False),  # 阿里云国内可达，绕过代理
+
+def memory_count() -> int:
+    """返回 Milvus 记忆库当前记录数（flush 后统计，确保准确）。"""
+    client = _milvus_client()
+    if not client.has_collection(COLLECTION):
+        return 0
+    client.flush(COLLECTION)  # Milvus 写入是异步的，先落盘再统计
+    stats = client.get_collection_stats(COLLECTION)
+    return int(stats.get("row_count", 0))
+
+
+def delete_research(topic: str) -> int:
+    """删除指定主题的记忆，返回删除条数。"""
+    client = _milvus_client()
+    if not client.has_collection(COLLECTION):
+        return 0
+    res = client.delete(
+        collection_name=COLLECTION,
+        filter=f'metadata["topic"] == "{topic}"',
     )
-    return client.embeddings.create(model=settings.embedding_model, input=text).data[0].embedding
+    return int(res.get("delete_count", 0))
 
 
 # ============================================================
-# 向量相似度计算
-# ============================================================
-
-def _cosine_similarity(a: list[float], b: list[float]) -> float:
-    """
-    余弦相似度：判断两个向量有多"像"。
-
-    原理：把向量想象成空间中的两个箭头，
-    余弦相似度 = 两个箭头夹角的余弦值。
-    - 1.0 = 方向完全一致（完全相关）
-    - 0.0 = 完全垂直（毫不相关）
-    - -1.0 = 方向完全相反（完全不相关）
-
-    公式：cos(θ) = (a·b) / (|a| × |b|)
-    - a·b = 点积 = 对应元素相乘再求和
-    - |a| = 模 = 各元素平方和的平方根
-    """
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = sum(x * x for x in a) ** 0.5
-    norm_b = sum(x * x for x in b) ** 0.5
-    return dot / (norm_a * norm_b) if norm_a and norm_b else 0.0
-
-
-# ============================================================
-# RAG 切分
+# RAG 切分（长文档分块）
 # ============================================================
 
 def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> list[str]:
@@ -111,11 +188,8 @@ def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> li
     为什么切分？
     - 长文档压成一个向量会"语义模糊"（什么都像，什么都不突出）
     - 切成小块后，每块有自己的向量，检索精度更高
-
-    参数说明：
-    - chunk_size=500：每块约 500 字符（太大语义模糊，太小信息不完整）
-    - chunk_overlap=100：相邻块重叠 100 字符（避免"一句话被切在中间"）
     """
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
@@ -125,78 +199,36 @@ def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> li
 
 
 # ============================================================
-# 存储（写入）
+# L3 用户画像（SQLite）
 # ============================================================
 
-def save_research(topic: str, content: str | list[str], sources: list[str] | None = None) -> None:
-    """
-    存研究结论：长内容先切分，每块一条记忆。
-
-    参数：
-    - topic: 记忆主题（如"用户家乡"），用于后续检索和去重
-    - content: 长文本或已切分的列表（自动判断）
-    - sources: 来源链接（可选）
-
-    关键逻辑：
-    1. content 如果是长字符串 → 先切分成多个块
-    2. 每块用 MD5(topic:i) 作为 id（同一 topic 的不同块不会冲突）
-    3. 调用 _embed 把文本转成向量
-    4. REPLACE INTO：同 id 的记录会被覆盖（不是重复插入）
-    """
-    texts = content if isinstance(content, list) else split_text(content)
-    conn = _get_db()
-    for i, text in enumerate(texts):
-        # MD5 截断取前 12 位作为 id（短但唯一）
-        key = hashlib.md5(f"{topic}:{i}".encode()).hexdigest()[:12]
-        emb = _embed(text)
-        conn.execute(
-            "REPLACE INTO memories (id, topic, content, sources, embedding) VALUES (?, ?, ?, ?, ?)",
-            (key, topic, text, json.dumps(sources or []), json.dumps(emb)),
+def _get_profile_db() -> sqlite3.Connection:
+    """获取画像库连接（user_profile 表）。"""
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS user_profile (
+            key TEXT PRIMARY KEY,
+            value TEXT,
+            updated_at REAL
         )
-    conn.commit()  # 写入磁盘（不 commit 数据会丢）
+    """)
+    return conn
+
+
+def save_profile(key: str, value: str) -> None:
+    """存一条用户画像（如家乡/兴趣）。"""
+    conn = _get_profile_db()
+    conn.execute(
+        "REPLACE INTO user_profile (key, value, updated_at) VALUES (?, ?, ?)",
+        (key, value, time.time()),
+    )
+    conn.commit()
     conn.close()
 
 
-# ============================================================
-# 检索（读取）
-# ============================================================
-
-def search_research(query: str, limit: int = 3) -> list[dict]:
-    """
-    按语义检索相关研究结论。
-
-    流程：
-    1. 把查询词转成向量
-    2. 取出数据库里所有记忆的向量
-    3. 逐一计算与查询的余弦相似度
-    4. 按相似度降序排序，返回 top N
-
-    返回格式：[{"entity": {"topic": ..., "text": ..., "sources": ...}, "score": 0.829}, ...]
-    """
-    query_emb = _embed(query)
-    conn = _get_db()
-    rows = conn.execute("SELECT id, topic, content, sources, embedding FROM memories").fetchall()
+def load_profiles() -> list[dict]:
+    """返回全部用户画像，如 [{"key": "家乡", "value": "武汉"}, ...]。"""
+    conn = _get_profile_db()
+    rows = conn.execute("SELECT key, value FROM user_profile").fetchall()
     conn.close()
-
-    scored = []
-    for row in rows:
-        emb = json.loads(row[4])
-        score = _cosine_similarity(query_emb, emb)
-        scored.append({
-            "entity": {"topic": row[1], "text": row[2], "sources": json.loads(row[3])},
-            "score": score,
-        })
-    scored.sort(key=lambda x: x["score"], reverse=True)
-    return scored[:limit]
-
-
-# ============================================================
-# 统计
-# ============================================================
-
-def memory_count() -> int:
-    """返回记忆库当前记录数（Web 界面侧边栏实时显示）。"""
-    conn = _get_db()
-    count = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
-    conn.close()
-    return count
+    return [{"key": r[0], "value": r[1]} for r in rows]

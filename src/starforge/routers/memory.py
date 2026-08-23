@@ -1,7 +1,7 @@
 from fastapi import APIRouter
 
-from starforge.schemas.memory import MemoryCountResponse, MemorySearchRequest, MemorySearchResponse
-from starforge.memory import memory_count, search_research
+from starforge.schemas.memory import MemoryCountResponse, MemoryDeleteResponse, MemoryProfileResponse, MemorySearchRequest, MemorySearchResponse
+from starforge.memory import delete_research, load_profiles, memory_count, search_research
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
 
@@ -23,3 +23,22 @@ def search(req: MemorySearchRequest):
         return MemorySearchResponse(hits=[h["entity"] for h in hits])
     except Exception as exc:
         return MemorySearchResponse(hits=[], error=str(exc)[:100])
+
+@router.delete("/delete/topic/{topic}")
+def delete_topic_memory(topic: str):
+    """按主题删除记忆。"""
+    try:
+        delete_count = delete_research(topic)
+        return MemoryDeleteResponse(topic=topic,deleted=delete_count)
+    except Exception as e:
+        return MemoryDeleteResponse(topic=topic,deleted=0,error=str(e))
+
+
+@router.get("/profiles", response_model=MemoryProfileResponse)
+def profiles():
+    """返回用户画像（L3）。"""
+    try:
+        return MemoryProfileResponse(profiles=load_profiles())
+    except Exception as exc:
+        return MemoryProfileResponse(profiles=[], error=str(exc)[:100])
+

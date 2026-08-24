@@ -35,6 +35,7 @@ class TavilyProvider(SearchProvider):
         ]
 
 
+#同时能做搜索 + 抓取
 class FirecrawlProvider(SearchProvider):
     """用 Firecrawl 搜索（返回标题/URL/描述）。"""
 

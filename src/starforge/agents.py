@@ -1,0 +1,203 @@
+"""专家 Agent 定义：工具 + create_agent 创建。
+
+本文件只负责"有哪些工具、怎么构建每个专家 Agent"，
+不涉及 LangGraph 图的节点编排（那些在 multiagent.py）。
+"""
+
+import httpx
+from langchain.agents import create_agent
+from langchain_core.tools import tool
+from langchain_deepseek import ChatDeepSeek
+
+from starforge.config import settings
+from starforge.astronomy import plan_observation
+from starforge.memory import save_research, search_research
+from starforge.nasa import apod, neo_browse
+from starforge.tools.fetch import fetch_text
+from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
+
+
+def _build_llm() -> ChatDeepSeek:
+    return ChatDeepSeek(
+        model=settings.deepseek_model,
+        api_key=settings.deepseek_api_key,
+        temperature=0.3,
+        http_client=httpx.Client(trust_env=False),
+    )
+
+
+# ========== 研究员专家工具 ==========
+
+@tool
+def search_web(query: str) -> str:
+    """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。
+
+    内部按顺序尝试 Firecrawl → Tavily → 博查，配额不足时自动切换。"""
+    provider = FallbackProvider([
+        FirecrawlProvider(settings.firecrawl_api_key),
+        TavilyProvider(settings.tavily_api_key),
+        BochaProvider(settings.bocha_api_key),
+    ])
+    try:
+        results = provider.search(query)
+        return "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
+    except Exception as exc:
+        return f"搜索失败：{exc}。请基于已知知识回答，不要编造。"
+
+
+@tool
+def fetch_web_page(url: str) -> str:
+    """打开给定网页 URL，提取正文全文。搜索摘要不够用时，用它获取原文细节。"""
+    try:
+        return fetch_text(url)
+    except Exception as exc:
+        return f"抓取失败：{exc}"
+
+
+def build_researcher():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[search_web, fetch_web_page],
+        system_prompt=(
+            "你是 StarForge 太空研究员专家。用户会提出太空/天文问题，"
+            "请给文章起一个有深度的名字"
+            "请用搜索工具收集真实资料，输出一份**格式完整、结构规范、内容丰富、报告详细**的 Markdown 调研报告。\n\n"
+            "## 报告格式（严格遵循）：\n"
+            "# {研究主题}\n"
+            "> {一句话核心结论}\n\n"
+            "## 📋 执行摘要\n"
+            "- 用 3-5 个要点概括全文，每个要点后标注来源\n\n"
+            "## 🧭 背景\n"
+            "- 为什么研究这个主题、相关背景信息\n\n"
+            "## 🔍 主要发现\n"
+            "### {发现一}\n"
+            "- 先给结论，再展开分析（带数据，标注来源）\n"
+            "### {发现二}\n"
+            "- ...\n\n"
+            "## 🎯 结论与建议\n"
+            "- 研究结论 + 下一步建议\n\n"
+            "## 📚 来源\n"
+            "- 每个来源一行：{标题} - {URL}\n\n"
+            "## 写作规则：\n"
+            "1. 每个事实主张都必须标注来源\n"
+            "2. H1 只用于主题标题，分节用 H2，子节用 H3\n"
+            "3. 每段一个核心观点，不超过 4 句\n"
+            "4. 3 项以上数据对比时用 Markdown 表格\n"
+            "5. 内容基于搜索到的真实资料，绝不编造\n"
+            "6. 先判断资料是否够全面，不够就继续搜索，直到能完整回答\n"
+            "7. 搜索摘要信息不足时（需要具体数据/原文细节），用 fetch_web_page 打开来源网页抓取全文补充\n"
+            "8. 调用搜索/抓取工具时静默执行，不要输出'我来搜索/让我搜索'等过程性文字，只在最后一次性输出完整报告"
+        ),
+    )
+
+
+# ========== 观星专家工具 ==========
+
+@tool
+def observe_sky(target: str, location: str = "北京") -> str:
+    """生成观星观测计划：给定天体名（如木星/天狼星）和地点（如上海），返回最佳观测时间和方位。"""
+    try:
+        return plan_observation(target, location)
+    except Exception as exc:
+        return f"观测规划失败：{exc}。请确认天体名和地点是否正确。"
+
+
+def build_observer():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[observe_sky],
+        system_prompt=(
+            "你是 StarForge 观星规划专家。用户会问观测问题（如'今晚看木星'），"
+            "请判断目标天体（木星/火星/天狼星等）和地点，调用观测工具生成观测计划。\n"
+            "然后把它组织成**专业与通俗兼顾**的观测指南，分两部分输出：\n"
+            "## 🔭 专业观测参数\n"
+            "- 保留精确数据：天体名称（含英文）、高度角、方位角，用清晰列表/表格列出\n"
+            "## 🌟 通俗解读\n"
+            "- 把专业参数翻译成人话：方位角→'面朝哪个方向'、高度角→'在天上多高'\n"
+            "- 补充实用提示：什么时候看、怎么找、注意什么\n"
+            "- 语气亲切，像朋友教你观星"
+        ),
+    )
+
+
+# ========== 数据研究员专家工具 ==========
+
+@tool
+def nasa_apod(date: str = "") -> str:
+    """获取 NASA 每日天文图片（APOD）的标题、说明和链接。"""
+    return apod(date)
+
+
+@tool
+def nasa_neo(limit: int = 5) -> str:
+    """获取近地天体（小行星）的结构化数据：名称、直径、是否危险。"""
+    return neo_browse(limit)
+
+
+def build_data_researcher():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[nasa_apod, nasa_neo, search_web],
+        system_prompt="你是 StarForge 航天数据研究员。用户想要权威航天数据（如每日天文图、"
+        "小行星、近地天体）时，用 NASA 工具获取结构化数据，必要时用搜索补充背景。",
+    )
+
+
+# ========== 记忆子 Agent 工具 ==========
+
+@tool
+def memory_save(content: str, topic: str = "auto") -> str:
+    """将内容存入长期记忆库。topic 用于标识记忆主题。"""
+    save_research(topic, content)
+    return f"已存入「{topic}」"
+
+
+@tool
+def memory_search(query: str) -> str:
+    """检索长期记忆。"""
+    hits = search_research(query)
+    if not hits:
+        return "无相关记忆"
+    return "\n".join(h["entity"].get("text", "") for h in hits)
+
+
+def build_memory_creator():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[memory_save],
+        system_prompt=(
+            "你是记忆创建专家。根据内容类型决定如何处理并存入记忆：\n"
+            "- 研究报告：压缩成精炼摘要，务必保留：核心结论、关键数据、重要发现、来源信息；能覆盖问题即可，不过度展开\n"
+            "- 用户偏好（位置/兴趣/习惯）：直接提取关键信息（一句话）\n"
+            "- 其他知识：提取核心要点（1-3句话）\n"
+            "处理完后调用 memory_save(content=处理后内容, topic=主题) 工具存入记忆库。"
+        ),
+    )
+
+
+def build_memory_updater():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[memory_save, memory_search],
+        system_prompt=(
+            "你是记忆更新专家。用户会给你旧记忆和新内容。\n"
+            "根据内容类型决定如何合并：\n"
+            "- 研究报告：合并摘要，保留旧记忆的重要信息+新内容的补充。务必保留：核心结论、关键数据、重要发现、来源信息；能覆盖问题即可，不过度展开\n"
+            "- 用户偏好：直接替换（新值覆盖旧值）\n"
+            "- 其他知识：追加或合并成更完整的版本\n"
+            "合并完后调用 memory_save(content=合并后内容, topic=主题) 工具覆盖存入记忆库。"
+        ),
+    )
+
+
+# Agent 单例（模块加载时构建一次，复用）
+researcher_agent = build_researcher()
+observer_agent = build_observer()
+data_researcher_agent = build_data_researcher()
+memory_creator_agent = build_memory_creator()
+memory_updater_agent = build_memory_updater()

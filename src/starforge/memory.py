@@ -232,3 +232,27 @@ def load_profiles() -> list[dict]:
     rows = conn.execute("SELECT key, value FROM user_profile").fetchall()
     conn.close()
     return [{"key": r[0], "value": r[1]} for r in rows]
+
+
+def list_research(limit: int = 50) -> list[dict]:
+    """列出 Milvus 记忆库全部记忆。
+
+    正文在 metadata.data（Mem0 存储正文的字段），
+    created_at/updated_at 也在 metadata 里（Mem0 自动写入）。
+    """
+    client = _milvus_client()
+    if not client.has_collection(COLLECTION):
+        return []
+    res = client.query(
+        COLLECTION,
+        filter='',
+        output_fields=['id', 'metadata'],
+        limit=limit,
+    )
+    return [{
+        "id": r["id"],
+        "topic": r.get("metadata", {}).get("topic", ""),
+        "text": r.get("metadata", {}).get("data", ""),
+        "sources": r.get("metadata", {}).get("sources", []),
+        "created_at": r.get("metadata", {}).get("created_at", ""),
+    } for r in res]

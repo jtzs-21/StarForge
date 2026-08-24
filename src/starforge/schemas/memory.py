@@ -36,3 +36,9 @@ class MemoryProfileResponse(BaseModel):
     profiles: list[dict]
     error: str | None = None
 
+
+class MemoryListResponse(BaseModel):
+    """列出数据库所有数据"""
+    memories: list[dict]
+    total: int
+    error: str | None = None

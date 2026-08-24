@@ -1,7 +1,7 @@
 from fastapi import APIRouter
 
-from starforge.schemas.memory import MemoryCountResponse, MemoryDeleteResponse, MemoryProfileResponse, MemorySearchRequest, MemorySearchResponse
-from starforge.memory import delete_research, load_profiles, memory_count, search_research
+from starforge.schemas.memory import MemoryCountResponse, MemoryDeleteResponse, MemoryListResponse, MemoryProfileResponse, MemorySearchRequest, MemorySearchResponse
+from starforge.memory import delete_research, list_research, load_profiles, memory_count, search_research
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
 
@@ -42,3 +42,12 @@ def profiles():
     except Exception as exc:
         return MemoryProfileResponse(profiles=[], error=str(exc)[:100])
 
+
+@router.get("/list", response_model=MemoryListResponse)
+def list_memories():
+    """列出记忆库全部记忆。"""
+    try:
+        mems = list_research()
+        return MemoryListResponse(memories=mems, total=len(mems))
+    except Exception as exc:
+        return MemoryListResponse(memories=[], total=0, error=str(exc)[:100])

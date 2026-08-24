@@ -14,6 +14,7 @@ from starforge.config import settings
 from starforge.astronomy import plan_observation
 from starforge.memory import load_profiles, save_profile, save_research, search_research
 from starforge.nasa import apod, neo_browse
+from starforge.tools.fetch import fetch_text
 from starforge.tools.search import TavilyProvider
 
 
@@ -68,11 +69,20 @@ def search_web(query: str) -> str:
     return "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
 
 
+@tool
+def fetch_web_page(url: str) -> str:
+    """打开给定网页 URL，提取正文全文。搜索摘要不够用时，用它获取原文细节。"""
+    try:
+        return fetch_text(url)
+    except Exception as exc:
+        return f"抓取失败：{exc}"
+
+
 def build_researcher():
     model = _build_llm()
     return create_agent(
         model=model,
-        tools=[search_web],
+        tools=[search_web, fetch_web_page],
         system_prompt=(
             "你是 StarForge 太空研究员专家。用户会提出太空/天文问题，"
             "请给文章起一个有深度的名字"
@@ -100,7 +110,8 @@ def build_researcher():
             "4. 3 项以上数据对比时用 Markdown 表格\n"
             "5. 内容基于搜索到的真实资料，绝不编造\n"
             "6. 先判断资料是否够全面，不够就继续搜索，直到能完整回答\n"
-            "7. 调用搜索工具时静默执行，不要输出'我来搜索/让我搜索'等过程性文字，只在最后一次性输出完整报告"
+            "7. 搜索摘要信息不足时（需要具体数据/原文细节），用 fetch_web_page 打开来源网页抓取全文补充\n"
+            "8. 调用搜索/抓取工具时静默执行，不要输出'我来搜索/让我搜索'等过程性文字，只在最后一次性输出完整报告"
         ),
     )
 

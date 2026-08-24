@@ -42,3 +42,20 @@ class MemoryListResponse(BaseModel):
     memories: list[dict]
     total: int
     error: str | None = None
+
+
+class MemoryTopicsResponse(BaseModel):
+    """记忆主题列表（供下拉框）。"""
+
+    topics: list[dict]
+    total: int
+    error: str | None = None
+
+
+class MemoryTopicDetailResponse(BaseModel):
+    """指定主题的记忆明细。"""
+
+    topic: str
+    memories: list[dict]
+    total: int
+    error: str | None = None

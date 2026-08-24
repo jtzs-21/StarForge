@@ -1,7 +1,7 @@
 from fastapi import APIRouter
 
-from starforge.schemas.memory import MemoryCountResponse, MemoryDeleteResponse, MemoryListResponse, MemoryProfileResponse, MemorySearchRequest, MemorySearchResponse
-from starforge.memory import delete_research, list_research, load_profiles, memory_count, search_research
+from starforge.schemas.memory import MemoryCountResponse, MemoryDeleteResponse, MemoryListResponse, MemoryProfileResponse, MemorySearchRequest, MemorySearchResponse, MemoryTopicDetailResponse, MemoryTopicsResponse
+from starforge.memory import delete_research, list_by_topic, list_research, list_topics, load_profiles, memory_count, search_research
 
 router = APIRouter(prefix="/api/memory", tags=["memory"])
 
@@ -51,3 +51,23 @@ def list_memories():
         return MemoryListResponse(memories=mems, total=len(mems))
     except Exception as exc:
         return MemoryListResponse(memories=[], total=0, error=str(exc)[:100])
+
+
+@router.get("/topics", response_model=MemoryTopicsResponse)
+def topics():
+    """列出记忆库所有主题及条数（供下拉框）。"""
+    try:
+        topics = list_topics()
+        return MemoryTopicsResponse(topics=topics, total=len(topics))
+    except Exception as exc:
+        return MemoryTopicsResponse(topics=[], total=0, error=str(exc)[:100])
+
+
+@router.get("/topic/{topic}", response_model=MemoryTopicDetailResponse)
+def topic_detail(topic: str):
+    """列出指定主题的记忆明细。"""
+    try:
+        mems = list_by_topic(topic)
+        return MemoryTopicDetailResponse(topic=topic, memories=mems, total=len(mems))
+    except Exception as exc:
+        return MemoryTopicDetailResponse(topic=topic, memories=[], total=0, error=str(exc)[:100])

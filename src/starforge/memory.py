@@ -256,3 +256,46 @@ def list_research(limit: int = 50) -> list[dict]:
         "sources": r.get("metadata", {}).get("sources", []),
         "created_at": r.get("metadata", {}).get("created_at", ""),
     } for r in res]
+
+
+def list_topics() -> list[dict]:
+    """列出记忆库所有主题及条数（供前端下拉框）。
+
+    返回：[{"topic": "木星大红斑", "count": 10}, ...]，按条数降序。
+    """
+    client = _milvus_client()
+    if not client.has_collection(COLLECTION):
+        return []
+    res = client.query(
+        COLLECTION,
+        filter='',
+        output_fields=['metadata'],
+        limit=10000,
+    )
+    counts: dict[str, int] = {}
+    for r in res:
+        topic = r.get("metadata", {}).get("topic", "")
+        counts[topic] = counts.get(topic, 0) + 1
+    return [
+        {"topic": t, "count": n}
+        for t, n in sorted(counts.items(), key=lambda x: x[1], reverse=True)
+    ]
+
+
+def list_by_topic(topic: str, limit: int = 100) -> list[dict]:
+    """列出指定主题下的全部记忆条目。"""
+    client = _milvus_client()
+    if not client.has_collection(COLLECTION):
+        return []
+    res = client.query(
+        COLLECTION,
+        filter=f'metadata["topic"] == "{topic}"',
+        output_fields=['id', 'metadata'],
+        limit=limit,
+    )
+    return [{
+        "id": r["id"],
+        "text": r.get("metadata", {}).get("data", ""),
+        "sources": r.get("metadata", {}).get("sources", []),
+        "created_at": r.get("metadata", {}).get("created_at", ""),
+    } for r in res]

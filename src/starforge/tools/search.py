@@ -1,3 +1,4 @@
+import httpx
 from pydantic import BaseModel
 from firecrawl import Firecrawl
 from tavily import TavilyClient
@@ -49,6 +50,37 @@ class FirecrawlProvider(SearchProvider):
                 content=getattr(r, "description", "") or "",
             )
             for r in (resp.web or [])
+        ]
+
+
+class BochaProvider(SearchProvider):
+    """用博查 AI 搜索（国内直连，返回标题/URL/摘要）。"""
+
+    _URL = "https://api.bochaai.com/v1/web-search"
+
+    def __init__(self, api_key: str):
+        self._api_key = api_key
+
+    def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+        resp = httpx.post(
+            self._URL,
+            headers={
+                "Authorization": f"Bearer {self._api_key}",
+                "Content-Type": "application/json",
+            },
+            json={"query": query, "summary": True, "count": max_results, "freshness": "noLimit"},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        pages = data.get("data", {}).get("webPages", {}).get("value", [])
+        return [
+            SearchResult(
+                url=p.get("url", ""),
+                title=p.get("name", ""),
+                content=p.get("summary", p.get("snippet", "")),
+            )
+            for p in pages
         ]
 
 

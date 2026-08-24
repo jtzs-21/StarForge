@@ -15,7 +15,7 @@ from starforge.astronomy import plan_observation
 from starforge.memory import load_profiles, save_profile, save_research, search_research
 from starforge.nasa import apod, neo_browse
 from starforge.tools.fetch import fetch_text
-from starforge.tools.search import FallbackProvider, FirecrawlProvider, TavilyProvider
+from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
 
 
 class AgentState(TypedDict):
@@ -69,6 +69,7 @@ def search_web(query: str) -> str:
     provider = FallbackProvider([
         FirecrawlProvider(settings.firecrawl_api_key),
         TavilyProvider(settings.tavily_api_key),
+        BochaProvider(settings.bocha_api_key),
     ])
     try:
         results = provider.search(query)

@@ -15,7 +15,7 @@ from starforge.astronomy import plan_observation
 from starforge.memory import load_profiles, save_profile, save_research, search_research
 from starforge.nasa import apod, neo_browse
 from starforge.tools.fetch import fetch_text
-from starforge.tools.search import FirecrawlProvider
+from starforge.tools.search import FallbackProvider, FirecrawlProvider, TavilyProvider
 
 
 class AgentState(TypedDict):
@@ -63,9 +63,14 @@ def _history_text(state: AgentState) -> str:
 
 @tool
 def search_web(query: str) -> str:
-    """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。"""
+    """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。
+
+    内部按顺序尝试 Firecrawl → Tavily，配额不足时自动切换。"""
+    provider = FallbackProvider([
+        FirecrawlProvider(settings.firecrawl_api_key),
+        TavilyProvider(settings.tavily_api_key),
+    ])
     try:
-        provider = FirecrawlProvider(settings.firecrawl_api_key)
         results = provider.search(query)
         return "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
     except Exception as exc:

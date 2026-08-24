@@ -52,6 +52,22 @@ class FirecrawlProvider(SearchProvider):
         ]
 
 
+class FallbackProvider(SearchProvider):
+    """按顺序尝试多个 provider，第一个成功就返回（配额不足时自动切换）。"""
+
+    def __init__(self, providers: list[SearchProvider]):
+        self._providers = providers
+
+    def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+        errors = []
+        for p in self._providers:
+            try:
+                return p.search(query, max_results=max_results)
+            except Exception as exc:
+                errors.append(f"{type(p).__name__}: {exc}")
+        raise RuntimeError("所有搜索 provider 均失败；" + "；".join(errors))
+
+
 class StubProvider(SearchProvider):
     """测试用：返回固定结果，不联网。"""
 

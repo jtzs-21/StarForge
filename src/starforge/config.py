@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-v4-flash"
     tavily_api_key: str = ""
+    firecrawl_api_key: str = ""
     embedding_api_key: str = ""
     embedding_base_url: str = ""
     embedding_model: str = ""

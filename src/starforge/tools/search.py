@@ -1,4 +1,5 @@
 from pydantic import BaseModel
+from firecrawl import Firecrawl
 from tavily import TavilyClient
 
 from starforge.config import settings
@@ -30,6 +31,24 @@ class TavilyProvider(SearchProvider):
                 url=r["url"], title=r.get("title", ""), content=r.get("content", "")
             )
             for r in resp.get("results", [])
+        ]
+
+
+class FirecrawlProvider(SearchProvider):
+    """用 Firecrawl 搜索（返回标题/URL/描述）。"""
+
+    def __init__(self, api_key: str):
+        self._client = Firecrawl(api_key=api_key)
+
+    def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
+        resp = self._client.search(query, limit=max_results)
+        return [
+            SearchResult(
+                url=r.url,
+                title=getattr(r, "title", "") or "",
+                content=getattr(r, "description", "") or "",
+            )
+            for r in (resp.web or [])
         ]
 
 

@@ -84,9 +84,6 @@ def researcher_node(state: AgentState) -> dict:
             answer = msg.content
             break
 
-    if memories:
-        answer = answer + f"\n\n> 📚 来源：本回答参考了 {len(memories)} 条历史研究记忆"
-
     return {"answer": answer, "memory_hits": len(memories), "conversation": [f"助手：{answer}"]}
 
 

@@ -64,9 +64,13 @@ def _history_text(state: AgentState) -> str:
 @tool
 def search_web(query: str) -> str:
     """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。"""
-    provider = TavilyProvider(settings.tavily_api_key)
-    results = provider.search(query)
-    return "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
+    try:
+        provider = TavilyProvider(settings.tavily_api_key)
+        results = provider.search(query)
+        return "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
+    except Exception as exc:
+        return f"搜索失败：{exc}。请基于已知知识回答，不要编造。"
+
 
 
 @tool
@@ -550,6 +554,7 @@ def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 并为它们打上 ('researcher:<run_id>', ...) 这样的路径标签。
     graph = graph or build_multiagent()
     config = {"configurable": {"thread_id": thread_id}}
+    _progress_done = set()  # 去重：同一次工具调用只提示一次
     for event in graph.stream(
         {"request": request, "retry_count": 0},
         config=config,
@@ -573,7 +578,21 @@ def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 if getattr(msg, "type", "") == "tool":
                     continue
                 c = getattr(msg, "content", "") or ""
-                if not c or getattr(msg, "tool_call_chunks", None) or _is_process_text(c):
+                # 工具调用 → 输出搜索进度提示（不输出结果正文）
+                chunks = getattr(msg, "tool_call_chunks", None) or getattr(msg, "tool_calls", None)
+                if chunks:
+                    for tc in chunks:
+                        name = tc.get("name", "")
+                        key = f"{name}:{tc.get('id', '')}"
+                        if key in _progress_done:
+                            continue
+                        _progress_done.add(key)
+                        if name == "search_web":
+                            yield "\n🔍 正在搜索相关资料…\n"
+                        elif name == "fetch_web_page":
+                            yield "\n📄 正在读取网页原文…\n"
+                    continue
+                if not c or _is_process_text(c):
                     continue
                 yield c
             else:  # 主图消息（闲聊等直接 LLM 的专家）

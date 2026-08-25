@@ -1,9 +1,9 @@
 """StarForge 统一启动入口：python main.py [web|api]
 
 - 默认（无参数）→ 启动 Streamlit Web 界面（主入口）
-.venv\Scripts\python.exe main.py
+python main.py
 
-- .venv\Scripts\python.exe main.py api → 启动 FastAPI 后端服务
+- python main.py api → 启动 FastAPI 后端服务（带热加载）
 """
 import subprocess
 import sys
@@ -21,7 +21,7 @@ def run_api():
     """启动 FastAPI 后端服务（程序接口）。"""
     import uvicorn
     try:
-        uvicorn.run("starforge.api:app", host="127.0.0.1", port=8000)
+        uvicorn.run("starforge.api:app", host="127.0.0.1", port=8000, reload=True)
     except KeyboardInterrupt:
         print("\n后端服务已停止。")
 

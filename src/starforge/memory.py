@@ -103,7 +103,9 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
             user_id=USER_ID,
             metadata={"topic": topic, "sources": sources or []},
         )
-    _milvus_client().flush(COLLECTION)  # 落盘，避免异步写入在进程退出时丢失
+    # 用 Mem0 自己的 client flush，确保写入落盘、立即可见
+    # （我们自己的 _milvus_client flush 不到 Mem0 的写入管道）
+    mem.vector_store.client.flush(COLLECTION)
 
 
 # 时间衰减配置

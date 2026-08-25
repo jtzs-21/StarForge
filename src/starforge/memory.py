@@ -73,8 +73,16 @@ def _get_memory() -> Memory:
 
 
 def _milvus_client() -> MilvusClient:
-    """直连 Milvus 做统计/删除（绕过 Mem0 的事实提取）。"""
-    return MilvusClient(uri=settings.milvus_uri, token="")
+    """直连 Milvus 做统计/删除（绕过 Mem0 的事实提取）。
+
+    consistency_level="Session"：确保刚写入的数据立即可见
+    （默认 Bounded staleness 允许 ~5 秒延迟，会导致写入后查询不到）。
+    """
+    return MilvusClient(
+        uri=settings.milvus_uri,
+        token="",
+        consistency_level="Session",
+    )
 
 
 # ============================================================
@@ -95,6 +103,7 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
             user_id=USER_ID,
             metadata={"topic": topic, "sources": sources or []},
         )
+    _milvus_client().flush(COLLECTION)  # 落盘，避免异步写入在进程退出时丢失
 
 
 # 时间衰减配置

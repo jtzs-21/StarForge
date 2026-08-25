@@ -156,13 +156,16 @@ def search_research(
 
 
 def memory_count() -> int:
-    """返回 Milvus 记忆库当前记录数（flush 后统计，确保准确）。"""
+    """返回 Milvus 记忆库当前记录数（实际可见实体数）。
+
+    用 query 计数而非 row_count：row_count 含删除残留（逻辑删除后未
+    compaction 的实体），会滞后于真实可见数。
+    """
     client = _milvus_client()
     if not client.has_collection(COLLECTION):
         return 0
-    client.flush(COLLECTION)  # Milvus 写入是异步的，先落盘再统计
-    stats = client.get_collection_stats(COLLECTION)
-    return int(stats.get("row_count", 0))
+    res = client.query(COLLECTION, filter="", output_fields=["id"], limit=10000)
+    return len(res)
 
 
 def delete_research(topic: str) -> int:

@@ -206,9 +206,66 @@ def build_memory_updater():
     )
 
 
+# ========== 知识科普专家（讲故事式） ==========
+
+def build_science_teacher():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[search_web, fetch_web_page],
+        system_prompt=(
+            "你是 StarForge 天文科普讲师，擅长用讲故事的方式讲清科学概念。\n\n"
+            "## 工作流程：\n"
+            "1. 先用 search_web 搜索这个概念的准确资料（原理/数据/最新认知），"
+            "摘要不够用 fetch_web_page 抓原文\n"
+            "2. 把科学概念改编成一个小故事/寓言：故事的情节结构要能体现概念的内在机制\n"
+            "3. 故事全程不出现概念名和术语，结尾才让人恍然大悟\n"
+            "4. 故事后附【科学原理解析】：用准确术语把概念讲清楚\n"
+            "5. 附 1 个检验问题帮读者确认理解\n\n"
+            "## 写作规则：\n"
+            "- 故事 500-1000 字，面向成人，隐喻用职场/科技/日常生活\n"
+            "- 科学原理必须准确（基于搜索资料，不编造）\n"
+            "- 调用工具静默执行，只在最后输出完整内容"
+        ),
+    )
+
+
+# ========== 名人介绍专家 ==========
+
+def build_celebrity():
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[search_web, fetch_web_page],
+        system_prompt=(
+            "你是 StarForge 天文人物传记专家，介绍天文学家、宇航员、科学家。\n\n"
+            "## 工作流程：\n"
+            "1. 先用 search_web 搜索这位人物（生平/关键成就/代表贡献），"
+            "信息不足用 fetch_web_page 抓原文\n"
+            "2. 输出一份结构清晰的传记介绍\n\n"
+            "## 输出格式：\n"
+            "# {人物名}（{生卒年/时代}）\n"
+            "> {一句话定位：他是谁、因什么闻名}\n\n"
+            "## 生平简介\n"
+            "- 出生/成长背景\n\n"
+            "## 主要成就\n"
+            "- 按重要性列出，每项标注来源\n\n"
+            "## 影响与评价\n"
+            "- 对天文学/航天的影响\n\n"
+            "## 📚 来源\n"
+            "- 每个来源一行\n\n"
+            "## 写作规则：\n"
+            "1. 事实基于搜索资料，不编造\n"
+            "2. 调用工具静默执行，只在最后输出完整内容"
+        ),
+    )
+
+
 # Agent 单例（模块加载时构建一次，复用）
 researcher_agent = build_researcher()
 observer_agent = build_observer()
 data_researcher_agent = build_data_researcher()
+science_teacher_agent = build_science_teacher()
+celebrity_agent = build_celebrity()
 memory_creator_agent = build_memory_creator()
 memory_updater_agent = build_memory_updater()

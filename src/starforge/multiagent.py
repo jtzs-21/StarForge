@@ -8,11 +8,13 @@ from langgraph.types import Overwrite
 
 from starforge.agents import (
     _build_llm,
+    celebrity_agent,
     data_researcher_agent,
     memory_creator_agent,
     memory_updater_agent,
     observer_agent,
     researcher_agent,
+    science_teacher_agent,
 )
 from starforge.memory import load_profiles, save_profile, search_research
 
@@ -108,6 +110,40 @@ def observer_node(state: AgentState) -> dict:
 
 def data_researcher_node(state: AgentState) -> dict:
     result = data_researcher_agent.invoke(
+        {"messages": [
+            {"role": "system", "content": f"请结合对话历史理解用户意图。{_history_text(state)}"},
+            {"role": "user", "content": state["request"]},
+        ]}
+    )
+    answer = ""
+    for msg in reversed(result["messages"]):
+        if msg.type == "ai" and msg.content:
+            answer = msg.content
+            break
+    return {"answer": answer, "conversation": [f"助手：{answer}"]}
+
+
+# ========== 知识科普专家节点 ==========
+
+def science_teacher_node(state: AgentState) -> dict:
+    result = science_teacher_agent.invoke(
+        {"messages": [
+            {"role": "system", "content": f"请结合对话历史理解用户意图。{_history_text(state)}"},
+            {"role": "user", "content": state["request"]},
+        ]}
+    )
+    answer = ""
+    for msg in reversed(result["messages"]):
+        if msg.type == "ai" and msg.content:
+            answer = msg.content
+            break
+    return {"answer": answer, "conversation": [f"助手：{answer}"]}
+
+
+# ========== 名人介绍专家节点 ==========
+
+def celebrity_node(state: AgentState) -> dict:
+    result = celebrity_agent.invoke(
         {"messages": [
             {"role": "system", "content": f"请结合对话历史理解用户意图。{_history_text(state)}"},
             {"role": "user", "content": state["request"]},
@@ -273,13 +309,16 @@ def supervisor_node(state: AgentState) -> dict:
     prompt = (
         "你是总指挥。判断用户请求的类型：\n"
         "- 想了解太空/天文知识、要一份研究 → research\n"
+        "- 想生动通俗地了解天文概念/原理（希望用故事讲清楚）→ teach\n"
+        "- 问某位天文学家/航天员/科学家的人物介绍 → person\n"
         "- 问观测（'今晚看什么/几点看'）→ observe\n"
         "- 要航天数据（'NASA/小行星/每日天文图/近地天体'）→ data\n"
         "- 日常闲聊 → chat\n"
         f"用户请求：{state['request']}\n"
         "结合对话历史理解请求（用户可能引用之前的内容）。"
         f"{_history_text(state)}\n"
-        '只输出 JSON：{"next": "research"} 或 {"next": "observe"} 或 {"next": "data"} 或 {"next": "chat"}'
+        '只输出 JSON：{"next": "research"} 或 {"next": "teach"} 或 {"next": "person"} '
+        '或 {"next": "observe"} 或 {"next": "data"} 或 {"next": "chat"}'
     )
     resp = llm.invoke(prompt)
     data = json.loads(_extract_json(resp.content))
@@ -289,6 +328,10 @@ def supervisor_node(state: AgentState) -> dict:
 def route_after_supervisor(state: AgentState) -> str:
     if state["next"] == "research":
         return "researcher"
+    if state["next"] == "teach":
+        return "science_teacher"
+    if state["next"] == "person":
+        return "celebrity"
     if state["next"] == "observe":
         return "observer"
     if state["next"] == "data":
@@ -302,6 +345,8 @@ def build_multiagent():
     graph.add_node("summarize", summarize_node)
     graph.add_node("supervisor", supervisor_node)
     graph.add_node("researcher", researcher_node)
+    graph.add_node("science_teacher", science_teacher_node)
+    graph.add_node("celebrity", celebrity_node)
     graph.add_node("chatbot", chatbot_node)
     graph.add_node("observer", observer_node)
     graph.add_node("data_researcher", data_researcher_node)
@@ -315,7 +360,8 @@ def build_multiagent():
     graph.add_conditional_edges(
         "supervisor",
         route_after_supervisor,
-        {"researcher": "researcher", "observer": "observer",
+        {"researcher": "researcher", "science_teacher": "science_teacher",
+         "celebrity": "celebrity", "observer": "observer",
          "data_researcher": "data_researcher", "chatbot": "chatbot"},
     )
     graph.add_edge("researcher", "reviewer")
@@ -324,6 +370,8 @@ def build_multiagent():
         route_after_review,
         {"researcher": "researcher", "memory_postprocess": "memory_postprocess", END: END}
     )
+    graph.add_edge("science_teacher", "memory_postprocess")
+    graph.add_edge("celebrity", "memory_postprocess")
     graph.add_edge("observer", "memory_postprocess")
     graph.add_edge("data_researcher", "memory_postprocess")
     graph.add_edge("chatbot", "memory_postprocess")
@@ -391,7 +439,7 @@ def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 if "memory_creator" in path_str or "memory_updater" in path_str:
                     continue
                 # 只放行专家子图（研究员/观星/数据）
-                if not any(p in path_str for p in ("researcher:", "observer:", "data_researcher:")):
+                if not any(p in path_str for p in ("researcher:", "science_teacher:", "celebrity:", "observer:", "data_researcher:")):
                     continue
                 if getattr(msg, "type", "") == "tool":
                     continue

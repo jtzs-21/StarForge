@@ -30,6 +30,10 @@ class AgentState(TypedDict):
     save_type: str
     profiles: list
     summary: str
+    # load_memory 节点统一注入，全图共享（专家/监督/记忆后处理都从这读）
+    memory_text: str   # 命中的记忆，格式化后的文本（给专家/supervisor 引用）
+    old_memory: str    # 最相关一条记忆正文（给 postprocess/updater 判断 update）
+    old_topic: str     # 最相关一条记忆的主题（updater 覆盖更新用）
     conversation: Annotated[list[str], operator.add]
 
 
@@ -54,17 +58,11 @@ def _history_text(state: AgentState) -> str:
 # ========== 研究员专家节点 ==========
 
 def researcher_node(state: AgentState) -> dict:
-    """研究员专家：先查长期记忆（命中引用），再研究，研究完存结论。"""
+    """研究员专家：引用 load_memory 注入的记忆，再研究。"""
     history = "\n".join(state.get("conversation", []))
     profiles = load_profiles()
     profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
-
-    # 用户显式询问历史（去年/以前/之前/很久）时，才检索超过 30 天的旧记忆
-    _asks_old = any(w in state["request"] for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
-    memories = search_research(state["request"], include_old=_asks_old)
-    memory_text = "\n".join(
-        f"- {m['entity'].get('text', '')}" for m in memories
-    ) if memories else "（无相关记忆）"
+    memory_text = state.get("memory_text", "") or "（无相关记忆）"
 
     result = researcher_agent.invoke(
         {"messages": [
@@ -86,15 +84,18 @@ def researcher_node(state: AgentState) -> dict:
             answer = msg.content
             break
 
-    return {"answer": answer, "memory_hits": len(memories), "conversation": [f"助手：{answer}"]}
+    return {"answer": answer, "conversation": [f"助手：{answer}"]}
 
 
 # ========== 观星专家节点 ==========
 
 def observer_node(state: AgentState) -> dict:
+    sys_content = f"请结合对话历史理解用户意图。{_history_text(state)}"
+    if state.get("memory_text"):
+        sys_content += "\n\n以下是长期记忆中的相关历史背景，可作参考：\n" + state["memory_text"]
     result = observer_agent.invoke(
         {"messages": [
-            {"role": "system", "content": f"请结合对话历史理解用户意图。{_history_text(state)}"},
+            {"role": "system", "content": sys_content},
             {"role": "user", "content": state["request"]},
         ]}
     )
@@ -109,9 +110,12 @@ def observer_node(state: AgentState) -> dict:
 # ========== 数据研究员专家节点 ==========
 
 def data_researcher_node(state: AgentState) -> dict:
+    sys_content = f"请结合对话历史理解用户意图。{_history_text(state)}"
+    if state.get("memory_text"):
+        sys_content += "\n\n以下是长期记忆中的相关历史背景，可作参考：\n" + state["memory_text"]
     result = data_researcher_agent.invoke(
         {"messages": [
-            {"role": "system", "content": f"请结合对话历史理解用户意图。{_history_text(state)}"},
+            {"role": "system", "content": sys_content},
             {"role": "user", "content": state["request"]},
         ]}
     )
@@ -126,16 +130,9 @@ def data_researcher_node(state: AgentState) -> dict:
 # ========== 知识科普专家节点 ==========
 
 def science_teacher_node(state: AgentState) -> dict:
-    # 查长期记忆（命中引用），避免重复讲已讲过的概念
-    memories = search_research(state["request"])
-    memory_text = "\n".join(
-        f"- {m['entity'].get('text', '')}" for m in memories
-    ) if memories else ""
     sys_content = f"请结合对话历史理解用户意图。{_history_text(state)}"
-    if memory_text:
-        sys_content += (
-            "\n\n以下是长期记忆中的相关研究结论（历史背景），可作参考：\n" + memory_text
-        )
+    if state.get("memory_text"):
+        sys_content += "\n\n以下是长期记忆中的相关历史背景，可作参考：\n" + state["memory_text"]
     result = science_teacher_agent.invoke(
         {"messages": [
             {"role": "system", "content": sys_content},
@@ -153,16 +150,9 @@ def science_teacher_node(state: AgentState) -> dict:
 # ========== 名人介绍专家节点 ==========
 
 def celebrity_node(state: AgentState) -> dict:
-    # 查长期记忆（命中引用），避免重复介绍已介绍过的人物
-    memories = search_research(state["request"])
-    memory_text = "\n".join(
-        f"- {m['entity'].get('text', '')}" for m in memories
-    ) if memories else ""
     sys_content = f"请结合对话历史理解用户意图。{_history_text(state)}"
-    if memory_text:
-        sys_content += (
-            "\n\n以下是长期记忆中的相关研究结论（历史背景），可作参考：\n" + memory_text
-        )
+    if state.get("memory_text"):
+        sys_content += "\n\n以下是长期记忆中的相关历史背景，可作参考：\n" + state["memory_text"]
     result = celebrity_agent.invoke(
         {"messages": [
             {"role": "system", "content": sys_content},
@@ -183,11 +173,16 @@ def chatbot_node(state: AgentState) -> dict:
     llm = _build_llm()
     profiles = load_profiles()
     profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
-    resp = llm.invoke(
-        f"你是友好的太空闲聊助手。请轻松地回答：{state['request']}"
-        f"{_history_text(state)}"
-        + (f"\n(已知用户画像：{profile_text}，回答可结合)" if profile_text else "")
-    )
+    sys = f"你是友好的太空闲聊助手。请轻松地回答：{state['request']}{_history_text(state)}"
+    if state.get("memory_text"):
+        sys += (
+            "\n\n以下是此前对话产生的相关内容（注意：是助手当时讲解的知识，"
+            "并非用户的原话）。若用户问'我之前是否问过X'，应确认'你之前问过'，"
+            "再转述当时讲解的结论，不要写成'你提到过'：\n" + state["memory_text"]
+        )
+    if profile_text:
+        sys += f"\n(已知用户画像：{profile_text}，回答可结合)"
+    resp = llm.invoke(sys)
     return {"answer": resp.content.strip(), "conversation": [f"助手：{resp.content.strip()}"]}
 
 
@@ -220,8 +215,7 @@ def route_after_review(state: AgentState) -> str:
 def memory_postprocess_node(state: AgentState) -> dict:
     """记忆后处理：LLM 判断是新增、更新还是跳过。"""
     llm = _build_llm()
-    old_memories = search_research(state["request"], limit=1)
-    old_text = old_memories[0]["entity"].get("text", "") if old_memories else ""
+    old_text = state.get("old_memory", "")
 
     prompt = (
         "你是记忆管理员。判断以下对话是否值得存入长期记忆。\n"
@@ -269,9 +263,8 @@ def memory_creator_node(state: AgentState) -> dict:
 
 def memory_updater_node(state: AgentState) -> dict:
     """记忆更新：调 memory_updater_agent 合并新旧记忆（topic 由 Agent 自己生成）。"""
-    old = search_research(state["request"], limit=1)
-    old_text = old[0]["entity"].get("text", "") if old else "无"
-    old_topic = old[0]["entity"].get("topic", "") if old else ""
+    old_text = state.get("old_memory", "") or "无"
+    old_topic = state.get("old_topic", "")
     memory_updater_agent.invoke(
         {"messages": [
             {"role": "user", "content": (
@@ -325,6 +318,34 @@ def summarize_node(state: AgentState) -> dict:
     }
 
 
+# ========== 统一记忆加载 ==========
+
+def load_memory_node(state: AgentState) -> dict:
+    """统一加载长期记忆（L2）：一次检索，结果全图共享。
+
+    放在 supervisor 之前：这样路由到哪个专家节点，记忆都在上下文里，
+    不会出现"分到不查记忆的节点就失忆"的问题。
+    """
+    request = state["request"]
+    # 用户显式询问历史（去年/以前/之前/很久）时，才检索超过 30 天的旧记忆
+    _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
+    memories = search_research(request, include_old=_asks_old)
+    # 记忆回顾型问题（"我之前有问过X吗"）整句 embedding 相似度常低于 0.75，
+    # 命中为空时放宽阈值重试，避免"问以前的内容却说不记得"
+    if not memories and any(w in request for w in ("问过", "记得", "回忆", "以前", "之前", "有没", "是否")):
+        memories = search_research(request, min_score=0.65, include_old=True)
+    memory_text = "\n".join(
+        f"- {m['entity'].get('text', '')}" for m in memories
+    ) if memories else ""
+    old = memories[0]["entity"] if memories else {}
+    return {
+        "memory_text": memory_text,
+        "old_memory": old.get("text", ""),
+        "old_topic": old.get("topic", ""),
+        "memory_hits": len(memories),
+    }
+
+
 # ========== 总指挥 ==========
 
 def supervisor_node(state: AgentState) -> dict:
@@ -336,10 +357,12 @@ def supervisor_node(state: AgentState) -> dict:
         "- 问某位天文学家/航天员/科学家的人物介绍 → person\n"
         "- 问观测（'今晚看什么/几点看'）→ observe\n"
         "- 要航天数据（'NASA/小行星/每日天文图/近地天体'）→ data\n"
-        "- 日常闲聊 → chat\n"
+        "- 日常闲聊，或询问自己以前问过/记录过的内容（记忆回顾）→ chat\n"
         f"用户请求：{state['request']}\n"
         "结合对话历史理解请求（用户可能引用之前的内容）。"
         f"{_history_text(state)}\n"
+        "以下是长期记忆中与请求相关的内容（用户问过的历史），分类时可参考：\n"
+        f"{state.get('memory_text') or '（无相关记忆）'}\n"
         '只输出 JSON：{"next": "research"} 或 {"next": "teach"} 或 {"next": "person"} '
         '或 {"next": "observe"} 或 {"next": "data"} 或 {"next": "chat"}'
     )
@@ -366,6 +389,7 @@ def route_after_supervisor(state: AgentState) -> str:
 def build_multiagent():
     graph = StateGraph(AgentState)
     graph.add_node("summarize", summarize_node)
+    graph.add_node("load_memory", load_memory_node)
     graph.add_node("supervisor", supervisor_node)
     graph.add_node("researcher", researcher_node)
     graph.add_node("science_teacher", science_teacher_node)
@@ -379,7 +403,8 @@ def build_multiagent():
     graph.add_node("memory_creator", memory_creator_node)
     graph.add_node("memory_updater", memory_updater_node)
     graph.add_edge(START, "summarize")
-    graph.add_edge("summarize", "supervisor")
+    graph.add_edge("summarize", "load_memory")
+    graph.add_edge("load_memory", "supervisor")
     graph.add_conditional_edges(
         "supervisor",
         route_after_supervisor,

@@ -75,7 +75,7 @@ def _get_memory() -> Memory:
 def _milvus_client() -> MilvusClient:
     """直连 Milvus 做统计/删除（绕过 Mem0 的事实提取）。
 
-    consistency_level="Session"：确保刚写入的数据立即可见
+    consistency_level="Session"：确保数据立即可见
     （默认 Bounded staleness 允许 ~5 秒延迟，会导致写入后查询不到）。
     """
     return MilvusClient(
@@ -98,11 +98,20 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
     texts = content if isinstance(content, list) else split_text(content)
     mem = _get_memory()
     for text in texts:
-        mem.add(
+        result = mem.add(
             text,
             user_id=USER_ID,
             metadata={"topic": topic, "sources": sources or []},
-        )
+        )  # infer=True 默认：LLM 提取原子事实（L1）
+        # 兜底：LLM 偶发返回空 memory（没提取出事实）导致 add 静默不写入时，
+        # 用 infer=False 直接存原文，保证记忆不丢
+        if not (result or {}).get("results"):
+            mem.add(
+                text,
+                user_id=USER_ID,
+                metadata={"topic": topic, "sources": sources or []},
+                infer=False,
+            )
     # 用 Mem0 自己的 client flush，确保写入落盘、立即可见
     # （我们自己的 _milvus_client flush 不到 Mem0 的写入管道）
     mem.vector_store.client.flush(COLLECTION)
@@ -128,13 +137,19 @@ def search_research(
     query: str,
     limit: int = 5,
     include_old: bool = False,
+    min_score: float = 0.75,
 ) -> list[dict]:
-    """按语义检索相关研究结论（L2 检索），含相关度阈值 + 时间衰减 + 软删除。
+    """按 Mem0 混合检索（语义 + BM25 + 实体 融合）返回相关记忆。
 
     返回格式：[{"entity": {"topic": ..., "text": ..., "sources": ...}, "score": 0.829}, ...]
 
+    Mem0 的 Memory.search() 内部已做加性融合（final=(semantic+bm25+entity)/max_possible，
+    见 mem0.utils.scoring.score_and_rank），返回 0-1 的融合分数。阈值默认 0.75：
+    高精度、只召回高度匹配的记忆（如木星大红斑 0.85、地心说 0.79）；
+    代价是分数中等的相关记忆（月球 0.65、霍金 0.5）会被滤掉，需要时下调 min_score。
+
     规则：
-    1. 相关度阈值：score < 0.75 直接丢弃
+    1. 相关度阈值：score < min_score（默认 0.75）丢弃
     2. 时间衰减：超过 30 天的记忆，score 乘 exp(-DECAY_RATE * 超出的天数)
     3. 软删除：超过 30 天的旧记忆默认不返回（除非 include_old=True，
        即用户显式询问历史时）
@@ -147,7 +162,7 @@ def search_research(
     for h in results:
         meta = h.get("metadata", {}) if isinstance(h, dict) else {}
         score = h.get("score", 0) if isinstance(h, dict) else 0
-        if score < 0.75:  # 相关度阈值：低于 0.75 不相关，丢弃
+        if score < min_score:  # 相关度阈值：低于阈值不相关，丢弃
             continue
         age = _age_days(h.get("created_at", "")) if isinstance(h, dict) else 0.0
         if age > DECAY_DAYS and not include_old:  # 软删除：旧记忆默认不返回

@@ -126,9 +126,19 @@ def data_researcher_node(state: AgentState) -> dict:
 # ========== 知识科普专家节点 ==========
 
 def science_teacher_node(state: AgentState) -> dict:
+    # 查长期记忆（命中引用），避免重复讲已讲过的概念
+    memories = search_research(state["request"])
+    memory_text = "\n".join(
+        f"- {m['entity'].get('text', '')}" for m in memories
+    ) if memories else ""
+    sys_content = f"请结合对话历史理解用户意图。{_history_text(state)}"
+    if memory_text:
+        sys_content += (
+            "\n\n以下是长期记忆中的相关研究结论（历史背景），可作参考：\n" + memory_text
+        )
     result = science_teacher_agent.invoke(
         {"messages": [
-            {"role": "system", "content": f"请结合对话历史理解用户意图。{_history_text(state)}"},
+            {"role": "system", "content": sys_content},
             {"role": "user", "content": state["request"]},
         ]}
     )
@@ -143,9 +153,19 @@ def science_teacher_node(state: AgentState) -> dict:
 # ========== 名人介绍专家节点 ==========
 
 def celebrity_node(state: AgentState) -> dict:
+    # 查长期记忆（命中引用），避免重复介绍已介绍过的人物
+    memories = search_research(state["request"])
+    memory_text = "\n".join(
+        f"- {m['entity'].get('text', '')}" for m in memories
+    ) if memories else ""
+    sys_content = f"请结合对话历史理解用户意图。{_history_text(state)}"
+    if memory_text:
+        sys_content += (
+            "\n\n以下是长期记忆中的相关研究结论（历史背景），可作参考：\n" + memory_text
+        )
     result = celebrity_agent.invoke(
         {"messages": [
-            {"role": "system", "content": f"请结合对话历史理解用户意图。{_history_text(state)}"},
+            {"role": "system", "content": sys_content},
             {"role": "user", "content": state["request"]},
         ]}
     )
@@ -209,8 +229,11 @@ def memory_postprocess_node(state: AgentState) -> dict:
         f"助手回答：{state['answer']}\n"
         f"已有相关记忆：{old_text or '无'}\n\n"
         "判断标准：\n"
-        "1. 有长期价值的信息（研究结论/用户偏好/知识/关键词触发）→ 值得存\n"
-        "2. 短时效信息（日期/时间相关）、无意义闲聊 → 不存\n\n"
+        "1. 以下内容**值得存**：\n"
+        "   - 研究结论、天文知识、科普概念讲解（如黑洞/地心说/潮汐锁定）\n"
+        "   - 人物介绍（天文学家/宇航员/科学家的生平、成就，如卡尔·萨根/霍金）\n"
+        "   - 用户偏好（家乡/兴趣/习惯）、长期事实\n"
+        "2. 以下内容**不存**：短时效信息（日期/时间相关）、无意义闲聊、纯互动寒暄\n\n"
         "3. 若跟以上标准无关，则自行判断是否应该存"
         "判断类型：\n"
         "- skip：不值得存（闲聊/短时效/无价值）\n"

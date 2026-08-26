@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     nasa_api_key: str = ""
     max_queries: int = 5
     log_level: str = "INFO"
+    redis_url: str = "redis://localhost:6379"
 
 
 settings = Settings()

@@ -11,6 +11,7 @@ from langchain_deepseek import ChatDeepSeek
 
 from starforge.config import settings
 from starforge.astronomy import plan_observation
+from starforge.cache import cache_get, cache_set
 from starforge.memory import save_research, search_research
 from starforge.nasa import apod, neo_browse
 from starforge.tools.fetch import fetch_text
@@ -28,11 +29,40 @@ def _build_llm() -> ChatDeepSeek:
 
 # ========== 研究员专家工具 ==========
 
+def _is_same_question(last_query: str, query: str) -> bool:
+    """用 LLM 判断两个查询是否在问同一个东西（仅措辞/用词不同，语义相同）。
+
+    用于复用最近搜索：用户换说法（如"月球"/"月亮"）问同一主题时直接返回缓存。
+    时效性追问（最新/动态）视为不同问题。判断失败默认 False（重新搜索，安全）。
+    """
+    try:
+        llm = _build_llm()
+        resp = llm.invoke(
+            "判断下面两个问题是否在问同一个东西（只是措辞或用词不同，语义相同）。\n"
+            f"问题1：{last_query}\n"
+            f"问题2：{query}\n"
+            "注意：如果问题2 在追问最新动态/更新/新变化，视为不同问题。\n"
+            "只输出 yes 或 no"
+        )
+        return resp.content.strip().lower() == "yes"
+    except Exception:
+        return False
+
+
 @tool
 def search_web(query: str) -> str:
     """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。
 
-    内部按顺序尝试 Firecrawl → Tavily → 博查，配额不足时自动切换。"""
+    内部按顺序尝试 Firecrawl → Tavily → 博查，配额不足时自动切换。结果缓存 1 小时；
+    若与最近一次搜索是同一问题（仅措辞不同），直接复用上次结果，省 API 配额。"""
+    key = f"search:{query}"
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
+    # 语义判断：与最近一次搜索同义则复用（用户换说法问同一主题）
+    last = cache_get("search:last")
+    if last and last.get("query") != query and _is_same_question(last["query"], query):
+        return last["result"]
     provider = FallbackProvider([
         FirecrawlProvider(settings.firecrawl_api_key),
         TavilyProvider(settings.tavily_api_key),
@@ -40,7 +70,10 @@ def search_web(query: str) -> str:
     ])
     try:
         results = provider.search(query)
-        return "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
+        text = "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
+        cache_set(key, text, ttl=3600)
+        cache_set("search:last", {"query": query, "result": text}, ttl=3600)
+        return text
     except Exception as exc:
         return f"搜索失败：{exc}。请基于已知知识回答，不要编造。"
 
@@ -96,9 +129,15 @@ def build_researcher():
 
 @tool
 def observe_sky(target: str, location: str = "北京") -> str:
-    """生成观星观测计划：给定天体名（如木星/天狼星）和地点（如上海），返回最佳观测时间和方位。"""
+    """生成观星观测计划：给定天体名（如木星/天狼星）和地点（如上海），返回最佳观测时间和方位。结果缓存 1 小时。"""
+    key = f"obs:{target}:{location}"
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
     try:
-        return plan_observation(target, location)
+        text = plan_observation(target, location)
+        cache_set(key, text, ttl=3600)
+        return text
     except Exception as exc:
         return f"观测规划失败：{exc}。请确认天体名和地点是否正确。"
 
@@ -126,14 +165,26 @@ def build_observer():
 
 @tool
 def nasa_apod(date: str = "") -> str:
-    """获取 NASA 每日天文图片（APOD）的标题、说明和链接。"""
-    return apod(date)
+    """获取 NASA 每日天文图片（APOD）的标题、说明和链接。结果缓存 24 小时。"""
+    key = f"nasa:apod:{date}"
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
+    text = apod(date)
+    cache_set(key, text, ttl=86400)
+    return text
 
 
 @tool
 def nasa_neo(limit: int = 5) -> str:
-    """获取近地天体（小行星）的结构化数据：名称、直径、是否危险。"""
-    return neo_browse(limit)
+    """获取近地天体（小行星）的结构化数据：名称、直径、是否危险。结果缓存 24 小时。"""
+    key = f"nasa:neo:{limit}"
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
+    text = neo_browse(limit)
+    cache_set(key, text, ttl=86400)
+    return text
 
 
 def build_data_researcher():

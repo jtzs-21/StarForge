@@ -24,6 +24,7 @@ os.environ["MEM0_TELEMETRY"] = "false"
 from mem0 import Memory
 from pymilvus import MilvusClient
 
+from starforge.cache import cache_get, cache_set
 from starforge.config import settings
 
 # 数据库文件位置：项目根目录下的 starforge_memory.db
@@ -154,6 +155,10 @@ def search_research(
     3. 软删除：超过 30 天的旧记忆默认不返回（除非 include_old=True，
        即用户显式询问历史时）
     """
+    key = f"mem:{query}:{limit}:{include_old}:{min_score}"
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
     mem = _get_memory()
     # 多取一些候选，供衰减后重排
     hits = mem.search(query, limit=max(limit * 3, 10), filters={"user_id": USER_ID})
@@ -178,7 +183,9 @@ def search_research(
             "score": score,
         })
     out.sort(key=lambda x: x["score"], reverse=True)
-    return out[:limit]
+    result = out[:limit]
+    cache_set(key, result, ttl=60)  # 短 TTL：写频繁场景下避免缓存长期过期，且不因写而全失效
+    return result
 
 
 def memory_count() -> int:

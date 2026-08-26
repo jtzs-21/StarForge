@@ -140,18 +140,19 @@ def search_research(
     include_old: bool = False,
     min_score: float = 0.75,
 ) -> list[dict]:
-    """按 Mem0 混合检索（语义 + BM25 + 实体 融合）返回相关记忆。
+    """按语义相似度（semantic_score）返回相关记忆。
 
-    返回格式：[{"entity": {"topic": ..., "text": ..., "sources": ...}, "score": 0.829}, ...]
+    返回格式：[{"entity": {"topic": ..., "text": ..., "sources": ..., "semantic_score": ...}, "score": 0.829}, ...]
 
-    Mem0 的 Memory.search() 内部已做加性融合（final=(semantic+bm25+entity)/max_possible，
-    见 mem0.utils.scoring.score_and_rank），返回 0-1 的融合分数。阈值默认 0.75：
-    高精度、只召回高度匹配的记忆（如木星大红斑 0.85、地心说 0.79）；
-    代价是分数中等的相关记忆（月球 0.65、霍金 0.5）会被滤掉，需要时下调 min_score。
+    Mem0 的 Memory.search(explain=True) 同时返回融合分（语义+BM25+实体 ÷max_possible）
+    和纯语义分 semantic_score（未÷2）。融合分对中文不友好：BM25 按空格分词，中文几乎
+    不命中，相关记忆融合分被压到 0.4-0.5，与不相关（0.29-0.35）难区分。这里统一用
+    semantic_score 做主分数：相关 0.7-0.85、不相关 0.29-0.35，区分干净。
+    score 字段直接存 semantic_score，保证调用方看哪个字段都是同一分数。
 
     规则：
-    1. 相关度阈值：score < min_score（默认 0.75）丢弃
-    2. 时间衰减：超过 30 天的记忆，score 乘 exp(-DECAY_RATE * 超出的天数)
+    1. 相关度阈值：semantic_score < min_score（默认 0.6）丢弃
+    2. 时间衰减：超过 30 天的记忆，分数乘 exp(-DECAY_RATE * 超出的天数)
     3. 软删除：超过 30 天的旧记忆默认不返回（除非 include_old=True，
        即用户显式询问历史时）
     """
@@ -160,27 +161,30 @@ def search_research(
     if cached is not None:
         return cached
     mem = _get_memory()
-    # 多取一些候选，供衰减后重排
-    hits = mem.search(query, limit=max(limit * 3, 10), filters={"user_id": USER_ID})
+    # 多取一些候选，供衰减后重排；explain=True 拿 semantic_score（语义分数）
+    hits = mem.search(query, limit=max(limit * 3, 10), filters={"user_id": USER_ID}, explain=True)
     results = hits.get("results", []) if isinstance(hits, dict) else hits
     out = []
     for h in results:
         meta = h.get("metadata", {}) if isinstance(h, dict) else {}
         score = h.get("score", 0) if isinstance(h, dict) else 0
-        if score < min_score:  # 相关度阈值：低于阈值不相关，丢弃
+        #explain=True时可取score_details里的semantic_score（语义分数），若score_details为空则取融合分数避免出错
+        semantic_score = (h.get("score_details") or {}).get("semantic_score", score) if isinstance(h, dict) else score
+        if semantic_score < min_score:  # 相关度阈值：语义分低于阈值不相关，丢弃
             continue
         age = _age_days(h.get("created_at", "")) if isinstance(h, dict) else 0.0
         if age > DECAY_DAYS and not include_old:  # 软删除：旧记忆默认不返回
             continue
         if age > DECAY_DAYS:  # 时间衰减：旧记忆权重下降
-            score *= 0.98 ** (age - DECAY_DAYS)
+            semantic_score *= 0.98 ** (age - DECAY_DAYS)
         out.append({
             "entity": {
                 "topic": meta.get("topic", ""),
                 "text": h.get("memory", "") if isinstance(h, dict) else str(h),
                 "sources": meta.get("sources", []),
+                "semantic_score": semantic_score,
             },
-            "score": score,
+            "score": semantic_score,  # 统一存语义分（不再用融合分，消除双分数）
         })
     out.sort(key=lambda x: x["score"], reverse=True)
     result = out[:limit]

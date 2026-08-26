@@ -9,8 +9,10 @@
 
 import json
 import logging
+import math
 
 import redis
+from openai import OpenAI
 
 from starforge.config import settings
 
@@ -55,3 +57,124 @@ def cache_set(key: str, value, ttl: int) -> None:
         r.set(key, json.dumps(value, ensure_ascii=False), ex=ttl)
     except Exception:
         pass
+
+
+# ============ 语义缓存（embedding 余弦相似度匹配） ============
+# 解决"措辞不同但语义相同"的查询复用（如"太阳的东升西落"/"太阳的起落"）。
+# 中文 embedding 相关文本相似度偏低，阈值默认 0.7（业界 0.8~0.92 是英文经验值）。
+
+SEMANTIC_PREFIX = "semantic:"
+
+_embed_client = None
+
+
+def _embed(query: str) -> list[float]:
+    """调阿里 DashScope 生成 query 的 embedding 向量（与记忆系统同一模型）。"""
+    global _embed_client
+    if _embed_client is None:
+        _embed_client = OpenAI(
+            api_key=settings.embedding_api_key,
+            base_url=settings.embedding_base_url,
+        )
+    resp = _embed_client.embeddings.create(model=settings.embedding_model, input=query)
+    return resp.data[0].embedding
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(x * x for x in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+def semantic_get(query: str, threshold: float = 0.7):
+    """语义缓存检索：返回与 query 最相似（余弦 >= threshold）的缓存结果。
+
+    线性扫描所有语义缓存条目（数据量小，几十条内可接受）。Redis 不可用时返回 None。
+    """
+    r = _get_redis()
+    if r is None:
+        return None
+    try:
+        emb = _embed(query)
+    except Exception:
+        return None
+    best, best_sim = None, threshold
+    for key in r.scan_iter(f"{SEMANTIC_PREFIX}*"):
+        try:
+            data = json.loads(r.get(key))
+            sim = _cosine(emb, data["emb"])
+            if sim > best_sim:
+                best_sim, best = sim, data["result"]
+        except Exception:
+            continue
+    return best
+
+
+def semantic_set(query: str, result: str, ttl: int) -> None:
+    """写入一条语义缓存：query 的 embedding + 结果。Redis 不可用或失败时静默忽略。"""
+    r = _get_redis()
+    if r is None:
+        return
+    try:
+        emb = _embed(query)
+        r.set(
+            f"{SEMANTIC_PREFIX}{hash(query)}",
+            json.dumps({"emb": emb, "result": result}, ensure_ascii=False),
+            ex=ttl,
+        )
+    except Exception:
+        pass
+
+
+# ============ 问答缓存（L1：高频问题 → 记忆片段） ============
+# 三级缓存流水线的第一层：跨会话高频相似问题直接命中，省 Milvus 检索 + 联网。
+# 与 semantic 缓存同构（embedding 语义匹配），但按 user_id 隔离，存记忆片段
+# 及"最相关旧记忆"（供记忆后处理判断 update）。
+
+QA_PREFIX = "qa:"
+QA_TTL = 86400 * 7  # 7 天：高频问题跨会话持久命中
+
+
+def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old_topic: str = "") -> None:
+    """写一条问答缓存：query 的 embedding + 记忆片段 + 最相关旧记忆。"""
+    r = _get_redis()
+    if r is None:
+        return
+    try:
+        emb = _embed(query)
+        r.set(
+            f"{QA_PREFIX}{user_id}:{hash(query)}",
+            json.dumps({
+                "emb": emb,
+                "memory_text": memory_text,
+                "old_memory": old_memory,
+                "old_topic": old_topic,
+            }, ensure_ascii=False),
+            ex=QA_TTL,
+        )
+    except Exception:
+        pass
+
+
+def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
+    """问答缓存检索：返回与 query 最相似（余弦 >= threshold）的条目 dict，miss 返回 None。
+
+    返回 {"memory_text", "old_memory", "old_topic"}。
+    """
+    r = _get_redis()
+    if r is None:
+        return None
+    try:
+        emb = _embed(query)
+    except Exception:
+        return None
+    best_data, best_sim = None, threshold
+    for key in r.scan_iter(f"{QA_PREFIX}{user_id}:*"):
+        try:
+            data = json.loads(r.get(key))
+            if _cosine(emb, data["emb"]) > best_sim:
+                best_sim, best_data = _cosine(emb, data["emb"]), data
+        except Exception:
+            continue
+    return best_data

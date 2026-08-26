@@ -1,6 +1,10 @@
 import json
+import logging
 import operator
+import threading
 from typing import Annotated, TypedDict
+
+logger = logging.getLogger(__name__)
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
@@ -9,14 +13,18 @@ from langgraph.types import Overwrite
 from starforge.agents import (
     _build_llm,
     celebrity_agent,
+    celebrity_agent_memory,
     data_researcher_agent,
     memory_creator_agent,
     memory_updater_agent,
     observer_agent,
     researcher_agent,
+    researcher_agent_memory,
     science_teacher_agent,
+    science_teacher_agent_memory,
 )
-from starforge.memory import load_profiles, save_profile, search_research
+from starforge.cache import qa_get, qa_set, semantic_get
+from starforge.memory import USER_ID, load_profiles, save_profile, search_research
 
 
 class AgentState(TypedDict):
@@ -34,6 +42,7 @@ class AgentState(TypedDict):
     memory_text: str   # 命中的记忆，格式化后的文本（给专家/supervisor 引用）
     old_memory: str    # 最相关一条记忆正文（给 postprocess/updater 判断 update）
     old_topic: str     # 最相关一条记忆的主题（updater 覆盖更新用）
+    memory_high: bool  # 高置信命中记忆（semantic_score≥0.7）→ 专家用记忆版 agent 免搜索
     conversation: Annotated[list[str], operator.add]
 
 
@@ -64,7 +73,9 @@ def researcher_node(state: AgentState) -> dict:
     profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
     memory_text = state.get("memory_text", "") or "（无相关记忆）"
 
-    result = researcher_agent.invoke(
+    # 高置信命中记忆（memory_high）→ 用记忆回答版 agent（无搜索工具，强制不联网）
+    agent = researcher_agent_memory if state.get("memory_high") else researcher_agent
+    result = agent.invoke(
         {"messages": [
             {"role": "system", "content": (
                 ("以下是与用户相关的画像（L3），回答时结合：\n" + profile_text + "\n")
@@ -133,7 +144,8 @@ def science_teacher_node(state: AgentState) -> dict:
     sys_content = f"请结合对话历史理解用户意图。{_history_text(state)}"
     if state.get("memory_text"):
         sys_content += "\n\n以下是长期记忆中的相关历史背景，可作参考：\n" + state["memory_text"]
-    result = science_teacher_agent.invoke(
+    agent = science_teacher_agent_memory if state.get("memory_high") else science_teacher_agent
+    result = agent.invoke(
         {"messages": [
             {"role": "system", "content": sys_content},
             {"role": "user", "content": state["request"]},
@@ -153,7 +165,8 @@ def celebrity_node(state: AgentState) -> dict:
     sys_content = f"请结合对话历史理解用户意图。{_history_text(state)}"
     if state.get("memory_text"):
         sys_content += "\n\n以下是长期记忆中的相关历史背景，可作参考：\n" + state["memory_text"]
-    result = celebrity_agent.invoke(
+    agent = celebrity_agent_memory if state.get("memory_high") else celebrity_agent
+    result = agent.invoke(
         {"messages": [
             {"role": "system", "content": sys_content},
             {"role": "user", "content": state["request"]},
@@ -210,10 +223,24 @@ def route_after_review(state: AgentState) -> str:
     return "memory_postprocess"
 
 
+def route_after_researcher(state: AgentState) -> str:
+    """记忆高置信命中（记忆版回答，来源为长期记忆）→ 直接走记忆沉淀，跳过 review。
+
+    review 要求真实来源，记忆版报告会被打回重试导致超时；记忆可靠故跳过。
+    """
+    return "memory_postprocess" if state.get("memory_high") else "reviewer"
+
+
 # ========== 记忆后处理 ==========
 
 def memory_postprocess_node(state: AgentState) -> dict:
-    """记忆后处理：LLM 判断是新增、更新还是跳过。"""
+    """记忆后处理：LLM 判断是新增、更新还是跳过。
+
+    基于记忆回答（memory_high 命中）：内容已在长期记忆里，无需再次沉淀，
+    直接跳过——避免重复累积（如木星大红斑反复沉淀到 25 条）+ 省沉淀耗时。
+    """
+    if state.get("memory_high"):
+        return {"save_type": "skip", "profiles": []}
     llm = _build_llm()
     old_text = state.get("old_memory", "")
 
@@ -252,27 +279,42 @@ def memory_postprocess_node(state: AgentState) -> dict:
 
 
 def memory_creator_node(state: AgentState) -> dict:
-    """记忆创建：调 memory_creator_agent 存入新记忆（topic 由 Agent 自己生成）。"""
-    memory_creator_agent.invoke(
-        {"messages": [
-            {"role": "user", "content": f"请将以下内容存入记忆库（topic 由你根据内容生成）：\n\n{state['answer']}"},
-        ]}
-    )
-    return {} 
+    """记忆创建：后台线程执行（fire-and-forget，不阻塞回答返回）。"""
+    threading.Thread(target=_memory_creator_worker, args=(dict(state),)).start()
+    return {}
+
+
+def _memory_creator_worker(state: dict) -> None:
+    try:
+        memory_creator_agent.invoke(
+            {"messages": [
+                {"role": "user", "content": f"请将以下内容存入记忆库（topic 由你根据内容生成）：\n\n{state['answer']}"},
+            ]}
+        )
+    except Exception as exc:
+        logger.warning("记忆创建失败（后台）: %s", exc)
 
 
 def memory_updater_node(state: AgentState) -> dict:
-    """记忆更新：调 memory_updater_agent 合并新旧记忆（topic 由 Agent 自己生成）。"""
-    old_text = state.get("old_memory", "") or "无"
-    old_topic = state.get("old_topic", "")
-    memory_updater_agent.invoke(
-        {"messages": [
-            {"role": "user", "content": (
-                f"旧记忆：{old_text}\n\n新内容：{state['answer']}\n\n"
-                f"合并后调用 memory_save 工具存入记忆库。topic 参数必须填「{old_topic}」——这是旧记忆的主题，用于覆盖更新，禁止生成新主题。"
-            )},
-        ]}
-    )
+    """记忆更新：后台线程执行（fire-and-forget，不阻塞回答返回）。"""
+    threading.Thread(target=_memory_updater_worker, args=(dict(state),)).start()
+    return {}
+
+
+def _memory_updater_worker(state: dict) -> None:
+    try:
+        old_text = state.get("old_memory", "") or "无"
+        old_topic = state.get("old_topic", "")
+        memory_updater_agent.invoke(
+            {"messages": [
+                {"role": "user", "content": (
+                    f"旧记忆：{old_text}\n\n新内容：{state['answer']}\n\n"
+                    f"合并后调用 memory_save 工具存入记忆库。topic 参数必须填「{old_topic}」——这是旧记忆的主题，用于覆盖更新，禁止生成新主题。"
+                )},
+            ]}
+        )
+    except Exception as exc:
+        logger.warning("记忆更新失败（后台）: %s", exc)
     return {} 
 
 
@@ -321,28 +363,59 @@ def summarize_node(state: AgentState) -> dict:
 # ========== 统一记忆加载 ==========
 
 def load_memory_node(state: AgentState) -> dict:
-    """统一加载长期记忆（L2）：一次检索，结果全图共享。
+    """统一加载长期记忆：四级缓存流水线（Redis 记忆 → Milvus → 搜索结果缓存 → 联网）。
 
-    放在 supervisor 之前：这样路由到哪个专家节点，记忆都在上下文里，
-    不会出现"分到不查记忆的节点就失忆"的问题。
+    L1 Redis 问答缓存：跨会话高频相似问题直接命中，省 Milvus 检索。
+    L2 Milvus 记忆检索：命中写回 L1，注入供 agent 判断"记忆是否覆盖"。
+    L3 搜索结果缓存：用用户问题匹配 search_web 语义缓存，命中则注入搜索结果（含来源），
+       让 agent 免于重复联网。
+    L4 联网：由 agent 搜索决策处理（agents.py：记忆覆盖则不搜）。
+
+    放在 supervisor 之前：路由到哪个专家都有记忆，不会"分到不查记忆的节点就失忆"。
     """
     request = state["request"]
-    # 用户显式询问历史（去年/以前/之前/很久）时，才检索超过 30 天的旧记忆
-    _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
-    memories = search_research(request, include_old=_asks_old)
-    # 记忆回顾型问题（"我之前有问过X吗"）整句 embedding 相似度常低于 0.75，
-    # 命中为空时放宽阈值重试，避免"问以前的内容却说不记得"
-    if not memories and any(w in request for w in ("问过", "记得", "回忆", "以前", "之前", "有没", "是否")):
-        memories = search_research(request, min_score=0.65, include_old=True)
-    memory_text = "\n".join(
-        f"- {m['entity'].get('text', '')}" for m in memories
-    ) if memories else ""
-    old = memories[0]["entity"] if memories else {}
+    # ① L1：Redis 问答缓存（跨会话高频问题直接命中，省 Milvus）
+    #存的是从milvus提取的结果
+    cached = qa_get(USER_ID, request)
+    if cached:
+        memory_text = cached.get("memory_text", "")
+        old_memory = cached.get("old_memory", "")
+        old_topic = cached.get("old_topic", "")
+        memory_hits = 1   #表示命中缓存
+        high_score = 0.8  # 缓存命中有记忆，视为高置信
+    else:
+        # ② L2：Milvus 记忆检索（宽松阈值 0.6：统一用 semantic_score，相关 0.7-0.85 / 不相关 0.29-0.35，
+        #    区分干净；高置信判定 memory_high 用 semantic_score ≥0.7 把关）
+        #先检查问题中是否包含“过去时间”关键词，决定是否包含旧记忆
+        _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
+        memories = search_research(request, include_old=_asks_old, min_score=0.75)
+        #若第一次检索无结果，但问题包含“回忆”类关键词，则强制 include_old=True 再次检索（放宽时间范围）
+        if not memories and any(w in request for w in ("问过", "记得", "回忆", "以前", "之前", "有没", "是否")):
+            memories = search_research(request, min_score=0.75, include_old=True)
+        memory_text = "\n".join(f"- {m['entity'].get('text', '')}" for m in memories) if memories else ""
+        #取第一条记忆的 entity 字典，提取 text 和 topic，并用记忆数量作为命中次数。
+        old = memories[0]["entity"] if memories else {}
+        old_memory, old_topic, memory_hits = old.get("text", ""), old.get("topic", ""), len(memories)
+        # 取第一条记忆的 semantic_score，若没有则回退到 score，若都没有则为 0.0
+        high_score = memories[0]["entity"].get("semantic_score", memories[0]["score"]) if memories else 0.0
+    # L3 搜索结果缓存复用：用用户问题匹配 search_web 语义缓存（key 是 agent 构造的搜索词，
+    #    用户问题与其语义高度相似约 0.9，可命中并把搜索结果（含来源）注入，免重复联网）
+    #存的是联网搜索回来的结果
+    search_hit = semantic_get(request)
+    if search_hit:
+        memory_text = (memory_text + "\n\n" if memory_text else "") + (
+            "以下是此前搜索到的资料（含来源），可作参考：\n" + search_hit
+        )
+    if not cached and memory_hits:  # L2 命中时写回 L1（含搜索结果，下次直接命中）
+        qa_set(USER_ID, request, memory_text, old_memory, old_topic)
+    # 高置信命中：semantic_score ≥ 0.7 → 用记忆回答版 agent（禁用搜索工具），免联网
+    memory_high = high_score >= 0.7
     return {
         "memory_text": memory_text,
-        "old_memory": old.get("text", ""),
-        "old_topic": old.get("topic", ""),
-        "memory_hits": len(memories),
+        "old_memory": old_memory,
+        "old_topic": old_topic,
+        "memory_hits": memory_hits,
+        "memory_high": memory_high,
     }
 
 
@@ -412,7 +485,11 @@ def build_multiagent():
          "celebrity": "celebrity", "observer": "observer",
          "data_researcher": "data_researcher", "chatbot": "chatbot"},
     )
-    graph.add_edge("researcher", "reviewer")
+    graph.add_conditional_edges(
+        "researcher",
+        route_after_researcher,
+        {"reviewer": "reviewer", "memory_postprocess": "memory_postprocess"},
+    )
     graph.add_conditional_edges(
         "reviewer",
         route_after_review,

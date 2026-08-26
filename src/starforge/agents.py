@@ -11,7 +11,7 @@ from langchain_deepseek import ChatDeepSeek
 
 from starforge.config import settings
 from starforge.astronomy import plan_observation
-from starforge.cache import cache_get, cache_set
+from starforge.cache import cache_get, cache_set, semantic_get, semantic_set
 from starforge.memory import save_research, search_research
 from starforge.nasa import apod, neo_browse
 from starforge.tools.fetch import fetch_text
@@ -29,40 +29,15 @@ def _build_llm() -> ChatDeepSeek:
 
 # ========== 研究员专家工具 ==========
 
-def _is_same_question(last_query: str, query: str) -> bool:
-    """用 LLM 判断两个查询是否在问同一个东西（仅措辞/用词不同，语义相同）。
-
-    用于复用最近搜索：用户换说法（如"月球"/"月亮"）问同一主题时直接返回缓存。
-    时效性追问（最新/动态）视为不同问题。判断失败默认 False（重新搜索，安全）。
-    """
-    try:
-        llm = _build_llm()
-        resp = llm.invoke(
-            "判断下面两个问题是否在问同一个东西（只是措辞或用词不同，语义相同）。\n"
-            f"问题1：{last_query}\n"
-            f"问题2：{query}\n"
-            "注意：如果问题2 在追问最新动态/更新/新变化，视为不同问题。\n"
-            "只输出 yes 或 no"
-        )
-        return resp.content.strip().lower() == "yes"
-    except Exception:
-        return False
-
-
 @tool
 def search_web(query: str) -> str:
     """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。
 
-    内部按顺序尝试 Firecrawl → Tavily → 博查，配额不足时自动切换。结果缓存 1 小时；
-    若与最近一次搜索是同一问题（仅措辞不同），直接复用上次结果，省 API 配额。"""
-    key = f"search:{query}"
-    cached = cache_get(key)
+    内部按顺序尝试 Firecrawl → Tavily → 博查，配额不足时自动切换。
+    语义缓存：与历史搜索同义的问题（如"太阳的东升西落"/"太阳的起落"）直接复用结果，省 API 配额。"""
+    cached = semantic_get(query)
     if cached is not None:
         return cached
-    # 语义判断：与最近一次搜索同义则复用（用户换说法问同一主题）
-    last = cache_get("search:last")
-    if last and last.get("query") != query and _is_same_question(last["query"], query):
-        return last["result"]
     provider = FallbackProvider([
         FirecrawlProvider(settings.firecrawl_api_key),
         TavilyProvider(settings.tavily_api_key),
@@ -71,8 +46,7 @@ def search_web(query: str) -> str:
     try:
         results = provider.search(query)
         text = "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
-        cache_set(key, text, ttl=3600)
-        cache_set("search:last", {"query": query, "result": text}, ttl=3600)
+        semantic_set(query, text, ttl=3600)
         return text
     except Exception as exc:
         return f"搜索失败：{exc}。请基于已知知识回答，不要编造。"
@@ -87,15 +61,29 @@ def fetch_web_page(url: str) -> str:
         return f"抓取失败：{exc}"
 
 
-def build_researcher():
+def build_researcher(enable_search: bool = True):
+    """构建研究员 agent。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
+    tools = [search_web, fetch_web_page] if enable_search else []
+    search_note = (
+        "## 搜索决策（动手前先判断）\n"
+        "- 若问题要最新/实时信息（新闻、最新进展、实时数据、当前状态）→ 搜索\n"
+        "- 若长期记忆中已充分覆盖该问题且非时效性（静态知识、已研究过的主题）→ 直接用长期记忆回答，不要调用搜索工具\n"
+        "- 记忆不足、需要确认最新数据、或问题指向最新动态 → 搜索\n"
+        "确定需要搜索时：**第一次调用 search_web 的 query 必须用用户的原始问题（不要改写）**，"
+        "之后可补充更具体的搜索词，再用搜索工具收集真实资料，"
+    ) if enable_search else (
+        "长期记忆已充分覆盖该主题，直接基于长期记忆组织回答，不要联网搜索；"
+        "来源可标注'长期记忆'或省略。"
+    )
     return create_agent(
         model=model,
-        tools=[search_web, fetch_web_page],
+        tools=tools,
         system_prompt=(
             "你是 StarForge 太空研究员专家。用户会提出太空/天文问题，"
             "请给文章起一个有深度的名字"
-            "请用搜索工具收集真实资料，输出一份**格式完整、结构规范、内容丰富、报告详细**的 Markdown 调研报告。\n\n"
+            + search_note
+            + "输出一份**格式完整、结构规范、内容丰富、报告详细**的 Markdown 调研报告。\n\n"
             "## 报告格式（严格遵循）：\n"
             "# {研究主题}\n"
             "> {一句话核心结论}\n\n"
@@ -259,17 +247,24 @@ def build_memory_updater():
 
 # ========== 知识科普专家（讲故事式） ==========
 
-def build_science_teacher():
+def build_science_teacher(enable_search: bool = True):
+    """构建科普讲师。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
+    tools = [search_web, fetch_web_page] if enable_search else []
+    flow = (
+        "0. 先判断：若长期记忆已覆盖这个概念且非时效性 → 直接基于记忆讲故事，不要调用搜索工具；\n"
+        "   若需最新资料或记忆不足 → 先用 search_web 搜索，**第一次 query 用用户的原始问题（不要改写）**，再搜准确资料（原理/数据/最新认知），摘要不够用 fetch_web_page 抓原文\n"
+    ) if enable_search else (
+        "0. 长期记忆已充分覆盖这个概念，直接基于记忆讲故事，不要联网搜索。\n"
+    )
     return create_agent(
         model=model,
-        tools=[search_web, fetch_web_page],
+        tools=tools,
         system_prompt=(
             "你是 StarForge 天文科普讲师，擅长用讲故事的方式讲清科学概念。\n\n"
             "## 工作流程：\n"
-            "1. 先用 search_web 搜索这个概念的准确资料（原理/数据/最新认知），"
-            "摘要不够用 fetch_web_page 抓原文\n"
-            "2. 把科学概念改编成一个小故事/寓言：故事的情节结构要能体现概念的内在机制\n"
+            + flow
+            + "2. 把科学概念改编成一个小故事/寓言：故事的情节结构要能体现概念的内在机制\n"
             "3. 故事全程不出现概念名和术语，结尾才让人恍然大悟\n"
             "4. 故事后附【科学原理解析】：用准确术语把概念讲清楚\n"
             "5. 附 1 个检验问题帮读者确认理解\n\n"
@@ -283,17 +278,24 @@ def build_science_teacher():
 
 # ========== 名人介绍专家 ==========
 
-def build_celebrity():
+def build_celebrity(enable_search: bool = True):
+    """构建名人传记 agent。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
+    tools = [search_web, fetch_web_page] if enable_search else []
+    flow = (
+        "0. 先判断：若长期记忆已覆盖这位人物且非时效性 → 直接基于记忆介绍，不要调用搜索工具；\n"
+        "   若记忆不足 → 先用 search_web 搜索，**第一次 query 用用户的原始问题（不要改写）**，再搜这位人物（生平/关键成就/代表贡献），信息不足用 fetch_web_page 抓原文\n"
+    ) if enable_search else (
+        "0. 长期记忆已充分覆盖这位人物，直接基于记忆介绍，不要联网搜索。\n"
+    )
     return create_agent(
         model=model,
-        tools=[search_web, fetch_web_page],
+        tools=tools,
         system_prompt=(
             "你是 StarForge 天文人物传记专家，介绍天文学家、宇航员、科学家。\n\n"
             "## 工作流程：\n"
-            "1. 先用 search_web 搜索这位人物（生平/关键成就/代表贡献），"
-            "信息不足用 fetch_web_page 抓原文\n"
-            "2. 输出一份结构清晰的传记介绍\n\n"
+            + flow
+            + "2. 输出一份结构清晰的传记介绍\n\n"
             "## 输出格式：\n"
             "# {人物名}（{生卒年/时代}）\n"
             "> {一句话定位：他是谁、因什么闻名}\n\n"
@@ -314,9 +316,12 @@ def build_celebrity():
 
 # Agent 单例（模块加载时构建一次，复用）
 researcher_agent = build_researcher()
+researcher_agent_memory = build_researcher(enable_search=False)
 observer_agent = build_observer()
 data_researcher_agent = build_data_researcher()
 science_teacher_agent = build_science_teacher()
+science_teacher_agent_memory = build_science_teacher(enable_search=False)
 celebrity_agent = build_celebrity()
+celebrity_agent_memory = build_celebrity(enable_search=False)
 memory_creator_agent = build_memory_creator()
 memory_updater_agent = build_memory_updater()

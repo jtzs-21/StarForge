@@ -2,6 +2,7 @@
 
 基于 LangChain AgentMiddleware 的 @wrap_tool_call 钩子。检查通过才执行工具，
 违规直接返回拦截的 ToolMessage（不让工具真正运行），并记录审计日志。
+审计日志（audit log）是安全监控的"留痕"——记录"agent 在什么时候、执行了什么工具操作、结果如何"，供事后追溯和审查
 
 默认检查规则：
 - fetch_web_page：URL 协议白名单（http/https）+ SSRF 防护（拦内网/本机地址）

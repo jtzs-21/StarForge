@@ -21,7 +21,7 @@ from langgraph.types import Command
 logger = logging.getLogger("starforge")
 if not logger.handlers:  # 只配置一次，避免重复 handler
     logger.setLevel(logging.INFO)
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")  #年月日时分秒
     console = logging.StreamHandler()  # 控制台（启动服务的终端）
     console.setFormatter(fmt)
     logger.addHandler(console)

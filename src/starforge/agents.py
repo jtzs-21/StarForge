@@ -76,7 +76,8 @@ def build_researcher(enable_search: bool = True):
         "之后可补充更具体的搜索词，再用搜索工具收集真实资料，"
     ) if enable_search else (
         "长期记忆已充分覆盖该主题，直接基于长期记忆组织回答，不要联网搜索；"
-        "来源可标注'长期记忆'或省略。"
+        "来源一律标注'长期记忆'或省略。禁止编造任何具体来源"
+        "（如'XX大学档案''XX媒体'等），记忆库里没有的具体来源绝不虚构。"
     )
     return create_agent(
         model=model,
@@ -263,6 +264,7 @@ def build_science_teacher(enable_search: bool = True):
         "   若需最新资料或记忆不足 → 先用 search_web 搜索，**第一次 query 用用户的原始问题（不要改写）**，再搜准确资料（原理/数据/最新认知），摘要不够用 fetch_web_page 抓原文\n"
     ) if enable_search else (
         "0. 长期记忆已充分覆盖这个概念，直接基于记忆讲故事，不要联网搜索。\n"
+        "不要编造来源；来源一律标注'长期记忆'或省略，禁止虚构具体机构/文献/媒体。\n"
     )
     return create_agent(
         model=model,
@@ -295,6 +297,8 @@ def build_celebrity(enable_search: bool = True):
         "   若记忆不足 → 先用 search_web 搜索，**第一次 query 用用户的原始问题（不要改写）**，再搜这位人物（生平/关键成就/代表贡献），信息不足用 fetch_web_page 抓原文\n"
     ) if enable_search else (
         "0. 长期记忆已充分覆盖这位人物，直接基于记忆介绍，不要联网搜索。\n"
+        "来源一律标注'长期记忆'或省略，禁止编造任何具体来源"
+        "（如'XX大学档案''XX纪录片'等），记忆库里没有的来源绝不虚构。\n"
     )
     return create_agent(
         model=model,

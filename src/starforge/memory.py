@@ -12,6 +12,7 @@
   - SQLite starforge_memory.db：user_profile 表存用户画像
 """
 
+import logging
 import os
 import sqlite3
 import time
@@ -26,6 +27,8 @@ from pymilvus import MilvusClient
 
 from starforge.cache import cache_get, cache_set, invalidate_qa_for_topic
 from starforge.config import settings
+
+logger = logging.getLogger("starforge")
 
 # 数据库文件位置：项目根目录下的 starforge_memory.db
 DB_PATH = Path(__file__).parent.parent.parent / "starforge_memory.db"
@@ -99,20 +102,29 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
     texts = content if isinstance(content, list) else split_text(content)
     mem = _get_memory()
     for text in texts:
-        result = mem.add(
-            text,
-            user_id=USER_ID,
-            metadata={"topic": topic, "sources": sources or []},
-        )  # infer=True 默认：LLM 提取原子事实（L1）
-        # 兜底：LLM 偶发返回空 memory（没提取出事实）导致 add 静默不写入时，
-        # 用 infer=False 直接存原文，保证记忆不丢
-        if not (result or {}).get("results"):
-            mem.add(
-                text,
-                user_id=USER_ID,
-                metadata={"topic": topic, "sources": sources or []},
-                infer=False,
-            )
+        for attempt in range(3):  # 网络抖动重试（连接 DeepSeek/DashScope 偶发失败）
+            try:
+                result = mem.add(
+                    text,
+                    user_id=USER_ID,
+                    metadata={"topic": topic, "sources": sources or []},
+                )  # infer=True 默认：LLM 提取原子事实（L1）
+                # 兜底：LLM 偶发返回空 memory（没提取出事实）导致 add 静默不写入时，
+                # 用 infer=False 直接存原文，保证记忆不丢
+                if not (result or {}).get("results"):
+                    mem.add(
+                        text,
+                        user_id=USER_ID,
+                        metadata={"topic": topic, "sources": sources or []},
+                        infer=False,
+                    )
+                break  # 写入成功，跳出重试
+            except Exception as exc:
+                if attempt == 2:  # 3 次都失败才放弃
+                    logger.warning("记忆写入失败（已重试3次）: %s", exc)
+                    raise
+                logger.warning("记忆写入第%d次失败，2秒后重试: %s", attempt + 1, exc)
+                time.sleep(2)
     # 用 Mem0 自己的 client flush，确保写入落盘、立即可见
     # （我们自己的 _milvus_client flush 不到 Mem0 的写入管道）
     mem.vector_store.client.flush(COLLECTION)
@@ -163,8 +175,17 @@ def search_research(
         return cached
     mem = _get_memory()
     # 多取一些候选，供衰减后重排；explain=True 拿 semantic_score（语义分数）
-    hits = mem.search(query, limit=max(limit * 3, 10), filters={"user_id": USER_ID}, explain=True)
-    results = hits.get("results", []) if isinstance(hits, dict) else hits
+    for attempt in range(3):  # 网络抖动重试（连接 embedding/向量库偶发失败）
+        try:
+            hits = mem.search(query, limit=max(limit * 3, 10), filters={"user_id": USER_ID}, explain=True)
+            results = hits.get("results", []) if isinstance(hits, dict) else hits
+            break
+        except Exception as exc:
+            if attempt == 2:  # 3 次都失败才降级，不让主流程问答中断（agent 走联网兜底）
+                logger.warning("记忆检索失败（重试3次仍失败），降级为无记忆: %s", exc)
+                return []
+            logger.warning("记忆检索第%d次失败，2秒后重试: %s", attempt + 1, exc)
+            time.sleep(2)
     out = []
     for h in results:
         meta = h.get("metadata", {}) if isinstance(h, dict) else {}

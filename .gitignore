@@ -14,5 +14,6 @@ wheels/
 
 # Runtime data
 *.db
+logs/
 
 de421.bsp

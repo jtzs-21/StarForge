@@ -1,0 +1,97 @@
+"""安全中间件 — 工具调用前置检查 + 操作审计。
+
+基于 LangChain AgentMiddleware 的 @wrap_tool_call 钩子。检查通过才执行工具，
+违规直接返回拦截的 ToolMessage（不让工具真正运行），并记录审计日志。
+
+默认检查规则：
+- fetch_web_page：URL 协议白名单（http/https）+ SSRF 防护（拦内网/本机地址）
+- search_web：敏感词钩子（BLOCKED_KEYWORDS 为空列表时关闭，可扩展）
+"""
+
+import ipaddress
+import logging
+import time
+from typing import Callable
+from urllib.parse import urlparse
+
+from langchain.agents.middleware import wrap_tool_call
+from langchain_core.messages import ToolMessage
+from langgraph.prebuilt.tool_node import ToolCallRequest
+from langgraph.types import Command
+
+logger = logging.getLogger("starforge")
+
+# 允许抓取的协议白名单（SSRF/危险协议防护）
+ALLOWED_PROTOCOLS = {"http", "https"}
+# 明确禁止的协议
+BLOCKED_PROTOCOLS = {"file", "ftp", "javascript", "data", "gopher", "dict"}
+# search_web 敏感词（空列表=关闭；加词如 "非法内容" 后命中即拦截）
+BLOCKED_KEYWORDS: list[str] = []
+
+
+def _is_internal_host(host: str) -> bool:
+    """判断 host 是否指向内网/本机（SSRF 防护）。"""
+    if host in ("localhost", "0.0.0.0", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+    except ValueError:
+        pass
+    return host.endswith((".local", ".internal", ".lan")) or host in (
+        "host.docker.internal",
+        "metadata.google.internal",
+    )
+
+
+def _check_url(url: str) -> str | None:
+    """URL 安全检查，返回违规原因；安全返回 None。"""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return f"URL 无法解析: {url}"
+    if not parsed.scheme:
+        return f"URL 缺少协议: {url}"
+    if parsed.scheme in BLOCKED_PROTOCOLS:
+        return f"协议 {parsed.scheme}:// 被禁止"
+    if parsed.scheme not in ALLOWED_PROTOCOLS:
+        return f"协议 {parsed.scheme}:// 不在白名单（仅允许 http/https）"
+    if _is_internal_host(parsed.hostname or ""):
+        return f"URL 指向内网地址 {parsed.hostname}（SSRF 防护拦截）"
+    return None
+
+
+@wrap_tool_call
+def safety_middleware(
+    request: ToolCallRequest,
+    handler: Callable[[ToolCallRequest], ToolMessage | Command],
+):
+    """工具调用前置检查（拦截违规）+ 操作审计。"""
+    tool_name = request.tool_call["name"]
+    args = request.tool_call.get("args", {})
+    tool_call_id = request.tool_call["id"]
+
+    # ── 前置检查 ──
+    reason = None
+    if tool_name == "fetch_web_page":
+        reason = _check_url(args.get("url", ""))
+    elif tool_name == "search_web" and BLOCKED_KEYWORDS:
+        query = args.get("query", "")
+        hit = next((w for w in BLOCKED_KEYWORDS if w in query), None)
+        if hit:
+            reason = f"搜索词含敏感内容: {hit}"
+
+    if reason:
+        logger.warning("[safety] 拦截 %s | %s", tool_name, reason)
+        return ToolMessage(content=f"[安全拦截] {reason}", tool_call_id=tool_call_id)
+
+    # ── 执行工具 ──
+    t0 = time.time()
+    result = handler(request)
+
+    # ── 操作审计 ──
+    elapsed = time.time() - t0
+    content = result.content if hasattr(result, "content") else str(result)
+    logger.info("[audit] %s | args=%s → %.2fs → %s...",
+                tool_name, str(args)[:100], elapsed, str(content)[:80])
+    return result

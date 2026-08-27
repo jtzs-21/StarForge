@@ -13,6 +13,8 @@ from starforge.config import settings
 from starforge.astronomy import plan_observation
 from starforge.cache import cache_get, cache_set, semantic_get, semantic_set
 from starforge.memory import save_research, search_research
+from starforge.middleware.logger import log_model_call, tool_monitor
+from starforge.middleware.safety import safety_middleware
 from starforge.nasa import apod, neo_browse
 from starforge.tools.fetch import fetch_text
 from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
@@ -79,6 +81,7 @@ def build_researcher(enable_search: bool = True):
     return create_agent(
         model=model,
         tools=tools,
+        middleware=[safety_middleware, tool_monitor, log_model_call],
         system_prompt=(
             "你是 StarForge 太空研究员专家。用户会提出太空/天文问题，"
             "请给文章起一个有深度的名字"
@@ -135,6 +138,7 @@ def build_observer():
     return create_agent(
         model=model,
         tools=[observe_sky],
+        middleware=[safety_middleware, tool_monitor, log_model_call],
         system_prompt=(
             "你是 StarForge 观星规划专家。用户会问观测问题（如'今晚看木星'），"
             "请判断目标天体（木星/火星/天狼星等）和地点，调用观测工具生成观测计划。\n"
@@ -180,6 +184,7 @@ def build_data_researcher():
     return create_agent(
         model=model,
         tools=[nasa_apod, nasa_neo, search_web],
+        middleware=[safety_middleware, tool_monitor, log_model_call],
         system_prompt=(
             "你是 StarForge 航天数据研究员专家，负责为用户提供权威、准确的航天数据。\n\n"
             "## 你的工具与使用时机：\n"
@@ -219,6 +224,7 @@ def build_memory_creator():
     return create_agent(
         model=model,
         tools=[memory_save],
+        middleware=[safety_middleware, tool_monitor, log_model_call],
         system_prompt=(
             "你是记忆创建专家。根据内容类型决定如何处理并存入记忆：\n"
             "- 研究报告：压缩成精炼摘要，务必保留：核心结论、关键数据、重要发现、来源信息；能覆盖问题即可，不过度展开\n"
@@ -234,6 +240,7 @@ def build_memory_updater():
     return create_agent(
         model=model,
         tools=[memory_save, memory_search],
+        middleware=[safety_middleware, tool_monitor, log_model_call],
         system_prompt=(
             "你是记忆更新专家。用户会给你旧记忆和新内容。\n"
             "根据内容类型决定如何合并：\n"
@@ -260,6 +267,7 @@ def build_science_teacher(enable_search: bool = True):
     return create_agent(
         model=model,
         tools=tools,
+        middleware=[safety_middleware, tool_monitor, log_model_call],
         system_prompt=(
             "你是 StarForge 天文科普讲师，擅长用讲故事的方式讲清科学概念。\n\n"
             "## 工作流程：\n"
@@ -291,6 +299,7 @@ def build_celebrity(enable_search: bool = True):
     return create_agent(
         model=model,
         tools=tools,
+        middleware=[safety_middleware, tool_monitor, log_model_call],
         system_prompt=(
             "你是 StarForge 天文人物传记专家，介绍天文学家、宇航员、科学家。\n\n"
             "## 工作流程：\n"

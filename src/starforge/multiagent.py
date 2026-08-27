@@ -407,7 +407,9 @@ def load_memory_node(state: AgentState) -> dict:
             "以下是此前搜索到的资料（含来源），可作参考：\n" + search_hit
         )
     if not cached and memory_hits:  # L2 命中时写回 L1（含搜索结果，下次直接命中）
-        qa_set(USER_ID, request, memory_text, old_memory, old_topic)
+        # 收集片段涉及的主题（跨主题召回也全记录），供 save_research 后按主题失效
+        topics = list({m["entity"].get("topic", "") for m in memories if m["entity"].get("topic")})
+        qa_set(USER_ID, request, memory_text, old_memory, old_topic, topics)
     # 高置信命中：semantic_score ≥ 0.7 → 用记忆回答版 agent（禁用搜索工具），免联网
     memory_high = high_score >= 0.7
     return {

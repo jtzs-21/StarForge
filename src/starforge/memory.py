@@ -24,7 +24,7 @@ os.environ["MEM0_TELEMETRY"] = "false"
 from mem0 import Memory
 from pymilvus import MilvusClient
 
-from starforge.cache import cache_get, cache_set
+from starforge.cache import cache_get, cache_set, invalidate_qa_for_topic
 from starforge.config import settings
 
 # 数据库文件位置：项目根目录下的 starforge_memory.db
@@ -116,6 +116,7 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
     # 用 Mem0 自己的 client flush，确保写入落盘、立即可见
     # （我们自己的 _milvus_client flush 不到 Mem0 的写入管道）
     mem.vector_store.client.flush(COLLECTION)
+    invalidate_qa_for_topic(topic)  # 数据更新：失效依赖该主题的 qa 缓存，避免命中旧记忆
 
 
 # 时间衰减配置

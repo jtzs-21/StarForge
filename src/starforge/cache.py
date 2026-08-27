@@ -7,6 +7,7 @@
   写入而全失效，只短暂保留"短时间内重复查询"的价值。
 """
 
+import hashlib
 import json
 import logging
 import math
@@ -57,6 +58,16 @@ def cache_set(key: str, value, ttl: int) -> None:
         r.set(key, json.dumps(value, ensure_ascii=False), ex=ttl)
     except Exception:
         pass
+
+
+def _key_hash(s: str) -> str:
+    """生成稳定的缓存 key 哈希。
+
+    不能用内置 hash()：它对字符串带随机盐（PYTHONHASHSEED），不同进程/重启后
+    同一字符串的哈希不同，会导致跨进程写入的缓存 key 对不上、永远 miss。
+    hashlib.md5 跨进程稳定，同一字符串永远算出同一个 key。
+    """
+    return hashlib.md5(s.encode("utf-8")).hexdigest()
 
 
 # ============ 语义缓存（embedding 余弦相似度匹配） ============
@@ -119,7 +130,7 @@ def semantic_set(query: str, result: str, ttl: int) -> None:
     try:
         emb = _embed(query)
         r.set(
-            f"{SEMANTIC_PREFIX}{hash(query)}",
+            f"{SEMANTIC_PREFIX}{_key_hash(query)}",
             json.dumps({"emb": emb, "result": result}, ensure_ascii=False),
             ex=ttl,
         )
@@ -136,23 +147,53 @@ QA_PREFIX = "qa:"
 QA_TTL = 86400 * 7  # 7 天：高频问题跨会话持久命中
 
 
-def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old_topic: str = "") -> None:
-    """写一条问答缓存：query 的 embedding + 记忆片段 + 最相关旧记忆。"""
+def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old_topic: str = "", topics: list | None = None) -> None:
+    """写一条问答缓存：query 的 embedding + 记忆片段 + 最相关旧记忆 + 覆盖的主题。
+
+    topics：这条缓存依赖的主题列表（用于 save_research 后按主题精确失效，
+    避免更新一个主题误伤所有其他问题的缓存）。
+    """
     r = _get_redis()
     if r is None:
         return
     try:
         emb = _embed(query)
         r.set(
-            f"{QA_PREFIX}{user_id}:{hash(query)}",
+            f"{QA_PREFIX}{user_id}:{_key_hash(query)}",
             json.dumps({
                 "emb": emb,
                 "memory_text": memory_text,
                 "old_memory": old_memory,
                 "old_topic": old_topic,
+                "topics": topics or [],
             }, ensure_ascii=False),
             ex=QA_TTL,
         )
+    except Exception:
+        pass
+
+
+def invalidate_qa_for_topic(topic: str) -> None:
+    """按主题失效问答缓存：删掉所有依赖该主题的 qa 缓存条目。
+
+    save_research 写入 Milvus 后调用，保证更新后不再命中旧记忆缓存。
+    只删含该 topic 的条目，其他主题的缓存保留（tag-based 精确失效）。
+    """
+    if not topic:
+        return
+    r = _get_redis()
+    if r is None:
+        return
+    try:
+        for k in r.scan_iter(f"{QA_PREFIX}*"):
+            try:
+                d = json.loads(r.get(k))
+                # topics（新格式）或 old_topic（旧格式兜底）命中即失效
+                #topics存的是从milvus召回到的片段中所有涉及的主题，old_topic是其中最相关的一条
+                if topic in d.get("topics", []) or d.get("old_topic") == topic:
+                    r.delete(k)
+            except Exception:
+                continue
     except Exception:
         pass
 

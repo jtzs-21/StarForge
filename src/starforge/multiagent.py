@@ -411,7 +411,9 @@ def load_memory_node(state: AgentState) -> dict:
         topics = list({m["entity"].get("topic", "") for m in memories if m["entity"].get("topic")})
         qa_set(USER_ID, request, memory_text, old_memory, old_topic, topics)
     # 高置信命中：semantic_score ≥ 0.7 → 用记忆回答版 agent（禁用搜索工具），免联网
-    memory_high = high_score >= 0.7
+    # 时效性问题（问最新/今年/最近等）即使命中记忆也强制走搜索版——记忆可能过时，需联网
+    _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
+    memory_high = high_score >= 0.7 and not _time_sensitive
     return {
         "memory_text": memory_text,
         "old_memory": old_memory,

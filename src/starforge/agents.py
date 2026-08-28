@@ -6,6 +6,7 @@
 
 import httpx
 from langchain.agents import create_agent
+from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain_core.tools import tool
 from langchain_deepseek import ChatDeepSeek
 
@@ -27,6 +28,23 @@ def _build_llm() -> ChatDeepSeek:
         temperature=0.3,
         http_client=httpx.Client(trust_env=False),
     )
+
+
+SEARCH_LIMIT = 6  # 每次问答最多允许的搜索类工具调用次数
+
+
+def _build_middleware(enable_search: bool):
+    """构建中间件链。搜索版 agent 加工具调用次数限制（防无限搜索拖慢响应）。"""
+    base = [safety_middleware, tool_monitor, log_model_call]
+    if not enable_search:
+        return base
+    # exit_behavior="continue"：超限后 block 该工具并注入"调用超限"错误，让模型
+    # 基于已有资料生成最终回答（"end"会直接跳结束，跳过生成回答导致无输出、supervisor 反复路由）
+    return [
+        ToolCallLimitMiddleware(tool_name="search_web", run_limit=SEARCH_LIMIT, exit_behavior="continue"),
+        ToolCallLimitMiddleware(tool_name="fetch_web_page", run_limit=SEARCH_LIMIT, exit_behavior="continue"),
+        *base,
+    ]
 
 
 # ========== 研究员专家工具 ==========
@@ -74,6 +92,7 @@ def build_researcher(enable_search: bool = True):
         "- 记忆不足、需要确认最新数据、或问题指向最新动态 → 搜索\n"
         "确定需要搜索时：**第一次调用 search_web 的 query 必须用用户的原始问题（不要改写）**，"
         "之后可补充更具体的搜索词，再用搜索工具收集真实资料，"
+        "达到工具调用最大限制后，依据已经搜索到的内容回答用户问题，"
     ) if enable_search else (
         "长期记忆已充分覆盖该主题，直接基于长期记忆组织回答，不要联网搜索；"
         "来源一律标注'长期记忆'或省略。禁止编造任何具体来源"
@@ -82,7 +101,7 @@ def build_researcher(enable_search: bool = True):
     return create_agent(
         model=model,
         tools=tools,
-        middleware=[safety_middleware, tool_monitor, log_model_call],
+        middleware=_build_middleware(enable_search),
         system_prompt=(
             "你是 StarForge 太空研究员专家。用户会提出太空/天文问题，"
             "请给文章起一个有深度的名字"
@@ -185,7 +204,7 @@ def build_data_researcher():
     return create_agent(
         model=model,
         tools=[nasa_apod, nasa_neo, search_web],
-        middleware=[safety_middleware, tool_monitor, log_model_call],
+        middleware=_build_middleware(True),
         system_prompt=(
             "你是 StarForge 航天数据研究员专家，负责为用户提供权威、准确的航天数据。\n\n"
             "## 你的工具与使用时机：\n"
@@ -269,7 +288,7 @@ def build_science_teacher(enable_search: bool = True):
     return create_agent(
         model=model,
         tools=tools,
-        middleware=[safety_middleware, tool_monitor, log_model_call],
+        middleware=_build_middleware(enable_search),
         system_prompt=(
             "你是 StarForge 天文科普讲师，擅长用讲故事的方式讲清科学概念。\n\n"
             "## 工作流程：\n"
@@ -303,7 +322,7 @@ def build_celebrity(enable_search: bool = True):
     return create_agent(
         model=model,
         tools=tools,
-        middleware=[safety_middleware, tool_monitor, log_model_call],
+        middleware=_build_middleware(enable_search),
         system_prompt=(
             "你是 StarForge 天文人物传记专家，介绍天文学家、宇航员、科学家。\n\n"
             "## 工作流程：\n"

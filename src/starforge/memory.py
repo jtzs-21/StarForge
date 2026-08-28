@@ -1,7 +1,7 @@
 """
 长期记忆模块 —— 基于 Mem0 + Milvus 的分层记忆系统
 
-设计思路（腾讯 L0-L3 语义金字塔）：
+设计思路（ L0-L3 语义金字塔）：
   L0 原始对话   → LangGraph conversation 字段（短期）
   L1 原子事实   → Mem0 add() 内部 LLM 自动从回答提取
   L2 场景块     → Mem0 + Milvus 向量库（长期，跨会话）

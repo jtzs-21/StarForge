@@ -32,9 +32,8 @@ class AgentState(TypedDict):
     next: str
     answer: str
     review_pass: bool
-    review_comment: str
     retry_count: int
-    memory_hits: int
+    memory_hits: int    #是否命中缓存
     save_type: str
     profiles: list
     summary: str
@@ -212,7 +211,6 @@ def reviewer_node(state: AgentState) -> dict:
     data = json.loads(_extract_json(resp.content))
     return {
         "review_pass": data["pass"],
-        "review_comment": data["comment"],
         "retry_count": state["retry_count"] + 1,
     }
 

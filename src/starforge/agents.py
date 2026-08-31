@@ -1,24 +1,21 @@
-"""专家 Agent 定义：工具 + create_agent 创建。
+"""专家 Agent 定义：create_agent 创建 + agent 构建函数。
 
-本文件只负责"有哪些工具、怎么构建每个专家 Agent"，
-不涉及 LangGraph 图的节点编排（那些在 multiagent.py）。
+本文件只负责"每个专家 Agent 怎么构建"（模型/工具/中间件/提示词），
+工具定义在 tools/*_tools.py，图编排在 multiagent.py。
 """
 
 import httpx
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
-from langchain_core.tools import tool
 from langchain_deepseek import ChatDeepSeek
 
 from starforge.config import settings
-from starforge.astronomy import plan_observation
-from starforge.cache import cache_get, cache_set, semantic_get, semantic_set
-from starforge.memory import save_research, search_research
 from starforge.middleware.logger import log_model_call, tool_monitor
 from starforge.middleware.safety import safety_middleware
-from starforge.nasa import apod, neo_browse
-from starforge.tools.fetch import fetch_text
-from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
+from starforge.tools.memory_tools import memory_save, memory_search
+from starforge.tools.nasa_tools import nasa_apod, nasa_neo
+from starforge.tools.observe_tools import observe_sky
+from starforge.tools.web_tools import fetch_web_page, search_web
 
 
 def _build_llm() -> ChatDeepSeek:
@@ -45,40 +42,6 @@ def _build_middleware(enable_search: bool):
         ToolCallLimitMiddleware(tool_name="fetch_web_page", run_limit=SEARCH_LIMIT, exit_behavior="continue"),
         *base,
     ]
-
-
-# ========== 研究员专家工具 ==========
-
-@tool
-def search_web(query: str) -> str:
-    """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。
-
-    内部按顺序尝试 Firecrawl → Tavily → 博查，配额不足时自动切换。
-    语义缓存：与历史搜索同义的问题（如"太阳的东升西落"/"太阳的起落"）直接复用结果，省 API 配额。"""
-    cached = semantic_get(query)
-    if cached is not None:
-        return cached
-    provider = FallbackProvider([
-        FirecrawlProvider(settings.firecrawl_api_key),
-        TavilyProvider(settings.tavily_api_key),
-        BochaProvider(settings.bocha_api_key),
-    ])
-    try:
-        results = provider.search(query)
-        text = "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
-        semantic_set(query, text, ttl=3600)
-        return text
-    except Exception as exc:
-        return f"搜索失败：{exc}。请基于已知知识回答，不要编造。"
-
-
-@tool
-def fetch_web_page(url: str) -> str:
-    """打开给定网页 URL，提取正文全文。搜索摘要不够用时，用它获取原文细节。"""
-    try:
-        return fetch_text(url)
-    except Exception as exc:
-        return f"抓取失败：{exc}"
 
 
 def build_researcher(enable_search: bool = True):
@@ -136,23 +99,6 @@ def build_researcher(enable_search: bool = True):
     )
 
 
-# ========== 观星专家工具 ==========
-
-@tool
-def observe_sky(target: str, location: str = "北京") -> str:
-    """生成观星观测计划：给定天体名（如木星/天狼星）和地点（如上海），返回最佳观测时间和方位。结果缓存 1 小时。"""
-    key = f"obs:{target}:{location}"
-    cached = cache_get(key)
-    if cached is not None:
-        return cached
-    try:
-        text = plan_observation(target, location)
-        cache_set(key, text, ttl=3600)
-        return text
-    except Exception as exc:
-        return f"观测规划失败：{exc}。请确认天体名和地点是否正确。"
-
-
 def build_observer():
     model = _build_llm()
     return create_agent(
@@ -171,32 +117,6 @@ def build_observer():
             "- 语气亲切，像朋友教你观星"
         ),
     )
-
-
-# ========== 数据研究员专家工具 ==========
-
-@tool
-def nasa_apod(date: str = "") -> str:
-    """获取 NASA 每日天文图片（APOD）的标题、说明和链接。结果缓存 24 小时。"""
-    key = f"nasa:apod:{date}"
-    cached = cache_get(key)
-    if cached is not None:
-        return cached
-    text = apod(date)
-    cache_set(key, text, ttl=86400)
-    return text
-
-
-@tool
-def nasa_neo(limit: int = 5) -> str:
-    """获取近地天体（小行星）的结构化数据：名称、直径、是否危险。结果缓存 24 小时。"""
-    key = f"nasa:neo:{limit}"
-    cached = cache_get(key)
-    if cached is not None:
-        return cached
-    text = neo_browse(limit)
-    cache_set(key, text, ttl=86400)
-    return text
 
 
 def build_data_researcher():
@@ -219,24 +139,6 @@ def build_data_researcher():
             "5. 回答简洁准确，面向想快速获取数据的用户，不做冗余铺垫"
         ),
     )
-
-
-# ========== 记忆子 Agent 工具 ==========
-
-@tool
-def memory_save(content: str, topic: str = "auto") -> str:
-    """将内容存入长期记忆库。topic 用于标识记忆主题。"""
-    save_research(topic, content)
-    return f"已存入「{topic}」"
-
-
-@tool
-def memory_search(query: str) -> str:
-    """检索长期记忆。"""
-    hits = search_research(query)
-    if not hits:
-        return "无相关记忆"
-    return "\n".join(h["entity"].get("text", "") for h in hits)
 
 
 def build_memory_creator():
@@ -272,8 +174,6 @@ def build_memory_updater():
     )
 
 
-# ========== 知识科普专家（讲故事式） ==========
-
 def build_science_teacher(enable_search: bool = True):
     """构建科普讲师。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
@@ -304,8 +204,6 @@ def build_science_teacher(enable_search: bool = True):
         ),
     )
 
-
-# ========== 名人介绍专家 ==========
 
 def build_celebrity(enable_search: bool = True):
     """构建名人传记 agent。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
@@ -351,9 +249,9 @@ researcher_agent = build_researcher()
 researcher_agent_memory = build_researcher(enable_search=False)
 observer_agent = build_observer()
 data_researcher_agent = build_data_researcher()
+memory_creator_agent = build_memory_creator()
+memory_updater_agent = build_memory_updater()
 science_teacher_agent = build_science_teacher()
 science_teacher_agent_memory = build_science_teacher(enable_search=False)
 celebrity_agent = build_celebrity()
 celebrity_agent_memory = build_celebrity(enable_search=False)
-memory_creator_agent = build_memory_creator()
-memory_updater_agent = build_memory_updater()

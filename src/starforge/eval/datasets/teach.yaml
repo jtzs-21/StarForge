@@ -1,0 +1,35 @@
+# 教学路由数据集（supervisor 决策 → science_teacher 节点）
+
+- id: "teach-cold-01"
+  name: "引力波——时效词强制联网"
+  input: "用一个小故事讲讲2026年引力波研究的最新发现是什么？"
+  expected_route: "teach"
+  stage: "cold"
+  expects_memory_high: null
+  note: "时效词→教学也强制联网"
+  category: "variant"
+  rationale: "教学路由的强制联网分支：带时效词的教学请求也应绕过记忆去联网，而非用旧知识讲故事"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_output: "（模拟故事）"
+  mock_metadata:
+    route: "teach"
+    raw_trajectory: [["search_web", {"query": "2026引力波"}, 0.1]]
+
+- id: "teach-seed-01"
+  name: "潮汐锁定——记忆命中零工具"
+  input: "用一个小故事讲讲潮汐锁定是什么意思？"
+  expected_route: "teach"
+  stage: "seeded"
+  seed_topic: "潮汐锁定"
+  expects_memory_high: true
+  note: "教学记忆命中→零工具"
+  category: "common"
+  rationale: "测教学记忆命中：库里已有该概念且非时效时，用记忆版零工具讲故事，不联网"
+  expected:
+    allowed_tools: []
+  mock_output: "（模拟故事）"
+  mock_metadata:
+    route: "teach"
+    raw_trajectory: []

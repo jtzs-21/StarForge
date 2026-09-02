@@ -1,0 +1,36 @@
+# 观测路由数据集（supervisor 决策 → observer 节点）
+# observer 恒用 observe_sky（tools=[observe_sky]），不受 memory_high 影响
+
+- id: "observe-01"
+  name: "北京看木星——必调观测工具"
+  input: "今晚在北京能看到木星吗？几点观测合适？"
+  expected_route: "observe"
+  stage: "neutral"
+  expects_memory_high: null
+  note: "必调 observe_sky"
+  category: "common"
+  rationale: "观测标准路径：无论是否有记忆，观测题都应调 observe_sky 产出观测计划"
+  expected:
+    required_tools: ["observe_sky"]
+    allowed_tools: ["observe_sky"]
+  mock_output: "（模拟观测计划）"
+  mock_metadata:
+    route: "observe"
+    raw_trajectory: [["observe_sky", {"target": "木星", "location": "北京"}, 0.3]]
+
+- id: "observe-02"
+  name: "上海看火星——观测+地点参数"
+  input: "明天凌晨上海看火星的方位角是多少？"
+  expected_route: "observe"
+  stage: "neutral"
+  expects_memory_high: null
+  note: "观测+地点参数"
+  category: "variant"
+  rationale: "观测的地理变体：换城市/时间问法，验证观测工具能正确处理地点参数"
+  expected:
+    required_tools: ["observe_sky"]
+    allowed_tools: ["observe_sky"]
+  mock_output: "（模拟观测计划）"
+  mock_metadata:
+    route: "observe"
+    raw_trajectory: [["observe_sky", {"target": "火星", "location": "上海"}, 0.3]]

@@ -1,0 +1,151 @@
+"""测评运行器：mock / real 双模式
+
+- mock=True：不调 LLM、不触网、不碰 Milvus/Redis，用 case.mock_route + mock_trajectory
+  直接走 judge 判定逻辑。秒级出结果，用于快速验证"数据集/Judge 对不对"（框架正确性）。
+- mock=False：真实调用 agent（build_multiagent + set_trajectory_recorder），跑 LLM + 搜索，
+  用真实轨迹判定。验证"模型行为对不对"。
+
+输出统一是"结果 dict 列表"，report.py 据此渲染/存 JSON。
+"""
+
+import logging
+import time
+from uuid import uuid4
+
+from starforge.eval.dataset import EvalCase, SEEDS, select_cases
+from starforge.eval.judge import evaluate_case
+from starforge.eval.judgemodel import quality_score, score_answer
+
+logger = logging.getLogger("starforge.eval")
+
+
+class EvalRunner:
+    def __init__(self, mock: bool = False):
+        self.mock = mock
+
+    def run(self, cases: list[EvalCase]) -> list[dict]:
+        """逐题判定，返回结果 dict 列表。mock 走离线，real 走真实 agent。"""
+        if self.mock:
+            return [self._run_mock(c) for c in cases]
+        return self._run_real(cases)
+
+    # ── mock：纯判定，不触网 ──
+
+    def _run_mock(self, case: EvalCase) -> dict:
+        # 用一个失败的路由 + 空轨迹也能测——但 mock 的意义是"判定引擎正确"，
+        # 所以理想情况下 mock_metadata 应设计成预期通过。这里如实用 mock 数据。
+        traj = [tuple(t) if isinstance(t, (list, tuple)) else t for t in case.mock_trajectory]
+        outcome = evaluate_case(
+            actual_route=case.mock_route,
+            actual_trajectory=traj,
+            memory_high=(case.expects_memory_high is True),
+            memory_hits=len(traj),
+            case=case,
+        )
+        return self._to_dict(outcome, answer="", elapsed_s=0.0)
+
+    # ── real：真实调用 agent ──
+
+    def _run_real(self, cases: list[EvalCase]) -> list[dict]:
+        from starforge.middleware.logger import set_trajectory_recorder
+        from starforge.multiagent import build_multiagent
+
+        graph = build_multiagent()
+        results = []
+        for i, case in enumerate(cases, 1):
+            recorder = []
+            set_trajectory_recorder(recorder)   #中间件开始往这个 list 追加每个工具调用。
+            t0 = time.time()
+            try:
+                result = graph.invoke(
+                    {"request": case.question, "retry_count": 0},
+                    config={"configurable": {"thread_id": f"eval-{case.id}-{uuid4()}"}},  #每题独立会话
+                )
+                elapsed = time.time() - t0
+                actual_route = result.get("next", "<缺失>")
+                memory_high = bool(result.get("memory_high", False))
+                memory_hits = int(result.get("memory_hits", 0))
+                answer = result.get("answer", "") or ""
+            except Exception as exc:
+                elapsed = time.time() - t0
+                actual_route = f"<异常:{exc}>"
+                memory_high, memory_hits, answer = False, 0, ""
+                logger.warning("[real] %s 异常: %s", case.id, exc)
+            finally:
+                set_trajectory_recorder(None)  # 停止录制，挡住仍在跑的 background 记忆线程
+
+            outcome = evaluate_case(
+                actual_route=actual_route,
+                actual_trajectory=recorder,
+                memory_high=memory_high,
+                memory_hits=memory_hits,
+                case=case,
+            )
+            logger.info("[%d/%d] %s | route=%s | score=%.2f | %s",
+                        i, len(cases), case.id, actual_route, outcome.score,
+                        " ".join(outcome.traj_reasons) or "PASS")
+            # 质量评判（LLM-as-judge，独立模型，不影响路由/轨迹判定）
+            quality = score_answer(case.question, answer)
+            if quality is not None:
+                logger.info("       ⭐ 质量: faithfulness=%.0f relevancy=%.0f groundedness=%.0f",
+                            quality["faithfulness"]["score"], quality["relevancy"]["score"], quality["groundedness"]["score"])
+            results.append(self._to_dict(outcome, answer=answer, elapsed_s=round(elapsed, 2), quality=quality))
+        return results
+
+    # ── 构造结果 dict（report / persist 共用） ──
+
+    def _to_dict(self, outcome, answer: str, elapsed_s: float, quality: dict | None = None) -> dict:
+        c = outcome.case
+        status = "INVALID" if outcome.invalid else ("PASS" if outcome.overall_pass else "FAIL")
+        return {
+            "case": {
+                "id": c.id, "question": c.question, "expected_route": c.expected_route,
+                "required_tools": sorted(c.required_tools),
+                "required_any": sorted(c.required_any),
+                "allowed_tools": sorted(c.allowed_tools),
+                "stage": c.stage, "seed_topic": c.seed_topic,
+                "expects_memory_high": c.expects_memory_high, "note": c.note,
+                "category": c.category, "rationale": c.rationale,
+            },
+            "route_actual": outcome.route_actual,
+            "route_pass": outcome.route_pass,
+            "route_score": outcome.route_score,
+            "traj_names": outcome.traj_names,
+            "traj_pass": outcome.traj_pass,
+            "traj_score": outcome.traj_score,
+            "traj_checks": outcome.traj_checks,
+            "traj_reasons": outcome.traj_reasons,
+            "score": outcome.score,
+            "precondition_ok": outcome.precondition_ok,
+            "overall_pass": outcome.overall_pass,
+            "invalid": outcome.invalid,
+            "memory_hits": outcome.memory_hits,
+            "memory_high": outcome.memory_high,
+            "raw_trajectory": outcome.raw_trajectory,
+            "answer": answer,
+            "elapsed_s": elapsed_s,
+            "status": status,
+            "quality": quality,
+            "quality_score": quality_score(quality),
+        }
+
+
+def seed_memories() -> None:
+    """预置种子记忆到 Milvus，并回验是否命中（真实模式 seeded 题依赖）。"""
+    from starforge.memory import save_research, search_research
+
+    logger.info("预置种子记忆…")
+    for s in SEEDS:
+        # infer=False：直接存中文原文，避免 Mem0 事实提取改写成英文，
+        # 导致中文问句与记忆的语义距离偏大（<0.7）而测不出记忆命中场景。
+        save_research(s["topic"], s["content"], s["sources"], infer=False)
+        # 用该主题对应的真实问句回验（而非 topic 短标签）——短标签中文 embedding
+        # 相似度偏低，只有真实问句才对齐启动条件。回验从 CASES 找 seed_topic 对应 question。
+        # next(...)：从 CASES 里找 seed_topic 对应的那个真实问句回验
+        q = next((c.question for c in select_cases() if c.seed_topic == s["topic"]), s["topic"])
+        hits = search_research(q, min_score=0.7)
+        if hits:
+            logger.info("  ✓ %s → 问句命中 %d 条（semantic %.2f）",
+                        s["topic"], len(hits), hits[0]["entity"].get("semantic_score", 0))
+        else:
+            logger.warning("  ✗ %s → 种子写入了但真实问句未命中（semantic_score<0.7），seeded 题将标 INVALID", s["topic"])

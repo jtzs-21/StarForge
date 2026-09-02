@@ -16,4 +16,7 @@ wheels/
 *.db
 logs/
 
+# Eval run artifacts
+src/starforge/eval/eval-runs/
+
 de421.bsp

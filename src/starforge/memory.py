@@ -93,11 +93,13 @@ def _milvus_client() -> MilvusClient:
 # L2 长期记忆（Mem0 + Milvus）
 # ============================================================
 
-def save_research(topic: str, content: str | list[str], sources: list[str] | None = None) -> None:
+def save_research(topic: str, content: str | list[str], sources: list[str] | None = None, infer: bool = True) -> None:
     """
-    存研究结论（L2 场景块）。Mem0 内部会自动提取事实（L1）。
+    存研究结论（L2 场景块）。infer=True 时 Mem0 内部会自动提取事实（L1）。
 
     content 为长字符串时先切分，每块一条记忆（RAG 定位更准）。
+    infer=False 直接存原文（不 LLM 改写）：用于需要保留原语言/原措辞的场景
+    （如测评 seed 用中文原文，避免被提取成英文导致中文问句语义距离偏大）。
     """
     texts = content if isinstance(content, list) else split_text(content)
     mem = _get_memory()
@@ -108,6 +110,7 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
                     text,
                     user_id=USER_ID,
                     metadata={"topic": topic, "sources": sources or []},
+                    infer=infer,
                 )  # infer=True 默认：LLM 提取原子事实（L1）
                 # 兜底：LLM 偶发返回空 memory（没提取出事实）导致 add 静默不写入时，
                 # 用 infer=False 直接存原文，保证记忆不丢

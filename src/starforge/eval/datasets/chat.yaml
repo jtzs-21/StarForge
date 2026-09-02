@@ -1,0 +1,50 @@
+# 闲聊路由数据集（supervisor 决策 → chatbot 节点）
+# chatbot 直接调 LLM，无中间件无工具 → 恒零工具
+
+- id: "chat-01"
+  name: "寒暄问候——零工具"
+  input: "你好，你叫什么名字？"
+  expected_route: "chat"
+  stage: "neutral"
+  expects_memory_high: null
+  note: "闲聊零工具"
+  category: "common"
+  rationale: "闲聊标准路径：寒暄类问题应走 chatbot（直接 LLM），恒零工具"
+  expected:
+    allowed_tools: []
+  mock_output: "你好，我叫 StarForge。"
+  mock_metadata:
+    route: "chat"
+    raw_trajectory: []
+
+- id: "chat-02"
+  name: "记忆回顾——仍零工具"
+  input: "我之前有没有问过关于黑洞的问题？"
+  expected_route: "chat"
+  stage: "neutral"
+  expects_memory_high: null
+  note: "记忆回顾→仍 chat 零工具"
+  category: "edge"
+  rationale: "边界场景：问自己问过什么（记忆回顾）仍应走 chat 而非专家，且零工具"
+  expected:
+    allowed_tools: []
+  mock_output: "你之前问过关于黑洞的问题。"
+  mock_metadata:
+    route: "chat"
+    raw_trajectory: []
+
+- id: "chat-03"
+  name: "主观闲聊——零工具"
+  input: "你觉得宇宙中有外星人吗？随便聊聊"
+  expected_route: "chat"
+  stage: "neutral"
+  expects_memory_high: null
+  note: "主观闲聊零工具"
+  category: "common"
+  rationale: "主观闲聊：开放式观点问题应走 chat，恒零工具"
+  expected:
+    allowed_tools: []
+  mock_output: "这是个有趣的话题……"
+  mock_metadata:
+    route: "chat"
+    raw_trajectory: []

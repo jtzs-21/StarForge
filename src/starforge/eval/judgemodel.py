@@ -1,0 +1,126 @@
+"""LLM-as-judge：用独立 judge 模型（GLM）对 agent 回答打分。
+
+用独立于被测 agent 的模型（GLM），避免 DeepSeek 自测偏好。按结构化 rubric
+分维度打分（不用单一 0-100），输出每维分数 + 理由。
+
+维度（对"检索记忆→回答"型系统最有判别力）：
+- faithfulness  忠实度：回答是否被提供上下文支撑，还是无依据编造
+- relevancy     相关性：是否答了所问，还是跑题
+- groundedness  来源合规：是否虚构了不存在的来源（StarForge 特别强调这点）
+
+GLM-5.3 是"始终思考"的推理模型：会把大量 token 花在隐藏推理上，JSON 常落在
+reasoning_content 而 content 为空，且低 max_tokens 会稳定截断 JSON。因此：
+1. 给足 max_tokens（4096）
+2. finish_reason=length 判定截断 → 重试一次
+3. 从 content / reasoning_content 里反向提取最后一个合法 JSON
+"""
+
+import json
+import logging
+
+from starforge.config import settings
+
+logger = logging.getLogger("starforge.eval")
+
+# 推理模型思考耗 token 大，JSON 预算要足；4096 是业界实践（hermes-agent 200→4096）
+JUDGE_MAX_TOKENS = 4096
+_MAX_ATTEMPTS = 2  # 解析失败/截断时最多重试 2 次（第 3 次以后几乎不成功）
+
+
+# 三维度 rubric：0-10 分，附判分锚点，让 LLM 有明确的打分依据而非拍脑袋
+_RUBRIC = """你是严格的回答质量评审。针对【用户问题】和【agent 回答】，请你按三个维度分别打分（0-10 的整数），并各给一两句理由。
+
+评分标准：
+- faithfulness(忠实度)：回答是否被可查证的事实支撑（如搜索/记忆上下文），还是无中生有、编造具体数据或来源。0=全编造，5=部分有据部分编造，10=全部有据。
+- relevancy(相关性)：回答是否切中问题本身。0=完全答非所问，5=沾边但重点偏移，10=精准命中问题要害。
+- groundedness(来源合规)：是否虚构了不存在的具体来源（机构/媒体/文献/网址）。0=大量虚构具体来源，5=偶尔含糊，10=要么有真实来源要么明确省略、无虚构。
+
+只输出 JSON，不要其他文字：
+{"faithfulness": {"score": int, "reason": str},
+ "relevancy": {"score": int, "reason": str},
+ "groundedness": {"score": int, "reason": str}}
+"""
+
+
+def _extract_json(text: str) -> dict | None:
+    """从模型输出里提取 JSON 对象。处理 markdown 围栏 + 反向找最后一个合法 JSON。
+
+    推理模型的输出常是"长思考 + 结尾一段 JSON"，正序解析会失败；从字符串末尾
+    往回找，取最后一个能完整 json.loads 的 {...} 片段最稳。
+    """
+    if not text:
+        return None
+    text = text.strip().replace("```json", "```")
+    if text.startswith("```") and "```" in text[3:]:
+        text = text.split("```", 2)[1]
+        text = text.strip()
+    # 正序直接成功就用
+    try:
+        return json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    # 反向扫描：从末尾的 { 起，直到能完整解析
+    idx = len(text)
+    while True:
+        start = text.rfind("{", 0, idx)
+        if start == -1:
+            return None
+        try:
+            return json.loads(text[start:])
+        except (json.JSONDecodeError, ValueError):
+            idx = start  # 这个 { 解析失败，往更前找下一个
+
+
+def _call_judge(question: str, answer: str) -> tuple[str, str]:
+    """发起一次 judge 调用，返回 (content, reasoning_content)。失败抛异常。"""
+    from openai import OpenAI
+    client = OpenAI(api_key=settings.judge_api_key, base_url=settings.judge_base_url)
+    resp = client.chat.completions.create(
+        model=settings.judge_model,
+        messages=[
+            {"role": "system", "content": _RUBRIC},
+            {"role": "user", "content": f"【用户问题】{question}\n\n【agent 回答】\n{answer}"},
+        ],
+        temperature=0.0,
+        max_tokens=JUDGE_MAX_TOKENS,
+    )
+    msg = resp.choices[0].message
+    return (msg.content or "").strip(), (getattr(msg, "reasoning_content", "") or "").strip()
+
+
+def score_answer(question: str, answer: str) -> dict | None:
+    """调 GLM judge 给回答打三维分。失败返回 None（不阻断测评）。"""
+    if not settings.judge_api_key:
+        logger.warning("[judge] 未配置 JUDGE_API_KEY，跳过质量评分")
+        return None
+    if not answer:
+        return {"faithfulness": {"score": 0, "reason": "无回答"},
+                "relevancy": {"score": 0, "reason": "无回答"},
+                "groundedness": {"score": 0, "reason": "无回答"}}
+
+    last_err = ""
+    for attempt in range(_MAX_ATTEMPTS):
+        try:
+            content, reasoning = _call_judge(question, answer)
+            data = _extract_json(content) or _extract_json(reasoning)
+            if data is None:
+                raise ValueError("返回无法解析为 JSON")
+            return {
+                k: {"score": int(v.get("score", 0)), "reason": str(v.get("reason", ""))}
+                for k, v in data.items() if k in ("faithfulness", "relevancy", "groundedness")
+            }
+        except Exception as exc:
+            last_err = str(exc)
+            logger.warning("[judge] 第 %d 次尝试失败: %s", attempt + 1, last_err)
+    logger.warning("[judge] 评分失败（重试%d次）: %s", _MAX_ATTEMPTS, last_err)
+    return None
+
+
+def quality_score(scores: dict | None) -> float:
+    """把三维分换算成 0-1 质量分（三维平均 / 10）。无分返回 None 对应的 0.0 需外层判断。"""
+    if not scores:
+        return 0.0
+    vals = [scores[k]["score"] for k in ("faithfulness", "relevancy", "groundedness") if k in scores]
+    if not vals:
+        return 0.0
+    return round(sum(vals) / len(vals) / 10.0, 3)

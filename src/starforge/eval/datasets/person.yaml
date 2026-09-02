@@ -1,0 +1,35 @@
+# 人物路由数据集（supervisor 决策 → celebrity 节点）
+
+- id: "person-cold-01"
+  name: "卡尔·萨根——时效词强制联网"
+  input: "卡尔·萨根最近有哪些新发现的科普贡献？"
+  expected_route: "person"
+  stage: "cold"
+  expects_memory_high: null
+  note: "时效词→人物也强制联网"
+  category: "variant"
+  rationale: "人物路由的强制联网分支：带时效词的人物请求应联网更新，而非用旧记忆介绍"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_output: "（模拟传记）"
+  mock_metadata:
+    route: "person"
+    raw_trajectory: [["search_web", {"query": "卡尔萨根贡献"}, 0.1]]
+
+- id: "person-seed-01"
+  name: "卡尔·萨根——记忆命中零工具"
+  input: "卡尔·萨根对公众科普有什么贡献？"
+  expected_route: "person"
+  stage: "seeded"
+  seed_topic: "卡尔·萨根"
+  expects_memory_high: true
+  note: "人物记忆命中→零工具"
+  category: "common"
+  rationale: "测人物记忆命中：库里已有该人物且非时效时，用记忆版零工具介绍，不联网"
+  expected:
+    allowed_tools: []
+  mock_output: "（模拟传记）"
+  mock_metadata:
+    route: "person"
+    raw_trajectory: []

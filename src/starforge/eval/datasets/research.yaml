@@ -1,0 +1,37 @@
+# 研究员路由数据集（supervisor 决策 → researcher 节点）
+# 轨迹断言语义：allowed_tools=工具名上界；required_tools=必须全出现；required_any=至少其一
+# 冷库题用时效词强制联网（_time_sensitive 含 2026/最新/最近等 → memory_high=False → 必搜）
+
+- id: "research-cold-01"
+  name: "系外行星生命迹象——时效词强制联网"
+  input: "2026年系外行星大气生命迹象研究的最新进展是什么？"
+  expected_route: "research"
+  stage: "cold"
+  expects_memory_high: null
+  note: "时效词→记忆命中也强制联网"
+  category: "variant"
+  rationale: "测时间敏感问题的强制联网逻辑：即使命中记忆，带时效词（2026/最新）也应绕过记忆去联网"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_output: "（模拟调研报告）"
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "2026系外行星生命迹象"}, 0.1]]
+
+- id: "research-seed-01"
+  name: "火星水冰——记忆命中零工具"
+  input: "火星上真的有水冰吗？水冰分布在哪里？"
+  expected_route: "research"
+  stage: "seeded"
+  seed_topic: "火星水冰"
+  expects_memory_high: true
+  note: "记忆命中→记忆版 agent 零工具"
+  category: "common"
+  rationale: "测记忆命中分支：库里已有强相关记忆且非时效时，应走记忆版 agent（零工具），不联网"
+  expected:
+    allowed_tools: []
+  mock_output: "（模拟记忆回答）"
+  mock_metadata:
+    route: "research"
+    raw_trajectory: []

@@ -1,0 +1,135 @@
+"""测评报告：EvalReport 聚合 + rich 控制台表格 + 逐 check 明细 + 可选写 .md。
+
+"""
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from rich.console import Console
+from rich.table import Table
+
+console = Console()
+
+# 状态符号
+# 用 Rich 做彩色终端表格。3 个带 ANSI 颜色的状态符号。
+_PASS = "[green]✓[/green]"
+_FAIL = "[red]✗[/red]"
+_INVALID = "[yellow]![/yellow]"
+
+
+@dataclass
+class EvalReport:
+    """一份测评的聚合统计结果。"""
+
+    results: list[dict] = field(default_factory=list)
+
+    @property
+    def total(self) -> int:
+        return len(self.results)
+
+    @property
+    def passed(self) -> int:
+        return sum(1 for r in self.results if r["status"] == "PASS")
+
+    @property
+    def failed(self) -> int:
+        return sum(1 for r in self.results if r["status"] == "FAIL")
+
+    @property
+    def invalid(self) -> int:
+        return sum(1 for r in self.results if r["status"] == "INVALID")
+
+    @property
+    def pass_rate(self) -> float:
+        return self.passed / self.total if self.total else 0.0
+
+    @property
+    def avg_score(self) -> float:
+        return sum(r["score"] for r in self.results) / self.total if self.total else 0.0
+
+    @property
+    def avg_quality(self) -> float:
+        """有质量分的题的平均质量分（0-1）。未打分的题不计入。"""
+        qs = [r["quality_score"] for r in self.results if r.get("quality_score")]
+        return sum(qs) / len(qs) if qs else 0.0
+
+    def add_many(self, results: list[dict]) -> None:
+        self.results = list(results)
+
+
+def _toolset(names: list) -> str:
+    return ",".join(names) if names else "∅"
+
+
+def render_report(results: list[dict], out_md: Path | None = None) -> None:
+    """打印每题对比表（含分数列）+ 汇总，可选写 markdown 文件。"""
+    report = EvalReport(results)
+
+    table = Table(title="StarForge Agent 测评 — 路由 + 工具轨迹")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("问题", max_width=28, overflow="fold")
+    table.add_column("路由", justify="center")
+    table.add_column("轨迹", justify="center")
+    table.add_column("得分", justify="right")
+    table.add_column("质量", justify="right")
+    table.add_column("前置", justify="center")
+    table.add_column("结果", justify="center")
+
+    lines = []
+    header = "| ID | 问题 | 路由 | 轨迹 | 得分 | 质量 | 前置 | 结果 |"
+    lines.append(header)
+    lines.append("|---|---|---|---|---|---|---|---|")
+
+    for c in results:
+        route_mark = _PASS if c["route_pass"] else _FAIL
+        traj_mark = _PASS if c["traj_pass"] else _FAIL
+        pre_mark = _PASS if c["precondition_ok"] else _INVALID
+        verdict = {"PASS": "[green]PASS[/green]", "INVALID": "[yellow]INVALID[/yellow]",
+                   "FAIL": "[red]FAIL[/red]"}[c["status"]]
+        score = f"{c['score']:.2f}"
+        quality = f"{c['quality_score']:.2f}" if c.get("quality_score") else "--"
+
+        table.add_row(
+            c["case"]["id"], c["case"]["question"], route_mark, traj_mark, score, quality, pre_mark, verdict,
+        )
+        lines.append(
+            f"| {c['case']['id']} | {c['case']['question']} | {'✓' if c['route_pass'] else '✗'} "
+            f"| {'✓' if c['traj_pass'] else '✗'} | {score} | {quality} "
+            f"| {'✓' if c['precondition_ok'] else '!'} | {c['status']} |"
+        )
+
+    console.print(table)
+
+    quality_note = f"，质量均分 {report.avg_quality:.2f}" if any(r.get("quality_score") for r in report.results) else ""
+    console.print(
+        f"\n[bold]汇总：[/] {report.total} 题 → [green]通过 {report.passed}[/green] / "
+        f"[red]失败 {report.failed}[/red] / [yellow]INVALID {report.invalid}[/yellow]"
+        f"（通过率 {report.pass_rate:.0%}，均分 {report.avg_score:.2f}{quality_note}）"
+    )
+
+    if out_md:
+        out_md.write_text(
+            "\n".join(lines) + "\n\n" +
+            f"**汇总**：{report.total} 题 → 通过 {report.passed} / 失败 {report.failed} / INVALID {report.invalid}"
+            f"（通过率 {report.pass_rate:.0%}，均分 {report.avg_score:.2f}{quality_note}）\n",
+            encoding="utf-8",
+        )
+        console.print(f"[dim]markdown 报告已存：{out_md}[/dim]")
+
+
+def render_detail(results: list[dict]) -> None:
+    """逐 case 逐 check 打印明细"""
+    for c in results:
+        icon = "[green]✓[/green]" if c["status"] == "PASS" else ("[yellow]![/yellow]" if c["status"] == "INVALID" else "[red]✗[/red]")
+        console.print(f"  {icon} {c['case']['id']} [dim]({c['case']['question']})[/dim]")
+        console.print(f"    路由: 实际 {c['route_actual']} vs 预期 {c['case']['expected_route']} "
+                      f"{'[green]✓[/green]' if c['route_pass'] else '[red]✗[/red]'} "
+                      f"[dim]score={c['route_score']:.2f}[/dim]")
+        console.print(f"    轨迹: {_toolset(c['traj_names'])} vs 允许 {_toolset(c['case']['allowed_tools'])} "
+                      f"{'[green]✓[/green]' if c['traj_pass'] else '[red]✗[/red]'} "
+                      f"[dim]score={c['traj_score']:.2f}[/dim]")
+        for ch in c.get("traj_checks", []):
+            c_icon = "[green]✓[/green]" if ch["passed"] else "[red]✗[/red]"
+            console.print(f"      {c_icon} {ch['name']} [dim]({ch['detail']})[/dim]")
+        if c["status"] != "PASS" and c.get("traj_reasons"):
+            console.print(f"      [dim]原因: {'; '.join(c['traj_reasons'])}[/dim]")

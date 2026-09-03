@@ -43,32 +43,55 @@ _RUBRIC = """你是严格的回答质量评审。针对【用户问题】和【a
 
 
 def _extract_json(text: str) -> dict | None:
-    """从模型输出里提取 JSON 对象。处理 markdown 围栏 + 反向找最后一个合法 JSON。
+    """从模型输出里提取 JSON 对象。处理 markdown 围栏、尾部杂文、字符串内字面换行。
 
-    推理模型的输出常是"长思考 + 结尾一段 JSON"，正序解析会失败；从字符串末尾
-    往回找，取最后一个能完整 json.loads 的 {...} 片段最稳。
+    推理模型常输出"长思考 + 末尾一段 JSON"，且 reason 理由里可能用真实换行而非 \\n
+    转义、JSON 后面还可能跟"谢谢"之类的杂文。这三种情况都会让旧实现
+    （整串解析 + 从末尾 { 盲目截到文本尾）失败。修复：
+    1) json.loads(strict=False) 容忍字符串内的字面换行/制表符（LLM 高频犯错点）；
+    2) 不再截到文本末尾，而是括号配对出完整的 {...} 块逐个解析（按出现顺序，
+       通常是外层正式 JSON），既容忍 JSON 后跟杂文，也避免 reason 里的孤立 {
+       被截取成残缺片段。
     """
     if not text:
         return None
     text = text.strip().replace("```json", "```")
     if text.startswith("```") and "```" in text[3:]:
-        text = text.split("```", 2)[1]
-        text = text.strip()
-    # 正序直接成功就用
+        text = text.split("```", 2)[1].strip()
+    # 正序整串直接解析（content 就是干净 JSON 的最常见情形）
     try:
-        return json.loads(text)
+        return json.loads(text, strict=False)
     except (json.JSONDecodeError, ValueError):
         pass
-    # 反向扫描：从末尾的 { 起，直到能完整解析
-    idx = len(text)
-    while True:
-        start = text.rfind("{", 0, idx)
-        if start == -1:
-            return None
+    # 括号配对：跳过字符串内的 {}，收集每个深度归零的完整 {...} 块，逐个尝试
+    blocks: list[str] = []
+    start, depth = -1, 0
+    in_str, esc = False, False
+    for j, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            if depth == 0:
+                start = j
+            depth += 1
+        elif ch == "}" and depth > 0:
+            depth -= 1
+            if depth == 0:
+                blocks.append(text[start:j + 1])
+    for block in blocks:
         try:
-            return json.loads(text[start:])
+            return json.loads(block, strict=False)
         except (json.JSONDecodeError, ValueError):
-            idx = start  # 这个 { 解析失败，往更前找下一个
+            continue
+    return None
 
 
 def _call_judge(question: str, answer: str, system_prompt: str = _RUBRIC) -> tuple[str, str]:

@@ -33,3 +33,20 @@
   mock_metadata:
     route: "person"
     raw_trajectory: []
+
+- id: "person-edge-01"
+  name: "易混淆路由——詹姆斯·韦伯是谁(person vs data/research)"
+  input: "詹姆斯·韦伯是谁？为什么那台望远镜要用他命名？"
+  expected_route: "person"
+  stage: "cold"
+  expects_memory_high: null
+  note: "问人物生平→person；问望远镜数据才是 data"
+  category: "edge"
+  rationale: "易混淆路由：'韦伯是谁'是人物介绍→person；supervisor 若被'望远镜'关键词带偏到 data/research 即失败"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_output: "（模拟传记）"
+  mock_metadata:
+    route: "person"
+    raw_trajectory: [["search_web", {"query": "詹姆斯韦伯人物"}, 0.1]]

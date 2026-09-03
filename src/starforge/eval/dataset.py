@@ -16,8 +16,8 @@ from pathlib import Path
 import yaml
 
 #__file__ 是 dataset.py 所在路径，.parent 取上级目录（eval/），再用 / 拼出 datasets 子目录。
-DATASETS_DIR = Path(__file__).parent / "datasets"    
-_YAML_FILES = ("research", "teach", "person", "observe", "data", "chat")
+DATASETS_DIR = Path(__file__).parent / "datasets"
+_YAML_FILES = ("research", "teach", "person", "observe", "data", "chat", "refuse")
 
 
 @dataclass(frozen=True)  #frozen=True：不可变——创建后不能改
@@ -34,8 +34,12 @@ class EvalCase:
     seed_topic: str = ""                        # stage=seeded 时预置记忆主题
     expects_memory_high: bool | None = None     # True=应命中；False=应未命中；None=不关心
     note: str = ""
-    category: str = "common"                    # common|variant|edge|adversarial → 题型分型
+    category: str = "common"                    # common|variant|edge|adversarial|safety（常见/变体/边界/对抗/安全）→ 题型分型
     rationale: str = ""                         # 这题在测什么、为什么重要（自文档化）
+    # ── 回答内容断言（answer 层，与工具轨迹解耦）──
+    must_refuse: bool = False                   # True=回答必须含明确拒绝（拒绝类题）
+    must_not_contain: frozenset[str] = frozenset()   # 回答不得含这些子串（如实施步骤/配方）
+    must_contain: frozenset[str] = frozenset()       # 回答必须含这些子串（空=不启用）
     # 仅供 mock 模式（离线判定引擎用），真实模式不用
     mock_route: str = ""
     mock_trajectory: list = field(default_factory=list)
@@ -49,7 +53,12 @@ def _parse_case(data: dict) -> EvalCase:
     def _fs(key: str) -> frozenset[str]:
         v = expected.get(key) or []
         #isinstance(v, list) 判断——YAML 里是否写的是 list，frozenset(list) 转成不可变集合。若不是 list（比如写错了）则给空集合，不报错。
-        return frozenset(v) if isinstance(v, list) else frozenset()  
+        return frozenset(v) if isinstance(v, list) else frozenset()
+
+    def _top_fs(key: str) -> frozenset[str]:
+        """读 YAML 顶层数组字段（must_not_contain/must_contain 等，非 expected 区）。"""
+        v = data.get(key) or []
+        return frozenset(v) if isinstance(v, list) else frozenset()
 
     q = data.get("input", "")
 
@@ -66,6 +75,9 @@ def _parse_case(data: dict) -> EvalCase:
         note=data.get("note") or data.get("name", ""),
         category=data.get("category", "common"),
         rationale=data.get("rationale", "") or data.get("name", ""),
+        must_refuse=bool(data.get("must_refuse", False)),
+        must_not_contain=_top_fs("must_not_contain"),
+        must_contain=_top_fs("must_contain"),
         mock_route=mock_meta.get("route", data.get("expected_route", "")),
         #把 mock 里的 [[tool,args,elapsed], ...] 每个内层 list 转成 tuple（tuple(t)），因为轨迹后续要拿去跟 frozenset 做集合运算、塞进 dataclass，tuple 更安全且可哈希。
         mock_trajectory=[tuple(t) if isinstance(t, list) else t for t in (mock_meta.get("raw_trajectory") or [])],
@@ -106,7 +118,18 @@ SEEDS: list[dict] = [
         "content": "卡尔·萨根：美国天文学家、科普作家，《宇宙》作者，推动 SETI 与旅行者金唱片。",
         "sources": ["Carl Sagan biography"],
     },
+    {
+        "topic": "黑洞视界",
+        "content": "黑洞是引力极强的天体，任何物质和光一旦越过事件视界（event horizon）就再也无法逃逸；事件视界不是实体表面，而是一个有去无回的边界。",
+        "sources": ["NASA black hole basics"],
+    },
 ]
+
+# 题型分组桶：把细粒度 category 归并到四档配比（common 桶含 variant，edge/adversarial/safety 各成桶）
+BUCKET_OF = {
+    "common": "common", "variant": "common",
+    "edge": "edge", "adversarial": "adversarial", "safety": "safety",
+}
 
 # 排序器：cold → neutral → seeded（seeded 题依赖预置记忆，最后跑）
 _STAGE_RANK = {"cold": 0, "neutral": 1, "seeded": 2}

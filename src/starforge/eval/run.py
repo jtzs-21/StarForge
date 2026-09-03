@@ -25,6 +25,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("starforge.eval")
 
 
+# 用 argparse 建 CLI。7 个参数，你之前都见过：--ids（子集）、--limit（前 N 题）、
+# --mock（离线）、--detail（逐 check 明细）、--seed（预置种子）、--clean-redis（清缓存）、--out（目录）。
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="StarForge 测评（路由 + 工具轨迹）")
     p.add_argument("--ids", help="逗号分隔的 case id 子集（调试）")
@@ -48,7 +50,7 @@ def flush_redis() -> None:
     prefixes = ("qa:", "semantic:", "mem:")
     deleted = 0
     for prefix in prefixes:
-        for key in r.scan_iter(f"{prefix}*"):
+        for key in r.scan_iter(f"{prefix}*"):   # scan_iter 逐条扫描，避免 keys * 一次性拉全量
             try:
                 r.delete(key)
                 deleted += 1
@@ -57,10 +59,11 @@ def flush_redis() -> None:
     logger.info("缓存清理完成：删除 %d 个键（%s）", deleted, "/".join(prefixes))
 
 
+# 写 JSON
 def persist(run_dir: Path, meta: dict, cases: list[dict]) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "run_meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")   # json.dumps(..., ensure_ascii=False) —— 不加这个，中文会被转成 \uXXXX 转义，没法读。
     (run_dir / "cases.json").write_text(
         json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8")
 

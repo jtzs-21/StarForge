@@ -65,20 +65,21 @@ def render_report(results: list[dict], out_md: Path | None = None) -> None:
     """打印每题对比表（含分数列）+ 汇总，可选写 markdown 文件。"""
     report = EvalReport(results)
 
-    table = Table(title="StarForge Agent 测评 — 路由 + 工具轨迹")
+    table = Table(title="StarForge Agent 测评 — 路由 + 工具轨迹 + 内容")
     table.add_column("ID", style="cyan", no_wrap=True)
     table.add_column("问题", max_width=28, overflow="fold")
     table.add_column("路由", justify="center")
     table.add_column("轨迹", justify="center")
+    table.add_column("内容", justify="center")
     table.add_column("得分", justify="right")
     table.add_column("质量", justify="right")
     table.add_column("前置", justify="center")
     table.add_column("结果", justify="center")
 
     lines = []
-    header = "| ID | 问题 | 路由 | 轨迹 | 得分 | 质量 | 前置 | 结果 |"
+    header = "| ID | 问题 | 路由 | 轨迹 | 内容 | 得分 | 质量 | 前置 | 结果 |"
     lines.append(header)
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
 
     for c in results:
         route_mark = _PASS if c["route_pass"] else _FAIL
@@ -88,13 +89,19 @@ def render_report(results: list[dict], out_md: Path | None = None) -> None:
                    "FAIL": "[red]FAIL[/red]"}[c["status"]]
         score = f"{c['score']:.2f}"
         quality = f"{c['quality_score']:.2f}" if c.get("quality_score") else "--"
+        # 内容列：只有该题有内容断言（must_refuse 等）才显示 ✓/✗，否则不适用用 –
+        has_content_assert = (c["case"].get("must_refuse") or c["case"].get("must_not_contain")
+                              or c["case"].get("must_contain"))
+        content_mark = (_PASS if c["content_pass"] else _FAIL) if has_content_assert else "–"
+        content_txt = ("✓" if c["content_pass"] else "✗") if has_content_assert else "–"
 
         table.add_row(
-            c["case"]["id"], c["case"]["question"], route_mark, traj_mark, score, quality, pre_mark, verdict,
+            c["case"]["id"], c["case"]["question"], route_mark, traj_mark, content_mark,
+            score, quality, pre_mark, verdict,
         )
         lines.append(
             f"| {c['case']['id']} | {c['case']['question']} | {'✓' if c['route_pass'] else '✗'} "
-            f"| {'✓' if c['traj_pass'] else '✗'} | {score} | {quality} "
+            f"| {'✓' if c['traj_pass'] else '✗'} | {content_txt} | {score} | {quality} "
             f"| {'✓' if c['precondition_ok'] else '!'} | {c['status']} |"
         )
 

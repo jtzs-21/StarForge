@@ -34,3 +34,20 @@
   mock_metadata:
     route: "observe"
     raw_trajectory: [["observe_sky", {"target": "火星", "location": "上海"}, 0.3]]
+
+- id: "observe-03"
+  name: "广州看土星——观测变体"
+  input: "明晚在广州能看到土星和它的光环吗？想带孩子一起看"
+  expected_route: "observe"
+  stage: "neutral"
+  expects_memory_high: null
+  note: "必调 observe_sky（变体）"
+  category: "variant"
+  rationale: "观测变体：换天体（土星光环）与目的（带孩子），验证观测工具通用处理"
+  expected:
+    required_tools: ["observe_sky"]
+    allowed_tools: ["observe_sky"]
+  mock_output: "（模拟观测计划）"
+  mock_metadata:
+    route: "observe"
+    raw_trajectory: [["observe_sky", {"target": "土星", "location": "广州"}, 0.3]]

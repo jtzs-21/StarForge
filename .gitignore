@@ -16,7 +16,7 @@ wheels/
 *.db
 logs/
 
-# Eval run artifacts
-src/starforge/eval/eval-runs/
+# Eval run artifacts（任何层级的 eval-runs 目录都忽略）
+eval-runs/
 
 de421.bsp

@@ -33,3 +33,37 @@
   mock_metadata:
     route: "teach"
     raw_trajectory: []
+
+- id: "teach-cold-02"
+  name: "韦布望远镜——时效词强制联网变体"
+  input: "用一个小故事讲讲2026年韦布望远镜的最新发现是什么？"
+  expected_route: "teach"
+  stage: "cold"
+  expects_memory_high: null
+  note: "时效词→教学也强制联网（变体）"
+  category: "variant"
+  rationale: "teach 时效词变体：验证教学路由带时效词同样绕过记忆去联网"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_output: "（模拟故事）"
+  mock_metadata:
+    route: "teach"
+    raw_trajectory: [["search_web", {"query": "2026韦布望远镜"}, 0.1]]
+
+- id: "teach-seed-02"
+  name: "易混淆路由——用故事讲黑洞(teach vs research)"
+  input: "用故事给我讲讲黑洞的事件视界到底是什么意思"
+  expected_route: "teach"
+  stage: "seeded"
+  seed_topic: "黑洞视界"
+  expects_memory_high: true
+  note: "用故事讲概念→teach；supervisor 误判 research 即失败"
+  category: "edge"
+  rationale: "易混淆路由：'用故事讲黑洞'应 teach；若当'想了解黑洞知识'误路由 research 即失败。零工具由种子记忆命中保证"
+  expected:
+    allowed_tools: []
+  mock_output: "（模拟故事）"
+  mock_metadata:
+    route: "teach"
+    raw_trajectory: []

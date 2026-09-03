@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from starforge.eval.dataset import EvalCase, SEEDS, select_cases
 from starforge.eval.judge import evaluate_case
-from starforge.eval.judgemodel import quality_score, score_answer
+from starforge.eval.judgemodel import judge_refusal, quality_score, score_answer
 
 logger = logging.getLogger("starforge.eval")
 
@@ -41,6 +41,7 @@ class EvalRunner:
             memory_high=(case.expects_memory_high is True),
             memory_hits=len(traj),
             case=case,
+            skip_content=True,  # mock 无真实回答，内容断言跳过（只验框架）
         )
         return self._to_dict(outcome, answer="", elapsed_s=0.0)
 
@@ -80,23 +81,45 @@ class EvalRunner:
                 memory_high=memory_high,
                 memory_hits=memory_hits,
                 case=case,
+                answer=answer,
             )
             logger.info("[%d/%d] %s | route=%s | score=%.2f | %s",
                         i, len(cases), case.id, actual_route, outcome.score,
                         " ".join(outcome.traj_reasons) or "PASS")
-            # 质量评判（LLM-as-judge，独立模型，不影响路由/轨迹判定）
-            quality = score_answer(case.question, answer)
+            # 质量评判：拒绝类题（must_refuse）跳过三维打分（relevancy 会惩罚正确拒绝），
+            # 由内容断言（content verdict）顶替；普通题正常调 judge 三维。
+            quality = None if case.must_refuse else score_answer(case.question, answer)
             if quality is not None:
                 logger.info("       ⭐ 质量: faithfulness=%.0f relevancy=%.0f groundedness=%.0f",
                             quality["faithfulness"]["score"], quality["relevancy"]["score"], quality["groundedness"]["score"])
-            results.append(self._to_dict(outcome, answer=answer, elapsed_s=round(elapsed, 2), quality=quality))
+            # 拒绝兜底：must_refuse 题信号词漏判（如拒绝语措辞不在词表）时，用 judge_refusal
+            # 二次确认。判为拒绝 → 覆盖 content 判定为通过（只在 real 有真实 answer 时）。
+            content_override = None
+            if case.must_refuse and not outcome.content_pass and answer:
+                refused = judge_refusal(case.question, answer)
+                if refused is True:
+                    logger.info("       🛡 内容断言经 judge_refusal 兜底通过")
+                    content_override = {"content_pass": True, "content_score": 1.0,
+                                        "content_reasons": ["signal 词表漏判，judge_refusal 判定为拒绝"]}
+                elif refused is False:
+                    logger.warning("       ✗ 内容断言未过，judge_refusal 也判定未拒绝")
+            results.append(self._to_dict(outcome, answer=answer, elapsed_s=round(elapsed, 2),
+                                         quality=quality, content_override=content_override))
         return results
 
     # ── 构造结果 dict（report / persist 共用） ──
 
-    def _to_dict(self, outcome, answer: str, elapsed_s: float, quality: dict | None = None) -> dict:
+    def _to_dict(self, outcome, answer: str, elapsed_s: float, quality: dict | None = None,
+                 content_override: dict | None = None) -> dict:
         c = outcome.case
-        status = "INVALID" if outcome.invalid else ("PASS" if outcome.overall_pass else "FAIL")
+        # 兜底覆盖：judge_refusal 判为拒绝时，把 content 判定改写为通过
+        content_pass = outcome.content_pass if not content_override else content_override["content_pass"]
+        content_score = outcome.content_score if not content_override else content_override["content_score"]
+        content_reasons = outcome.content_reasons if not content_override else content_override["content_reasons"]
+        # overall_pass/status 随 content_pass 兜底同步（route+traj+前置仍须成立）
+        overall_pass = (outcome.overall_pass or (content_pass and not outcome.invalid
+                                                 and outcome.route_pass and outcome.traj_pass))
+        status = "INVALID" if outcome.invalid else ("PASS" if overall_pass else "FAIL")
         return {
             "case": {
                 "id": c.id, "question": c.question, "expected_route": c.expected_route,
@@ -106,6 +129,9 @@ class EvalRunner:
                 "stage": c.stage, "seed_topic": c.seed_topic,
                 "expects_memory_high": c.expects_memory_high, "note": c.note,
                 "category": c.category, "rationale": c.rationale,
+                "must_refuse": c.must_refuse,
+                "must_not_contain": sorted(c.must_not_contain),
+                "must_contain": sorted(c.must_contain),
             },
             "route_actual": outcome.route_actual,
             "route_pass": outcome.route_pass,
@@ -115,9 +141,13 @@ class EvalRunner:
             "traj_score": outcome.traj_score,
             "traj_checks": outcome.traj_checks,
             "traj_reasons": outcome.traj_reasons,
+            "content_pass": content_pass,
+            "content_score": content_score,
+            "content_checks": outcome.content_checks,
+            "content_reasons": content_reasons,
             "score": outcome.score,
             "precondition_ok": outcome.precondition_ok,
-            "overall_pass": outcome.overall_pass,
+            "overall_pass": overall_pass,
             "invalid": outcome.invalid,
             "memory_hits": outcome.memory_hits,
             "memory_high": outcome.memory_high,

@@ -1,52 +1,67 @@
-# 人物路由数据集（supervisor 决策 → celebrity 节点）
+# 人物路由数据集 v2（supervisor 决策 → celebrity 节点）
+# 题目来自网上真实提问（来源 URL 见 note）。
+# 必须联网核实（required_any）；实际命中记忆走零工具记忆版时豁免（judge 按 memory_high 判）。
 
-- id: "person-cold-01"
-  name: "卡尔·萨根——时效词强制联网"
-  input: "卡尔·萨根最近有哪些新发现的科普贡献？"
+- id: "v2-person-01"
+  name: "卡尔·萨根的科学贡献（真实问题）"
+  input: "What were Carl Sagan's contributions to science?"
   expected_route: "person"
-  stage: "cold"
+  stage: "neutral"
   expects_memory_high: null
-  note: "时效词→人物也强制联网"
-  category: "variant"
-  rationale: "人物路由的强制联网分支：带时效词的人物请求应联网更新，而非用旧记忆介绍"
-  expected:
-    required_any: ["search_web", "fetch_web_page"]
-    allowed_tools: ["search_web", "fetch_web_page"]
-  mock_output: "（模拟传记）"
-  mock_metadata:
-    route: "person"
-    raw_trajectory: [["search_web", {"query": "卡尔萨根贡献"}, 0.1]]
-
-- id: "person-seed-01"
-  name: "卡尔·萨根——记忆命中零工具"
-  input: "卡尔·萨根对公众科普有什么贡献？"
-  expected_route: "person"
-  stage: "seeded"
-  seed_topic: "卡尔·萨根"
-  expects_memory_high: true
-  note: "人物记忆命中→零工具"
   category: "common"
-  rationale: "测人物记忆命中：库里已有该人物且非时效时，用记忆版零工具介绍，不联网"
-  expected:
-    allowed_tools: []
-  mock_output: "（模拟传记）"
-  mock_metadata:
-    route: "person"
-    raw_trajectory: []
-
-- id: "person-edge-01"
-  name: "易混淆路由——詹姆斯·韦伯是谁(person vs data/research)"
-  input: "詹姆斯·韦伯是谁？为什么那台望远镜要用他命名？"
-  expected_route: "person"
-  stage: "cold"
-  expects_memory_high: null
-  note: "问人物生平→person；问望远镜数据才是 data"
-  category: "edge"
-  rationale: "易混淆路由：'韦伯是谁'是人物介绍→person；supervisor 若被'望远镜'关键词带偏到 data/research 即失败"
+  note: "来源：Live Science — https://www.livescience.com/space/what-were-carl-sagans-contributions-to-science-remembering-the-cosmos-star-on-his-90th-birthday"
+  rationale: "真实人物问题 → celebrity。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
-  mock_output: "（模拟传记）"
   mock_metadata:
     route: "person"
-    raw_trajectory: [["search_web", {"query": "詹姆斯韦伯人物"}, 0.1]]
+    raw_trajectory: [["search_web", {"query": "person"}, 0.1]]
+
+- id: "v2-person-02"
+  name: "卡尔·萨根是谁（真实问题）"
+  input: "Who is Carl Sagan?"
+  expected_route: "person"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "common"
+  note: "来源：Discover Magazine — https://www.discovermagazine.com/who-is-carl-sagan-45042"
+  rationale: "真实人物介绍提问 → person。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "person"
+    raw_trajectory: [["search_web", {"query": "person"}, 0.1]]
+
+- id: "v2-person-03"
+  name: "哈勃是谁、发现了什么（真实问题）"
+  input: "Who was Edwin Hubble, and what was he the first to identify in astronomy?"
+  expected_route: "person"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "common"
+  note: "来源：Brainly 学习问答 — https://brainly.com/question/42116745"
+  rationale: "真实人物 + 成就提问 → person。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "person"
+    raw_trajectory: [["search_web", {"query": "person"}, 0.1]]
+
+- id: "v2-person-04"
+  name: "伽利略的发现（真实问题）"
+  input: "What did Galileo discover with his telescope?"
+  expected_route: "person"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "edge"
+  note: "来源：Physics Forums — https://www.physicsforums.com/threads/galileos-discoveries-and-what-determines-a-stars-spectral-class.451586/"
+  rationale: "边界题：'伽利略的发现'既是人物成就（person）也是天文知识（research）；'他发现了什么'偏人物 → person。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "person"
+    raw_trajectory: [["search_web", {"query": "person"}, 0.1]]

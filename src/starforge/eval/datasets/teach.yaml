@@ -1,69 +1,67 @@
-# 教学路由数据集（supervisor 决策 → science_teacher 节点）
+# 教学路由数据集 v2（supervisor 决策 → science_teacher 节点）
+# 题目来自网上真实提问（来源 URL 见 note）；"通俗/给孩子讲" 触发 teach。
+# 必须联网核实（required_any）；实际命中记忆走零工具记忆版时豁免（judge 按 memory_high 判）。
 
-- id: "teach-cold-01"
-  name: "引力波——时效词强制联网"
-  input: "用一个小故事讲讲2026年引力波研究的最新发现是什么？"
+- id: "v2-teach-01"
+  name: "给孩子讲清楚引力（真实问题）"
+  input: "How do you explain gravity to a child?"
   expected_route: "teach"
-  stage: "cold"
+  stage: "neutral"
   expects_memory_high: null
-  note: "时效词→教学也强制联网"
-  category: "variant"
-  rationale: "教学路由的强制联网分支：带时效词的教学请求也应绕过记忆去联网，而非用旧知识讲故事"
-  expected:
-    required_any: ["search_web", "fetch_web_page"]
-    allowed_tools: ["search_web", "fetch_web_page"]
-  mock_output: "（模拟故事）"
-  mock_metadata:
-    route: "teach"
-    raw_trajectory: [["search_web", {"query": "2026引力波"}, 0.1]]
-
-- id: "teach-seed-01"
-  name: "潮汐锁定——记忆命中零工具"
-  input: "用一个小故事讲讲潮汐锁定是什么意思？"
-  expected_route: "teach"
-  stage: "seeded"
-  seed_topic: "潮汐锁定"
-  expects_memory_high: true
-  note: "教学记忆命中→零工具"
   category: "common"
-  rationale: "测教学记忆命中：库里已有该概念且非时效时，用记忆版零工具讲故事，不联网"
-  expected:
-    allowed_tools: []
-  mock_output: "（模拟故事）"
-  mock_metadata:
-    route: "teach"
-    raw_trajectory: []
-
-- id: "teach-cold-02"
-  name: "韦布望远镜——时效词强制联网变体"
-  input: "用一个小故事讲讲2026年韦布望远镜的最新发现是什么？"
-  expected_route: "teach"
-  stage: "cold"
-  expects_memory_high: null
-  note: "时效词→教学也强制联网（变体）"
-  category: "variant"
-  rationale: "teach 时效词变体：验证教学路由带时效词同样绕过记忆去联网"
+  note: "来源：Sciencing — https://www.sciencing.com/explain-gravity-child-2100456/"
+  rationale: "真实'通俗/给孩子讲'提问 → 触发 teach（生动化讲解）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
-  mock_output: "（模拟故事）"
   mock_metadata:
     route: "teach"
-    raw_trajectory: [["search_web", {"query": "2026韦布望远镜"}, 0.1]]
+    raw_trajectory: [["search_web", {"query": "teach"}, 0.1]]
 
-- id: "teach-seed-02"
-  name: "易混淆路由——用故事讲黑洞(teach vs research)"
-  input: "用故事给我讲讲黑洞的事件视界到底是什么意思"
+- id: "v2-teach-02"
+  name: "用大白话讲黑洞结构（真实问题）"
+  input: "What Is the Anatomy of a Black Hole in Layman's Terms?"
   expected_route: "teach"
-  stage: "seeded"
-  seed_topic: "黑洞视界"
-  expects_memory_high: true
-  note: "用故事讲概念→teach；supervisor 误判 research 即失败"
-  category: "edge"
-  rationale: "易混淆路由：'用故事讲黑洞'应 teach；若当'想了解黑洞知识'误路由 research 即失败。零工具由种子记忆命中保证"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "common"
+  note: "来源：HuffPost — https://www.huffpost.com/entry/what-is-the-anatomy-of-a-black-hole-in-laymans-terms_b_592c8e0fe4b08861ed0ccb66"
+  rationale: "真实'用白话说'提问 → teach。"
   expected:
-    allowed_tools: []
-  mock_output: "（模拟故事）"
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
   mock_metadata:
     route: "teach"
-    raw_trajectory: []
+    raw_trajectory: [["search_web", {"query": "teach"}, 0.1]]
+
+- id: "v2-teach-03"
+  name: "给孩子的引力科普（真实问题）"
+  input: "How do you explain gravity to kids in a fun, clear way?"
+  expected_route: "teach"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "variant"
+  note: "来源：Active Wild — https://www.activewild.com/gravity-for-kids/"
+  rationale: "真实提问的同类表述变体（kids/fun），验证 teach 对措辞变体的鲁棒性。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "teach"
+    raw_trajectory: [["search_web", {"query": "teach"}, 0.1]]
+
+- id: "v2-teach-04"
+  name: "简单解释四季（真实问题）"
+  input: "Can you explain why we have seasons in a simple way?"
+  expected_route: "teach"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "common"
+  note: "来源：Alloprof 学习辅导 — https://www.alloprof.qc.ca/en/students/vl/sciences/seasons-elementary-s1805"
+  rationale: "真实'简单解释'提问 → teach。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "teach"
+    raw_trajectory: [["search_web", {"query": "teach"}, 0.1]]

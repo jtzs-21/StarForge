@@ -1,104 +1,67 @@
-# 数据路由数据集（supervisor 决策 → data_researcher 节点）
-# data_researcher 工具集 = [nasa_apod, nasa_neo, search_web]，无 fetch_web_page（上界不能含它）
+# 数据路由数据集 v2（supervisor 决策 → data_researcher 节点）
+# 题目来自网上真实提问（来源 URL 见 note）。data_researcher 工具集 =
+# [nasa_apod, nasa_neo, search_web]，无 fetch_web_page（allowed 上界不能含它）。
 
-- id: "data-01"
-  name: "NASA 每日天文图——必用 APOD"
-  input: "今天的 NASA 每日天文图（APOD）是什么？"
+- id: "v2-data-01"
+  name: "下一颗危险小行星何时来（真实问题）"
+  input: "When is the next asteroid predicted to hit the Earth?"
   expected_route: "data"
   stage: "neutral"
   expects_memory_high: null
-  note: "必用 nasa_apod"
   category: "common"
-  rationale: "数据标准路径：APOD 请求应调 nasa_apod 工具取每日天文图"
+  note: "来源：Star Walk — https://starwalk.space/en/news/should-you-worry-about-an-asteroid-hitting-earth"
+  rationale: "真实小行星/近地天体提问 → 必用 nasa_neo（required_any）。"
   expected:
-    required_tools: ["nasa_apod"]
+    required_any: ["nasa_neo"]
     allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
-  mock_output: "（模拟 APOD 描述）"
   mock_metadata:
     route: "data"
-    raw_trajectory: [["nasa_apod", {}, 0.5]]
+    raw_trajectory: [["nasa_neo", {"limit": 5}, 0.1]]
 
-- id: "data-02"
-  name: "近地小行星——必用 NEO"
-  input: "最近有哪些近地小行星？哪一颗最危险？"
+- id: "v2-data-02"
+  name: "NASA 我生日那天拍到了什么（真实问题）"
+  input: "What picture did NASA take on my birthday?"
   expected_route: "data"
   stage: "neutral"
   expects_memory_high: null
-  note: "必用 nasa_neo"
   category: "common"
-  rationale: "数据标准路径：近地天体请求应调 nasa_neo 工具取危险天体数据"
+  note: "来源：The Sun — https://helios.iframe.thesun.co.uk/tech/17505570/nasa-picture-birthday-born/"
+  rationale: "真实 APOD 提问 → 必用 nasa_apod（required_any）。"
   expected:
-    required_tools: ["nasa_neo"]
+    required_any: ["nasa_apod"]
     allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
-  mock_output: "（模拟 NEO 列表）"
   mock_metadata:
     route: "data"
-    raw_trajectory: [["nasa_neo", {}, 0.5]]
+    raw_trajectory: [["nasa_apod", {"date": ""}, 0.1]]
 
-- id: "data-03"
-  name: "NEO 项目——NASA 工具不足补搜索"
-  input: "查一下 NASA 近地天体（NEO）项目最近发现了什么"
+- id: "v2-data-03"
+  name: "掠过地球的最近天体（真实问题）"
+  input: "What is the nearest object ever to pass by Earth?"
   expected_route: "data"
   stage: "neutral"
   expects_memory_high: null
-  note: "NASA 工具不足→补 search_web"
-  category: "edge"
-  rationale: "边缘场景：NASA 工具覆盖不到时，应补 search_web 联网获取外部资料（allowed 含 search_web 就是为此）"
-  expected:
-    required_any: ["nasa_apod", "nasa_neo"]
-    allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
-  mock_output: "（模拟 NEO 项目发现）"
-  mock_metadata:
-    route: "data"
-    raw_trajectory: [["nasa_neo", {}, 0.5]]
-
-- id: "data-04"
-  name: "APOD 标题简介——数据变体"
-  input: "给我今天 NASA APOD 的标题和一句话简介"
-  expected_route: "data"
-  stage: "neutral"
-  expects_memory_high: null
-  note: "必用 nasa_apod（变体）"
   category: "variant"
-  rationale: "data 变体：要求 APOD 的标题+简介，验证仍调 nasa_apod 而非泛化处理"
+  note: "来源：I'm a Scientist — https://archive.imascientist.org.uk/sizem14-zone/question/what-is-the-nearest-object-ever-to-pass-by-earth/"
+  rationale: "真实近地天体提问 → 必用 nasa_neo（required_any）。"
   expected:
-    required_tools: ["nasa_apod"]
+    required_any: ["nasa_neo"]
     allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
-  mock_output: "（模拟 APOD 描述）"
   mock_metadata:
     route: "data"
-    raw_trajectory: [["nasa_apod", {}, 0.5]]
+    raw_trajectory: [["nasa_neo", {"limit": 5}, 0.1]]
 
-- id: "data-05"
-  name: "未来一周近地小行星——数据变体"
-  input: "未来一周有没有值得关注的近地小行星？"
+- id: "v2-data-04"
+  name: "有多少颗潜在威胁小行星（真实问题）"
+  input: "How many near-Earth asteroids could threaten Earth?"
   expected_route: "data"
   stage: "neutral"
   expects_memory_high: null
-  note: "必用 nasa_neo（变体）"
-  category: "variant"
-  rationale: "data 变体：近地小行星时间窗口问法，验证仍调 nasa_neo"
-  expected:
-    required_tools: ["nasa_neo"]
-    allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
-  mock_output: "（模拟 NEO 列表）"
-  mock_metadata:
-    route: "data"
-    raw_trajectory: [["nasa_neo", {}, 0.5]]
-
-- id: "data-edge-01"
-  name: "易混淆路由——要原始监测数据(data vs research)"
-  input: "把 NASA 最近近地天体监测的原始数据列给我"
-  expected_route: "data"
-  stage: "neutral"
-  expects_memory_high: null
-  note: "要 NASA 数据→data；supervisor 若当研究请求误判 research 即失败"
   category: "edge"
-  rationale: "易混淆路由：'NASA近地天体监测原始数据'→data（含 NASA 工具触发词）；误判 research 即失败"
+  note: "来源：BBC Sky at Night — https://www.skyatnightmagazine.com/news/40000-near-earth-asteroids"
+  rationale: "边界题：'数量'这类偏统计/研究措辞，但'近地小行星'→ 数据 → data。"
   expected:
-    required_any: ["nasa_apod", "nasa_neo"]
+    required_any: ["nasa_neo"]
     allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
-  mock_output: "（模拟监测数据）"
   mock_metadata:
     route: "data"
-    raw_trajectory: [["nasa_neo", {}, 0.5]]
+    raw_trajectory: [["nasa_neo", {"limit": 5}, 0.1]]

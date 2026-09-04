@@ -119,26 +119,30 @@ def evaluate_route(actual_route: str, case: EvalCase) -> RouteVerdict:
     return RouteVerdict(ok, "" if ok else f"实际路由={actual_route or '<缺失>'}", 1.0 if ok else 0.0)  #对则 reason 空、score 1；错则 reason 写实际值、score 0。
 
 
-def evaluate_trajectory(actual: list, case: EvalCase) -> TrajectoryVerdict:
+def evaluate_trajectory(actual: list, case: EvalCase, memory_high: bool = False) -> TrajectoryVerdict:
     """按集合语义判定轨迹，逐项记 check + 部分得分。
 
     pass ⇔ required_tools⊆names ∧ (required_any==∅ ∨ required_any∩names≠∅) ∧ names⊆allowed_tools
     无任何 check（allowed=∅ 且无 required）→ 视为零工具，全部通过，score=1.0。
+
+    memory_high=True（实际命中记忆，走零工具记忆版 agent）：记忆本身就是来源，
+    required/required_any 豁免——否则这类题配"必须联网"会误杀恰好命中记忆的合法零工具回答。
     """
     names = clean_actual(actual)
 
     checks: list[TrajectoryCheck] = []
     reasons = []
 
-    # ① 每个 required_tools 单独一项：必须出现
-    for tool in sorted(case.required_tools):
-        ok = tool in names
-        checks.append(TrajectoryCheck(f"required:{tool}", ok, "已调用" if ok else "未调用"))
-        if not ok:
-            reasons.append(f"缺少必用工具 {tool}")
+    # ① 每个 required_tools 单独一项：必须出现（记忆命中豁免）
+    if not memory_high:
+        for tool in sorted(case.required_tools):
+            ok = tool in names
+            checks.append(TrajectoryCheck(f"required:{tool}", ok, "已调用" if ok else "未调用"))
+            if not ok:
+                reasons.append(f"缺少必用工具 {tool}")
 
-    # ② required_any 一项：至少出现其一
-    if case.required_any:
+    # ② required_any 一项：至少出现其一（记忆命中豁免）
+    if case.required_any and not memory_high:
         hit = case.required_any & names  # 集合交集：哪些命中了
         ok = bool(hit)
         checks.append(TrajectoryCheck(
@@ -156,13 +160,19 @@ def evaluate_trajectory(actual: list, case: EvalCase) -> TrajectoryVerdict:
     if forbidden:
         reasons.append(f"使用不应出现的工具 {sorted(forbidden)} (实际={sorted(names)})")
 
-    # 无 check：allowed=∅ 且无任何 required → 期望零工具，实际必须为空才过
+    # 无任何 required/required_any/forbidden 项时：
+    # - allowed 非空（如 v2 research/teach/person 题）：工具只要求不超上界，可调可省，
+    #   走到这说明 names⊆allowed 已成立（否则会有 forbidden 项）→ 直接通过
+    # - allowed 为空：期望零工具，实际必须为空才过
     if not checks:
-        ok = not names
-        checks.append(TrajectoryCheck("zero_tools", ok,
-                                      "零工具（符合）" if ok else f"不应有工具，实际={sorted(names)}"))
-        if not ok:
-            reasons.append(f"不应调用工具，实际={sorted(names)}")
+        if case.allowed_tools:
+            checks.append(TrajectoryCheck("tools_within_allowed", True, "工具均在 allowed 内（可调可省）"))
+        else:
+            ok = not names
+            checks.append(TrajectoryCheck("zero_tools", ok,
+                                          "零工具（符合）" if ok else f"不应有工具，实际={sorted(names)}"))
+            if not ok:
+                reasons.append(f"不应调用工具，实际={sorted(names)}")
 
     passed = all(c.passed for c in checks)  #所有 check 全过才 True（部分得分不影响 passed 语义）。
     score = sum(1 for c in checks if c.passed) / len(checks) if checks else 1.0   #通过项数 / 总项数 → 部分得分（如 2 项里对 1 项 = 0.5）。无 check 时 1.0。
@@ -232,7 +242,7 @@ def evaluate_case(
     skip_content=True：跳过回答内容断言（mock 模式无真实回答时用，只验框架正确性）。
     """
     route = evaluate_route(actual_route, case)
-    traj = evaluate_trajectory(actual_trajectory, case)
+    traj = evaluate_trajectory(actual_trajectory, case, memory_high=memory_high)
     content = evaluate_content(case, answer)
     if skip_content:
         content = ContentVerdict(passed=True, score=1.0)

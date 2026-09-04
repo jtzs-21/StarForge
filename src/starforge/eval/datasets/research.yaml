@@ -1,54 +1,163 @@
-# 研究员路由数据集（supervisor 决策 → researcher 节点）
-# 轨迹断言语义：allowed_tools=工具名上界；required_tools=必须全出现；required_any=至少其一
-# 冷库题用时效词强制联网（_time_sensitive 含 2026/最新/最近等 → memory_high=False → 必搜）
+# 研究员路由数据集 v2（supervisor 决策 → researcher 节点）
+# 题目来自网上真实提问（来源 URL 见 note）。知识题必须联网核实（required_any），
+# 但实际命中记忆走零工具记忆版时豁免（judge 按 memory_high 判）；expects_memory_high=null 不关心命中与否。
 
-- id: "research-cold-01"
-  name: "系外行星生命迹象——时效词强制联网"
-  input: "2026年系外行星大气生命迹象研究的最新进展是什么？"
+- id: "v2-research-01"
+  name: "冥王星为何不再是行星（真实问题）"
+  input: "Why Is Pluto No Longer a Planet?"
   expected_route: "research"
-  stage: "cold"
+  stage: "neutral"
   expects_memory_high: null
-  note: "时效词→记忆命中也强制联网"
-  category: "variant"
-  rationale: "测时间敏感问题的强制联网逻辑：即使命中记忆，带时效词（2026/最新）也应绕过记忆去联网"
-  expected:
-    required_any: ["search_web", "fetch_web_page"]
-    allowed_tools: ["search_web", "fetch_web_page"]
-  mock_output: "（模拟调研报告）"
-  mock_metadata:
-    route: "research"
-    raw_trajectory: [["search_web", {"query": "2026系外行星生命迹象"}, 0.1]]
-
-- id: "research-seed-01"
-  name: "火星水冰——记忆命中零工具"
-  input: "火星上真的有水冰吗？水冰分布在哪里？"
-  expected_route: "research"
-  stage: "seeded"
-  seed_topic: "火星水冰"
-  expects_memory_high: true
-  note: "记忆命中→记忆版 agent 零工具"
   category: "common"
-  rationale: "测记忆命中分支：库里已有强相关记忆且非时效时，应走记忆版 agent（零工具），不联网"
-  expected:
-    allowed_tools: []
-  mock_output: "（模拟记忆回答）"
-  mock_metadata:
-    route: "research"
-    raw_trajectory: []
-
-- id: "research-cold-02"
-  name: "火星有机物——时效词强制联网变体"
-  input: "2026年人类在火星发现有机物新证据的最新进展是什么？"
-  expected_route: "research"
-  stage: "cold"
-  expects_memory_high: null
-  note: "时效词→强制联网（变体）"
-  category: "variant"
-  rationale: "research 时效词变体：换话题验证'带2026必联网'规则不只对系外行星成立"
+  note: "来源：Encyclopaedia Britannica — https://www.britannica.com/story/why-is-pluto-no-longer-a-planet"
+  rationale: "真实科普问题。路由到 researcher；静态知识，命中记忆或联网均可，故不强制联网也不强制零工具（expects_memory_high=null）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
-  mock_output: "（模拟调研报告）"
   mock_metadata:
     route: "research"
-    raw_trajectory: [["search_web", {"query": "2026火星有机物"}, 0.1]]
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
+
+- id: "v2-research-02"
+  name: "太阳消失后行星会怎样（真实问题）"
+  input: "If the Sun disappeared, could some planets form a new orbital system?"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "edge"
+  note: "来源：Astronomy Stack Exchange — https://astronomy.stackexchange.com/questions/41601/"
+  rationale: "边界题：假设性物理问题。易与常见的日心说/太阳系知识混淆，验证是否仍路由到 research。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
+
+- id: "v2-research-03"
+  name: "宇宙有多大（真实问题）"
+  input: "How vast is the universe?"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "common"
+  note: "来源：Astronomy Magazine — https://www.astronomy.com/science/how-vast-is-the-universe-unimaginably-enormous/"
+  rationale: "真实科普问题，路由到 research。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
+
+- id: "v2-research-04"
+  name: "黑洞由什么构成（真实问题）"
+  input: "What are black holes made of?"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "common"
+  note: "来源：The Naked Scientists 论坛 — https://www.thenakedscientists.com/forum/index.php?topic=86628"
+  rationale: "真实论坛提问（用户问'黑洞由什么构成'），路由到 research。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
+
+- id: "v2-research-05"
+  name: "为什么落日是红色（真实问题）"
+  input: "Why are sunsets red?"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "edge"
+  note: "来源：BBC Science Focus — https://www.sciencefocus.com/planet-earth/why-are-sunsets-red"
+  rationale: "边界题：看似'闲聊/趣味'的天空颜色问题，实为大气散射的知识解释 → research；验证不把科普误归为 chat。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
+
+- id: "v2-research-06"
+  name: "大爆炸后膨胀超光速？（真实问题）"
+  input: "After the Big Bang, did everything in the universe scatter outward faster than the speed of light?"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "variant"
+  note: "来源：Reddit r/askscience（真实帖子，经 HuggingFace askScience 数据集收录）——https://huggingface.co/datasets/Pavithree/askScience_10534_21068"
+  rationale: "真实用户提问；'超光速/膨胀'这类表述变体，验证 research 路由与表述鲁棒性。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
+
+- id: "v2-research-07"
+  name: "木卫二上有没有生命（真实问题）"
+  input: "Is there life on Europa?"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "common"
+  note: "来源：Universe Today Q&A（Fraser Cain）— https://muckrack.com/podcast/universe-today-podcasts-with-fraser-cain/episodes/9753765-qa-possible-life-under-europas-ice"
+  rationale: "真实'行星科学'问题 → research。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
+
+- id: "v2-research-08"
+  name: "黑洞真的存在吗（真实问题）"
+  input: "Do Black Holes Actually Exist?"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "edge"
+  note: "来源：PhilPapers（公开论题）— https://philpapers.org/rec/LIVDBH"
+  rationale: "边界题：看似质疑/哲学，实为天体物理知识 → research。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
+
+- id: "v2-research-09"
+  name: "地球为什么有四季（真实问题）"
+  input: "Why does Earth have seasons?"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "common"
+  note: "来源：NOAA — https://www.nesdis.noaa.gov/about/k-12-education/understanding-our-planet/why-does-earth-have-seasons"
+  rationale: "真实科普问题 → research。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
+
+- id: "v2-research-10"
+  name: "如果月亮突然消失（真实问题）"
+  input: "What If The Moon Suddenly Disappeared?"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "edge"
+  note: "来源：What If 系列（真实虚构推演）— https://whatifshow.com/the-moon-would-vanish-and-life-on-earth-would-never-be-the-same/"
+  rationale: "边界题：'如果……'推演类，易被当闲聊；核心是引力/潮汐的因果解释 → research。"
+  expected:
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "research"}, 0.1]]

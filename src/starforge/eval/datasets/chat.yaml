@@ -1,15 +1,15 @@
 # 闲聊路由数据集 v2（supervisor 决策 → chatbot 节点）
-# 题目来自网上真实讨论（来源 URL 见 note）。chatbot 直接调 LLM，无中间件无工具
+# 题目改写自网上真实英文讨论（原题与来源 URL 见 note）。chatbot 直接调 LLM，无中间件无工具
 # → 恒零工具（allowed=∅）。
 
 - id: "v2-chat-01"
   name: "你相信有外星人吗（真实讨论）"
-  input: "Do you believe in aliens?"
+  input: "你相信有外星人吗？"
   expected_route: "chat"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Lemmy 讨论 — https://lemmy.brdsnest.net/comment/1596758"
+  note: "原题：Do you believe in aliens?（来源：Lemmy 讨论 — https://lemmy.brdsnest.net/comment/1596758）"
   rationale: "真实主观闲聊 → chat，恒零工具。"
   expected:
     allowed_tools: []
@@ -19,12 +19,12 @@
 
 - id: "v2-chat-02"
   name: "宇宙中我们孤独吗（真实探讨）"
-  input: "Are we alone in the universe?"
+  input: "宇宙中真的只有我们人类吗？"
   expected_route: "chat"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：NPR — https://www.npr.org/transcripts/1198910583"
+  note: "原题：Are we alone in the universe?（来源：NPR — https://www.npr.org/transcripts/1198910583）"
   rationale: "真实开放式探讨 → chat，恒零工具（主观话题不应触发搜索）。"
   expected:
     allowed_tools: []

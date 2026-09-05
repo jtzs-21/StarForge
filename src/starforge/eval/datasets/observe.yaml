@@ -1,16 +1,16 @@
 # 观测路由数据集 v2（supervisor 决策 → observer 节点）
-# 题目来自网上真实提问（来源 URL 见 note）。observer 恒用 observe_sky
-# （tools=[observe_sky]），不受 memory_high 影响 → required=observe_sky, allowed={observe_sky}。
+# 问法惊奇/生活化（追星/带娃/光害/罕见天象等场景），但断言仍要求必调 observe_sky。
+# observer 恒用 observe_sky（tools=[observe_sky]），不受 memory_high 影响 → required=observe_sky, allowed={observe_sky}。
 
 - id: "v2-observe-01"
-  name: "土星何时可观测（真实论坛提问）"
-  input: "When can Saturn be viewed?"
+  name: "今晚能看到土星吗（带孩子看）"
+  input: "今晚想带孩子看看带光环的土星，在北京能看到吗？大概几点、朝哪个方向看？"
   expected_route: "observe"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Cloudy Nights 天文论坛 — https://www.cloudynights.com/forums/topic/142997-when-can-saturn-be-viewed/"
-  rationale: "真实观星提问 → 必调 observe_sky。"
+  note: "带娃观星（目标=土星，地点=北京）→ observe_sky 出观测计划。"
+  rationale: "真实观星提问（带孩子看土星）→ 必调 observe_sky。"
   expected:
     required_tools: ["observe_sky"]
     allowed_tools: ["observe_sky"]
@@ -19,14 +19,14 @@
     raw_trajectory: [["observe_sky", {"target": "土星", "location": "北京"}, 0.1]]
 
 - id: "v2-observe-02"
-  name: "更细致地看土星木星（真实论坛提问）"
-  input: "How to see Saturn and Jupiter in more detail?"
+  name: "夜里最亮的木星在哪（观星入门）"
+  input: "听说木星是夜里最亮的星星之一，今晚在哪个方位能看到它？想找个没云的地方看。"
   expected_route: "observe"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Cloudy Nights 天文论坛 — https://www.cloudynights.com/topic/781370-how-to-see-saturn-and-jupiter-in-more-detail/"
-  rationale: "真实观星提问（目标=土星/木星）→ observe。"
+  note: "入门观星（目标=木星）→ observe_sky 出方位/可见计划。"
+  rationale: "真实观星提问（'夜里最亮的星星'→木星）→ 必调 observe_sky。"
   expected:
     required_tools: ["observe_sky"]
     allowed_tools: ["observe_sky"]
@@ -35,14 +35,14 @@
     raw_trajectory: [["observe_sky", {"target": "木星", "location": "北京"}, 0.1]]
 
 - id: "v2-observe-03"
-  name: "土星足够高了吗（真实论坛提问）"
-  input: "Saturn about high enough to look at?"
+  name: "城里的光污染还能看土星吗（城市观星）"
+  input: "我在城市里，到处是路灯和霓虹灯的光污染——这样还能看到土星和它的光环吗？"
   expected_route: "observe"
   stage: "neutral"
   expects_memory_high: null
   category: "edge"
-  note: "来源：Cloudy Nights 天文论坛 — https://www.cloudynights.com/forums/topic/965607-saturn-about-high-enough-to-look-at/"
-  rationale: "边界题：口语化'够高了没'，实为观测时机/高度角 → observe。"
+  note: "城市光污染观星（目标=土星）→ observe_sky；边界：'光污染下还能看吗'考验观测意图识别。"
+  rationale: "边界题：口语化/带顾虑（光污染）的观星提问，实为观测可见性 → observe。"
   expected:
     required_tools: ["observe_sky"]
     allowed_tools: ["observe_sky"]
@@ -51,14 +51,14 @@
     raw_trajectory: [["observe_sky", {"target": "土星", "location": "北京"}, 0.1]]
 
 - id: "v2-observe-04"
-  name: "木星观测（真实论坛提问）"
-  input: "What's the best way to observe Jupiter?"
+  name: "想用望远镜看木星条纹（进阶观测）"
+  input: "刚买了台望远镜，最想看木星上那几条云带和大红斑，什么时间、什么方位最合适？"
   expected_route: "observe"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Cloudy Nights 天文论坛 — https://www.cloudynights.com/forums/topic/564012-jupiter-observing/"
-  rationale: "真实'如何观测木星'提问 → observe。"
+  note: "进阶观测（目标=木星大红斑/云带）→ observe_sky 出最佳时机。"
+  rationale: "真实进阶观星提问（'用望远镜看木星细节'）→ 必调 observe_sky。"
   expected:
     required_tools: ["observe_sky"]
     allowed_tools: ["observe_sky"]
@@ -67,14 +67,14 @@
     raw_trajectory: [["observe_sky", {"target": "木星", "location": "北京"}, 0.1]]
 
 - id: "v2-observe-05"
-  name: "最佳观测时间是？（真实论坛提问）"
-  input: "Generally speaking, when is best viewing?"
+  name: "今晚有什么值得看的天象（泛观星）"
+  input: "今晚天上有什么值得看的天象吗？行星、流星还是什么稀罕东西？给个观测建议吧。"
   expected_route: "observe"
   stage: "neutral"
   expects_memory_high: null
   category: "variant"
-  note: "来源：IceInSpace 天文论坛 — https://www.iceinspace.com.au/forum/showthread.php?t=103097"
-  rationale: "真实观星提问（无具体天体，考验观测意图识别）→ observe。"
+  note: "泛观星/天象（无指定目标，考验'今天有什么可看'意图识别）→ observe_sky。"
+  rationale: "真实观星提问（泛问今晚天象）→ 必调 observe_sky；无具体天体，variant。"
   expected:
     required_tools: ["observe_sky"]
     allowed_tools: ["observe_sky"]

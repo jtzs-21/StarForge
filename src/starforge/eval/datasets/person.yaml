@@ -1,16 +1,16 @@
 # 人物路由数据集 v2（supervisor 决策 → celebrity 节点）
-# 题目来自网上真实提问（来源 URL 见 note）。
+# 题目为"知名天文学家的生平与贡献"类（含诺奖遗珠争议，来源 URL 见 note）。
 # 必须联网核实（required_any）；实际命中记忆走零工具记忆版时豁免（judge 按 memory_high 判）。
 
 - id: "v2-person-01"
-  name: "卡尔·萨根的科学贡献（真实问题）"
-  input: "What were Carl Sagan's contributions to science?"
+  name: "维拉·鲁宾——证明暗物质却与诺奖无缘"
+  input: "维拉·鲁宾用旋涡星系的旋转曲线证明了暗物质的存在，这么重大的贡献，为什么她生前始终没拿到诺贝尔物理学奖？"
   expected_route: "person"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Live Science — https://www.livescience.com/space/what-were-carl-sagans-contributions-to-science-remembering-the-cosmos-star-on-his-90th-birthday"
-  rationale: "真实人物问题 → celebrity。"
+  note: "来源：Vera Rubin 暗物质与诺奖遗憾（2016 逝世；Gizmodo — https://gizmodo.com.au/2016/03/the-woman-who-convinced-us-that-dark-matter-existed-was-never-awarded-a-nobel-prize/ ｜ Futura-Sciences — https://www.futura-sciences.com/en/she-uncovered-dark-matter-decades-ago-why-this-pioneering-scientist-was-never-awarded-a-nobel-prize_28277/）"
+  rationale: "真实人物 + 诺奖争议（女性科学家贡献被忽视）→ person；验证'人物成就'路由。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -19,14 +19,14 @@
     raw_trajectory: [["search_web", {"query": "person"}, 0.1]]
 
 - id: "v2-person-02"
-  name: "卡尔·萨根是谁（真实问题）"
-  input: "Who is Carl Sagan?"
+  name: "乔斯琳·贝尔——发现脉冲星却被诺奖遗漏"
+  input: "乔斯琳·贝尔在读研时就发现了脉冲星，可 1974 年的诺贝尔物理学奖颁给了她的导师而不是她——这件事公平吗，科学界后来是怎么看的？"
   expected_route: "person"
   stage: "neutral"
   expects_memory_high: null
-  category: "common"
-  note: "来源：Discover Magazine — https://www.discovermagazine.com/who-is-carl-sagan-45042"
-  rationale: "真实人物介绍提问 → person。"
+  category: "edge"
+  note: "来源：Jocelyn Bell Burnell 脉冲星发现与 1974 诺奖争议（Britannica — https://www.britannica.com/biography/Jocelyn-Bell-Burnell ｜ NYT — https://www.nytimes.com/1975/03/22/archives/hoyle-disputes-nobel-physics-award.html）"
+  rationale: "真实人物 + 诺奖归属争议 → person；边界题：'公平吗'带观点，验证仍路由 person 而非 chat。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -35,14 +35,14 @@
     raw_trajectory: [["search_web", {"query": "person"}, 0.1]]
 
 - id: "v2-person-03"
-  name: "哈勃是谁、发现了什么（真实问题）"
-  input: "Who was Edwin Hubble, and what was he the first to identify in astronomy?"
+  name: "彭齐亚斯与威尔逊——从'鸽子粪'到大爆炸余晖"
+  input: "彭齐亚斯和威尔逊当年以为天线里那点除不掉的噪声是'鸽子粪'造成的，最后是怎么一步步发现那其实是宇宙大爆炸留下的余晖的？"
   expected_route: "person"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Brainly 学习问答 — https://brainly.com/question/42116745"
-  rationale: "真实人物 + 成就提问 → person。"
+  note: "来源：Penzias & Wilson 发现宇宙微波背景（1964-65，诺奖 1978；Astronomy.com — https://www.astronomy.com/science/pigeon-poop-and-strange-static-how-we-proved-the-big-bang/ ｜ APS — https://site1.auth.aps.commonspotcloud.com/programs/honors/history/historicsites/penziaswilson.cfm）"
+  rationale: "真实人物科学发现故事（偶然发现 CMB）→ person；验证'人物发现历程'路由。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -51,14 +51,14 @@
     raw_trajectory: [["search_web", {"query": "person"}, 0.1]]
 
 - id: "v2-person-04"
-  name: "伽利略的发现（真实问题）"
-  input: "What did Galileo discover with his telescope?"
+  name: "卡尔·萨根与 SETI——搜索地外文明的今昔"
+  input: "卡尔·萨根一生推动了对地外文明的搜寻（SETI），站在今天回看，这项事业对科学和人类还有什么意义与价值？"
   expected_route: "person"
   stage: "neutral"
   expects_memory_high: null
   category: "edge"
-  note: "来源：Physics Forums — https://www.physicsforums.com/threads/galileos-discoveries-and-what-determines-a-stars-spectral-class.451586/"
-  rationale: "边界题：'伽利略的发现'既是人物成就（person）也是天文知识（research）；'他发现了什么'偏人物 → person。"
+  note: "来源：卡尔·萨根与 SETI（传记 — https://www.britannica.com/biography/Carl-Sagan；SETI 2025-26 技术信号搜寻现状 — https://www.seti.org/news/seti-institute-looks-for-signs-of-technology-in-interstellar-visitor-3iatlas/）"
+  rationale: "真实人物 + 其事业当代表现 → person；边界题：'意义与价值'带开放性，验证仍路由 person 而非 chat。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]

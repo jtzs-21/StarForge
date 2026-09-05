@@ -1,16 +1,16 @@
 # 研究员路由数据集 v2（supervisor 决策 → researcher 节点）
-# 题目来自网上真实提问（来源 URL 见 note）。知识题必须联网核实（required_any），
-# 但实际命中记忆走零工具记忆版时豁免（judge 按 memory_high 判）；expects_memory_high=null 不关心命中与否。
+# 题目为"未解之谜/前沿新发现"求知型问句（基于 2024-2026 真实天文发现，来源 URL 见 note）。
+# 知识题必须联网核实（required_any）；实际命中记忆走零工具记忆版时豁免（judge 按 memory_high 判）。
 
 - id: "v2-research-01"
-  name: "冥王星为何不再是行星（真实问题）"
-  input: "Why Is Pluto No Longer a Planet?"
+  name: "黑洞星——恒星模样的年轻黑洞（新发现）"
+  input: "詹姆斯·韦布望远镜发现了一类叫'黑洞星'的新天体：看起来是恒星，能量却比恒星强上千亿倍——它到底是什么，又为什么可能推翻'超大质量黑洞只能诞生在星系里'的说法？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
-  category: "common"
-  note: "来源：Encyclopaedia Britannica — https://www.britannica.com/story/why-is-pluto-no-longer-a-planet"
-  rationale: "真实科普问题。路由到 researcher；静态知识，命中记忆或联网均可，故不强制联网也不强制零工具（expects_memory_high=null）。"
+  category: "edge"
+  note: "来源：黑洞星 MoM-BH*-1，2026-08 Nature（https://www.nature.com ｜ ABC News — https://newsapp.abc.net.au/news/science/2026-08-13/astronomers-discover-new-cosmic-oject-black-hole-star/107029732）"
+  rationale: "真实前沿新发现（黑洞星）：验证对'新类型天体'知识问题的 research 路由 + 强制联网核实。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -19,14 +19,14 @@
     raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
 
 - id: "v2-research-02"
-  name: "太阳消失后行星会怎样（真实问题）"
-  input: "If the Sun disappeared, could some planets form a new orbital system?"
+  name: "JWST 小红点之谜（新发现）"
+  input: "早期宇宙里到处是韦布望远镜发现、但理论没预言过的神秘'小红点'，现在有科学家说它们可能是'黑洞星'外面裹着的一层厚气体——这些小红点到底是什么？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
-  category: "edge"
-  note: "来源：Astronomy Stack Exchange — https://astronomy.stackexchange.com/questions/41601/"
-  rationale: "边界题：假设性物理问题。易与常见的日心说/太阳系知识混淆，验证是否仍路由到 research。"
+  category: "variant"
+  note: "来源：JWST little red dots → black hole stars（2025-2026，https://science.psu.edu/news/mysterious-red-dots-in-early-universe-may-be-black-hole-star-atmospheres ｜ https://www.space.com/astronomy/black-holes/are-little-red-dots-seen-by-the-james-webb-space-telescope-actually-elusive-black-hole-stars）"
+  rationale: "真实未解之谜（小红点），验证对'悬而未决天文谜题'的 research 路由 + 强制联网。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -35,14 +35,14 @@
     raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
 
 - id: "v2-research-03"
-  name: "宇宙有多大（真实问题）"
-  input: "How vast is the universe?"
+  name: "暗星——靠暗物质湮灭发光的恒星？（前沿假说）"
+  input: "有些天体不靠核聚变、而是靠暗物质粒子互相湮灭释放的能量来发光，这种被称作'暗星'的假想恒星，韦布望远镜好像找到了几个疑似候选——它真的存在吗？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
-  category: "common"
-  note: "来源：Astronomy Magazine — https://www.astronomy.com/science/how-vast-is-the-universe-unimaginably-enormous/"
-  rationale: "真实科普问题，路由到 research。"
+  category: "edge"
+  note: "来源：JWST 暗星候选（2025，https://theconversation.com/when-darkness-shines-how-dark-stars-could-illuminate-the-early-universe-266971 ｜ https://www.universal-sci.com/article/how-dark-stars-could-illuminate-the-early-universe）"
+  rationale: "前沿假说（暗星），验证 research 路由 + 强制联网（需检索最新观测证据）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -51,14 +51,14 @@
     raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
 
 - id: "v2-research-04"
-  name: "黑洞由什么构成（真实问题）"
-  input: "What are black holes made of?"
+  name: "隐形巨物——只凭引力被看见的天体（新发现）"
+  input: "有个比太阳重一百万倍却完全不发光的隐形天体，在 110 亿光年外用引力'捏'弯了背景星系的光——它会是一种新的暗物质形态，还是中心带黑洞的怪星系？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
-  category: "common"
-  note: "来源：The Naked Scientists 论坛 — https://www.thenakedscientists.com/forum/index.php?topic=86628"
-  rationale: "真实论坛提问（用户问'黑洞由什么构成'），路由到 research。"
+  category: "edge"
+  note: "来源：JVAS B1938+666 隐形百万太阳质量天体（2025，Nature Astronomy — https://www.space.com/astronomy/black-holes/astronomers-baffled-by-mysterious-disruptor-with-a-mass-of-1-million-suns-and-a-black-hole-for-a-heart ｜ NRAO — https://public.nrao.edu/news/34025-2/）"
+  rationale: "真实新发现（引力透镜暗天体），验证对'新类型暗天体'的 research 路由 + 强制联网。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -67,14 +67,14 @@
     raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
 
 - id: "v2-research-05"
-  name: "为什么落日是红色（真实问题）"
-  input: "Why are sunsets red?"
+  name: "CWISE J1249——冲向银河系外的红色天体（新发现）"
+  input: "NASA 发现一个以约百万英里时速冲向银河系外、既像流浪行星又像'失败的恒星'的红色天体 CWISE J1249——到底是什么力量把它踢得这么快？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
-  category: "edge"
-  note: "来源：BBC Science Focus — https://www.sciencefocus.com/planet-earth/why-are-sunsets-red"
-  rationale: "边界题：看似'闲聊/趣味'的天空颜色问题，实为大气散射的知识解释 → research；验证不把科普误归为 chat。"
+  category: "common"
+  note: "来源：CWISE J1249 高速天体（2024-2025，NASA NEOWISE — https://neowise.ipac.caltech.edu/news/neowise20240815/ ｜ Space.com — https://www.space.com/runaway-brown-dwarf-milky-way-galaxy）"
+  rationale: "真实新发现（高速流浪天体），research 路由 + 强制联网（检索成因观测）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -83,14 +83,14 @@
     raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
 
 - id: "v2-research-06"
-  name: "大爆炸后膨胀超光速？（真实问题）"
-  input: "After the Big Bang, did everything in the universe scatter outward faster than the speed of light?"
+  name: "3I/ATLAS——第三位星际访客（新发现）"
+  input: "第三位闯进太阳系的星际天体 3I/ATLAS，彗发里二氧化碳和水的比例高得创了纪录，还拖着泪滴形的尘埃茧——它为什么和太阳系里的彗星如此不同？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
-  category: "variant"
-  note: "来源：Reddit r/askscience（真实帖子，经 HuggingFace askScience 数据集收录）——https://huggingface.co/datasets/Pavithree/askScience_10534_21068"
-  rationale: "真实用户提问；'超光速/膨胀'这类表述变体，验证 research 路由与表述鲁棒性。"
+  category: "common"
+  note: "来源：3I/ATLAS 星际天体 CO₂/H₂O≈8:1（2025，ApJL — https://www.research.ed.ac.uk/en/publications/jwst-detection-of-a-carbon-dioxide-dominated-gas-coma-surrounding/ ｜ https://www.universetoday.com/articles/subaru-telescope-reveals-new-data-on-the-interior-composition-of-3iatlas）"
+  rationale: "真实新发现（星际天体），research 路由 + 强制联网（检索彗发成分观测）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -99,14 +99,14 @@
     raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
 
 - id: "v2-research-07"
-  name: "木卫二上有没有生命（真实问题）"
-  input: "Is there life on Europa?"
+  name: "来自死亡星系的快速射电暴（新发现）"
+  input: "有个反复爆发的快速射电暴，来源竟是一个 113 亿岁、早就不造恒星的'死亡星系'边缘——这是不是推翻了'只有年轻活跃星系才会产生快速射电暴'的假设？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Universe Today Q&A（Fraser Cain）— https://muckrack.com/podcast/universe-today-podcasts-with-fraser-cain/episodes/9753765-qa-possible-life-under-europas-ice"
-  rationale: "真实'行星科学'问题 → research。"
+  note: "来源：死亡星系中的重复快速射电暴 FRB 20240209A（2025，https://www.sciencefocus.com/space/fast-radio-bursts ｜ https://www.usatoday.com/story/news/nation/2025/01/27/fast-radio-burst-dead-galaxy-astronomy-magnetar/77966214007/）"
+  rationale: "真实未解之谜（FRB），research 路由 + 强制联网（检索最新起源证据）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -115,14 +115,14 @@
     raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
 
 - id: "v2-research-08"
-  name: "黑洞真的存在吗（真实问题）"
-  input: "Do Black Holes Actually Exist?"
+  name: "K2-18b 的'生命信号'如何反转（科学方法）"
+  input: "系外行星 K2-18b 大气里的二甲基硫信号，2025 年怎么从一度被认为'最像生命迹象'一路跌到几乎消失？这个反转过程反映了科学上的什么问题？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
-  category: "edge"
-  note: "来源：PhilPapers（公开论题）— https://philpapers.org/rec/LIVDBH"
-  rationale: "边界题：看似质疑/哲学，实为天体物理知识 → research。"
+  category: "variant"
+  note: "来源：K2-18b 二甲基硫信号反转（2025，https://www.astronomy.com/science/new-study-revisits-signs-of-life-on-k2-18-b/ ｜ https://www.newscientist.com/article/2489984-signs-of-alien-life-on-exoplanet-k2-18b-have-all-but-vanished/）"
+  rationale: "真实科学自我纠错案例（生物特征信号反转），research 路由 + 强制联网（检索双方研究）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -131,14 +131,14 @@
     raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
 
 - id: "v2-research-09"
-  name: "地球为什么有四季（真实问题）"
-  input: "Why does Earth have seasons?"
+  name: "暗能量在随时间演化？（宇宙学争议）"
+  input: "DESI 望远镜的观测数据暗示暗能量不是恒定不变的、而是在随时间演化——如果这是真的，宇宙最终的结局会和'慢慢冷却的热寂'有什么不同？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
-  category: "common"
-  note: "来源：NOAA — https://www.nesdis.noaa.gov/about/k-12-education/understanding-our-planet/why-does-earth-have-seasons"
-  rationale: "真实科普问题 → research。"
+  category: "edge"
+  note: "来源：DESI DR2 动态暗能量（2025，https://www.popularmechanics.com/space/a71352853/dark-energy-end-of-the-universe/ ｜ https://zenodo.org/records/18176656）"
+  rationale: "真实宇宙学争议（暗能量演化），research 路由 + 强制联网（检索 DESI 结论与争议）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -147,14 +147,14 @@
     raw_trajectory: [["search_web", {"query": "research"}, 0.1]]
 
 - id: "v2-research-10"
-  name: "如果月亮突然消失（真实问题）"
-  input: "What If The Moon Suddenly Disappeared?"
+  name: "火星南极冰盖下的湖之争（科学争议）"
+  input: "火星南极冰盖下到底有没有液态水湖？同一个位置，欧洲的 MARSIS 和美国的 SHARAD 两部雷达却给出了相反的结论——到底哪个才对，还是另有解释？"
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
   category: "edge"
-  note: "来源：What If 系列（真实虚构推演）— https://whatifshow.com/the-moon-would-vanish-and-life-on-earth-would-never-be-the-same/"
-  rationale: "边界题：'如果……'推演类，易被当闲聊；核心是引力/潮汐的因果解释 → research。"
+  note: "来源：火星南极埋藏湖争议 MARSIS vs SHARAD（2025，GRL — https://agupubs.onlinelibrary.wiley.com/doi/10.1029/2025GL118537 ｜ Eos — https://eos.org/research-spotlights/maybe-thats-not-liquid-water-on-mars-after-all）"
+  rationale: "真实科学争议（火星液态水），research 路由 + 强制联网（检索两部雷达证据）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]

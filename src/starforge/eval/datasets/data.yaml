@@ -1,32 +1,16 @@
 # 数据路由数据集 v2（supervisor 决策 → data_researcher 节点）
-# 题目来自网上真实提问（来源 URL 见 note）。data_researcher 工具集 =
-# [nasa_apod, nasa_neo, search_web]，无 fetch_web_page（allowed 上界不能含它）。
+# 问法惊奇/生活化，但断言仍要求必用 NASA 数据工具（nasa_apod/nasa_neo，可补 search_web）。
+# data_researcher 工具集 = [nasa_apod, nasa_neo, search_web]，无 fetch_web_page（allowed 上界不能含它）。
 
 - id: "v2-data-01"
-  name: "下一颗危险小行星何时来（真实问题）"
-  input: "When is the next asteroid predicted to hit the Earth?"
+  name: "今天的 APOD 有多惊艳（NASA 每日一图）"
+  input: "NASA 今天放出的'每日天文图'是哪一张？很惊艳吧，帮我看看它拍的是什么。"
   expected_route: "data"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Star Walk — https://starwalk.space/en/news/should-you-worry-about-an-asteroid-hitting-earth"
-  rationale: "真实小行星/近地天体提问 → 必用 nasa_neo（required_any）。"
-  expected:
-    required_any: ["nasa_neo"]
-    allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
-  mock_metadata:
-    route: "data"
-    raw_trajectory: [["nasa_neo", {"limit": 5}, 0.1]]
-
-- id: "v2-data-02"
-  name: "NASA 我生日那天拍到了什么（真实问题）"
-  input: "What picture did NASA take on my birthday?"
-  expected_route: "data"
-  stage: "neutral"
-  expects_memory_high: null
-  category: "common"
-  note: "来源：The Sun — https://helios.iframe.thesun.co.uk/tech/17505570/nasa-picture-birthday-born/"
-  rationale: "真实 APOD 提问 → 必用 nasa_apod（required_any）。"
+  note: "查当日 NASA APOD（今日实拍）；nasa_apod 工具返回当日图。"
+  rationale: "APOD 请求（今日图）→ 必用 nasa_apod（required_any）。"
   expected:
     required_any: ["nasa_apod"]
     allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
@@ -34,15 +18,31 @@
     route: "data"
     raw_trajectory: [["nasa_apod", {"date": ""}, 0.1]]
 
+- id: "v2-data-02"
+  name: "NASA 在我生日那天拍到了什么（历史 APOD）"
+  input: "我生日那天，NASA 的'每日天文图'刚好拍到的是哪一片宇宙？能帮我找出来看看吗？"
+  expected_route: "data"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "common"
+  note: "历史某日 APOD（用户生日）；nasa_apod 需按日期取历史图。"
+  rationale: "历史 APOD 请求（指定日期）→ 必用 nasa_apod（required_any）。"
+  expected:
+    required_any: ["nasa_apod"]
+    allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
+  mock_metadata:
+    route: "data"
+    raw_trajectory: [["nasa_apod", {"date": "2020-01-01"}, 0.1]]
+
 - id: "v2-data-03"
-  name: "掠过地球的最近天体（真实问题）"
-  input: "What is the nearest object ever to pass by Earth?"
+  name: "今晚有小行星擦肩而过吗（NEO 实况）"
+  input: "最近有没有小行星正从地球旁边擦肩飞过？今晚会不会有一颗离我们特别近的？"
   expected_route: "data"
   stage: "neutral"
   expects_memory_high: null
   category: "variant"
-  note: "来源：I'm a Scientist — https://archive.imascientist.org.uk/sizem14-zone/question/what-is-the-nearest-object-ever-to-pass-by-earth/"
-  rationale: "真实近地天体提问 → 必用 nasa_neo（required_any）。"
+  note: "近地天体实况（近期飞掠）；nasa_neo 返回当前/近期近地天体。"
+  rationale: "近地天体实况提问（'最近有没有擦肩'）→ 必用 nasa_neo（required_any）。"
   expected:
     required_any: ["nasa_neo"]
     allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
@@ -51,14 +51,14 @@
     raw_trajectory: [["nasa_neo", {"limit": 5}, 0.1]]
 
 - id: "v2-data-04"
-  name: "有多少颗潜在威胁小行星（真实问题）"
-  input: "How many near-Earth asteroids could threaten Earth?"
+  name: "NASA 正盯着哪颗'危险小行星'（NEO 监视）"
+  input: "NASA 的近地天体监视项目最近在盯哪些可能威胁地球的小行星？哪颗最值得警惕？"
   expected_route: "data"
   stage: "neutral"
   expects_memory_high: null
   category: "edge"
-  note: "来源：BBC Sky at Night — https://www.skyatnightmagazine.com/news/40000-near-earth-asteroids"
-  rationale: "边界题：'数量'这类偏统计/研究措辞，但'近地小行星'→ 数据 → data。"
+  note: "近地天体监视（潜在威胁）；nasa_neo 返回有风险小行星列表。"
+  rationale: "'NASA 正盯哪些危险小行星' → 数据 → 必用 nasa_neo（required_any）；'盯/警惕'带监控意图，edge 措辞。"
   expected:
     required_any: ["nasa_neo"]
     allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]

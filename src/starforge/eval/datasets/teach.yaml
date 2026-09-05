@@ -1,16 +1,16 @@
 # 教学路由数据集 v2（supervisor 决策 → science_teacher 节点）
-# 题目来自网上真实提问（来源 URL 见 note）；"通俗/给孩子讲" 触发 teach。
+# 题目为"用故事/大白话讲清前沿新发现"类（基于 2024-2026 真实天文发现，来源 URL 见 note）。
 # 必须联网核实（required_any）；实际命中记忆走零工具记忆版时豁免（judge 按 memory_high 判）。
 
 - id: "v2-teach-01"
-  name: "给孩子讲清楚引力（真实问题）"
-  input: "How do you explain gravity to a child?"
+  name: "黑洞星——用故事讲伪装成恒星的年轻黑洞"
+  input: "用一个小故事讲讲：那颗在宇宙诞生初期把自己'伪装'成恒星的年轻黑洞，是怎么被韦布望远镜识破真面目的？"
   expected_route: "teach"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Sciencing — https://www.sciencing.com/explain-gravity-child-2100456/"
-  rationale: "真实'通俗/给孩子讲'提问 → 触发 teach（生动化讲解）。"
+  note: "来源：黑洞星 MoM-BH*-1（2026-08 Nature；ABC News — https://newsapp.abc.net.au/news/science/2026-08-13/astronomers-discover-new-cosmic-oject-black-hole-star/107029732）"
+  rationale: "真实前沿新发现（黑洞星）+ 故事化讲解 → teach；验证对'新概念科普'的教学路由。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -19,14 +19,14 @@
     raw_trajectory: [["search_web", {"query": "teach"}, 0.1]]
 
 - id: "v2-teach-02"
-  name: "用大白话讲黑洞结构（真实问题）"
-  input: "What Is the Anatomy of a Black Hole in Layman's Terms?"
+  name: "暗能量演化——用大白话讲宇宙结局"
+  input: "用大白话讲清楚：如果暗能量的强度真的在随时间变化，宇宙最终的命运会和我们原先以为的'慢慢冷掉的热寂'有什么不一样？"
   expected_route: "teach"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：HuffPost — https://www.huffpost.com/entry/what-is-the-anatomy-of-a-black-hole-in-laymans-terms_b_592c8e0fe4b08861ed0ccb66"
-  rationale: "真实'用白话说'提问 → teach。"
+  note: "来源：DESI DR2 动态暗能量（2025；Popular Mechanics — https://www.popularmechanics.com/space/a71352853/dark-energy-end-of-the-universe/）"
+  rationale: "前沿宇宙学争议 + 通俗化讲解 → teach；验证对'抽象新概念'的教学路由。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -35,14 +35,14 @@
     raw_trajectory: [["search_web", {"query": "teach"}, 0.1]]
 
 - id: "v2-teach-03"
-  name: "给孩子的引力科普（真实问题）"
-  input: "How do you explain gravity to kids in a fun, clear way?"
+  name: "火星两极湖之争——讲两个雷达的相反答案"
+  input: "讲个故事：同一片火星南极冰盖下，为什么欧洲和美国的两个雷达探测器会用两套方法、给出完全相反的结论？"
   expected_route: "teach"
   stage: "neutral"
   expects_memory_high: null
   category: "variant"
-  note: "来源：Active Wild — https://www.activewild.com/gravity-for-kids/"
-  rationale: "真实提问的同类表述变体（kids/fun），验证 teach 对措辞变体的鲁棒性。"
+  note: "来源：火星南极埋藏湖争议 MARSIS vs SHARAD（2025，GRL — https://agupubs.onlinelibrary.wiley.com/doi/10.1029/2025GL118537；Eos — https://eos.org/research-spotlights/maybe-thats-not-liquid-water-on-mars-after-all）"
+  rationale: "真实科学争议 + 故事化 → teach；验证对'科学方法'类讲解的教学路由（变体措辞）。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]
@@ -51,14 +51,14 @@
     raw_trajectory: [["search_web", {"query": "teach"}, 0.1]]
 
 - id: "v2-teach-04"
-  name: "简单解释四季（真实问题）"
-  input: "Can you explain why we have seasons in a simple way?"
+  name: "隐形巨物——讲引力透镜如何看见不可见"
+  input: "用通俗的方式讲讲：科学家是怎么'看见'一个远在 110 亿光年外、本身完全不发光的隐形天体的？"
   expected_route: "teach"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "来源：Alloprof 学习辅导 — https://www.alloprof.qc.ca/en/students/vl/sciences/seasons-elementary-s1805"
-  rationale: "真实'简单解释'提问 → teach。"
+  note: "来源：JVAS B1938+666 隐形巨物（2025，Nature Astronomy；NRAO — https://public.nrao.edu/news/34025-2/）"
+  rationale: "真实天文方法（引力透镜）+ 通俗讲解 → teach；验证对'观测方法'的教学路由。"
   expected:
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page"]

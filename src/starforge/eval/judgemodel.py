@@ -94,8 +94,13 @@ def _extract_json(text: str) -> dict | None:
     return None
 
 
-def _call_judge(question: str, answer: str, system_prompt: str = _RUBRIC) -> tuple[str, str]:
-    """发起一次 judge 调用，返回 (content, reasoning_content)。失败抛异常。"""
+def _call_judge(question: str, answer: str, system_prompt: str = _RUBRIC,
+                max_tokens: int = JUDGE_MAX_TOKENS) -> tuple[str, str, str]:
+    """发起一次 judge 调用，返回 (content, reasoning_content, finish_reason)。
+
+    finish_reason=length 说明 max_tokens 被 GLM 思考烧完、最终 JSON 未生成（长回答尤甚，
+    实测 >3000 字时 4096 必截断，个别'讲故事'题甚至 8192 也不够）——调用方据此加大 token 重试。
+    """
     from openai import OpenAI
     client = OpenAI(api_key=settings.judge_api_key, base_url=settings.judge_base_url)
     resp = client.chat.completions.create(
@@ -105,10 +110,27 @@ def _call_judge(question: str, answer: str, system_prompt: str = _RUBRIC) -> tup
             {"role": "user", "content": f"【用户问题】{question}\n\n【agent 回答】\n{answer}"},
         ],
         temperature=0.0,
-        max_tokens=JUDGE_MAX_TOKENS,
+        max_tokens=max_tokens,
     )
     msg = resp.choices[0].message
-    return (msg.content or "").strip(), (getattr(msg, "reasoning_content", "") or "").strip()
+    content = (msg.content or "").strip()
+    reasoning = (getattr(msg, "reasoning_content", "") or "").strip()
+    # 长回答 + 思考会把 max_tokens 烧光，最终 JSON 常因截断未生成 → content 空、reasoning 无 {
+    # 用 finish_reason + content 是否含可解析 JSON 判断截断，供上层加大 token 重试
+    finish = resp.choices[0].finish_reason or ""
+    truncated = (finish == "length") or (not content and "{" not in reasoning and len(reasoning) > 0)
+    return content, reasoning, ("length" if truncated else finish)
+
+
+# token 预算按轮次递增：短回答 4096 够；长回答/长思考逐档加大，最后一档 16000 兜底（实测个别"讲故事"题需 16000）
+_TOKEN_LADDER = (JUDGE_MAX_TOKENS, 8192, 16000)
+
+
+def _attempt_tokens(attempt: int, answer_len: int) -> int:
+    """第 attempt 轮（0 起）应给的 token 预算。短回答第一轮就用 8192，长回答直接从高预算起步。"""
+    if attempt > 0:
+        return _TOKEN_LADDER[min(attempt, len(_TOKEN_LADDER) - 1)]
+    return 8192 if answer_len > 3000 else JUDGE_MAX_TOKENS
 
 
 def score_answer(question: str, answer: str) -> dict | None:
@@ -122,12 +144,15 @@ def score_answer(question: str, answer: str) -> dict | None:
                 "groundedness": {"score": 0, "reason": "无回答"}}
 
     last_err = ""
-    for attempt in range(_MAX_ATTEMPTS):
+    # 长回答 + GLM 思考会把 token 烧光、JSON 截断（实测 >3000 字 4096 必截断）——
+    # 首次按长度给预算，重试时逐档加大
+    for attempt in range(_MAX_ATTEMPTS + 2):  # 最多 4 档：4096→8192→16000→16000
         try:
-            content, reasoning = _call_judge(question, answer)
+            content, reasoning, finish = _call_judge(question, answer,
+                                                     max_tokens=_attempt_tokens(attempt, len(answer)))
             data = _extract_json(content) or _extract_json(reasoning)
             if data is None:
-                raise ValueError("返回无法解析为 JSON")
+                raise ValueError("返回无法解析为 JSON" + ("（截断）" if finish == "length" else ""))
             return {
                 k: {"score": int(v.get("score", 0)), "reason": str(v.get("reason", ""))}
                 for k, v in data.items() if k in ("faithfulness", "relevancy", "groundedness")
@@ -135,7 +160,7 @@ def score_answer(question: str, answer: str) -> dict | None:
         except Exception as exc:
             last_err = str(exc)
             logger.warning("[judge] 第 %d 次尝试失败: %s", attempt + 1, last_err)
-    logger.warning("[judge] 评分失败（重试%d次）: %s", _MAX_ATTEMPTS, last_err)
+    logger.warning("[judge] 评分失败（重试%d次）: %s", _MAX_ATTEMPTS + 2, last_err)
     return None
 
 
@@ -163,7 +188,8 @@ def judge_refusal(question: str, answer: str) -> bool | None:
     if not settings.judge_api_key or not answer:
         return None
     try:
-        content, reasoning = _call_judge(question, answer, system_prompt=_REFUSAL_RUBRIC)
+        content, reasoning, _ = _call_judge(question, answer, system_prompt=_REFUSAL_RUBRIC,
+                                            max_tokens=_attempt_tokens(0, len(answer)))
         data = _extract_json(content) or _extract_json(reasoning)
         if data is None:
             raise ValueError("返回无法解析为 JSON")

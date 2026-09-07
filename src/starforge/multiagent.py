@@ -659,7 +659,15 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # LangGraph 的执行运行时（Runtime） 会自动检测并穿透这个内部的 ainvoke 调用，将其内部产生的流式消息（LLM Token、工具调用等）实时透传出来，
     # 并为它们打上 ('researcher:<run_id>', ...) 这样的路径标签。
     graph = graph or await build_multiagent()
-    config = {"configurable": {"thread_id": thread_id}}
+    # metadata 注入 LangSmith trace，便于在后台区分是哪个 web 会话/用户的哪次请求
+    config = {
+        "configurable": {"thread_id": thread_id},
+        "metadata": {
+            "thread_id": thread_id,
+            "user_id": USER_ID,
+            "request": request[:200],
+        },
+    }
     _progress_done = set()  # 去重：同一次工具调用只提示一次
     # 先推一个初态：确认 SSE 已连上，覆盖 supervisor/记忆检索/专家首 token 前那段"无输出空白期"，
     # 让前端不至于以为卡住。后续由工具调用/正文事件细化。

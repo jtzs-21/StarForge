@@ -5,6 +5,7 @@ from fastapi.responses import StreamingResponse
 
 from starforge.schemas.ask import AskRequest, AskResponse
 from starforge.multiagent import build_multiagent, stream_answer, delete_thread
+from starforge.memory import USER_ID
 
 router = APIRouter(prefix="/api/ask", tags=["ask"])
 _multiagent = None
@@ -23,7 +24,14 @@ async def ask(req: AskRequest):
     """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
     result = await (await _get_multiagent()).ainvoke(
         {"request": req.request, "retry_count": 0},
-        config={"configurable": {"thread_id": req.thread_id}},
+        config={
+            "configurable": {"thread_id": req.thread_id},
+            "metadata": {
+                "thread_id": req.thread_id,
+                "user_id": USER_ID,
+                "request": req.request[:200],
+            },
+        },
     )
     return AskResponse(
         route=result["next"],

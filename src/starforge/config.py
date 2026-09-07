@@ -1,4 +1,11 @@
+from dotenv import load_dotenv
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 把 .env 灌进 os.environ。
+# 原因：pydantic-settings 只把 .env 读成 Settings 字段，而第三方库
+# （langsmith、tavily 等）是去 os.environ 找环境变量的，看不见 .env 文件。
+# 必须在实例化 Settings 前先 load_dotenv()，让两边都可见。
+load_dotenv()
 
 
 class Settings(BaseSettings):

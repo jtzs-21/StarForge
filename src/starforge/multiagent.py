@@ -628,12 +628,26 @@ def _is_process_text(text: str) -> bool:
     return False
 
 
+# 工具名 → 前端进度提示文案（识别到工具调用时，作为 status 事件推送，不混入正文）
+_TOOL_STATUS = {
+    "search_web": "🔍 正在联网搜索…",
+    "fetch_web_page": "📄 正在读取网页原文…",
+    "observe_sky": "🔭 正在计算天象…",
+    "nasa_apod": "🖼️ 正在获取今日天文图…",
+    "nasa_neo": "☄️ 正在查询近地小行星…",
+}
+
+
 async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     """流式输出各专家的最终回答（async generator，供 SSE 端点用）。
 
+    产出结构化事件 dict，前端据此区分：{"status": "进度提示"} / {"delta": "回答正文"}。
+    - status：思考/联网/读网页等中间状态（灰色提示行，不当作答案）
+    - delta：实际回答正文（逐字累加显示）
+
     消息分两类（用 subgraphs 路径区分）：
     - 子图消息（PATH 非空）：研究员/观星/数据的 create_agent 内部输出
-      → 过滤工具结果、工具调用请求、过程性短句后放行
+      → 过滤工具结果、工具调用请求、过程性短句后放行；工具调用→status
     - 主图消息（PATH 空）：闲聊等直接调 LLM 的专家
       → 排除 supervisor/reviewer/memory_postprocess 后放行
     - 记忆子Agent（memory_creator/memory_updater）→ 永远排除
@@ -647,6 +661,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     graph = graph or await build_multiagent()
     config = {"configurable": {"thread_id": thread_id}}
     _progress_done = set()  # 去重：同一次工具调用只提示一次
+    # 先推一个初态：确认 SSE 已连上，覆盖 supervisor/记忆检索/专家首 token 前那段"无输出空白期"，
+    # 让前端不至于以为卡住。后续由工具调用/正文事件细化。
+    yield {"status": "正在分析你的问题…"}
     async for event in graph.astream(
         {"request": request, "retry_count": 0},
         config=config,
@@ -670,7 +687,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 if getattr(msg, "type", "") == "tool":
                     continue
                 c = getattr(msg, "content", "") or ""
-                # 工具调用 → 输出搜索进度提示（不输出结果正文）
+                # 工具调用 → 推送进度 status（不输出结果正文）
                 chunks = getattr(msg, "tool_call_chunks", None) or getattr(msg, "tool_calls", None)
                 if chunks:
                     for tc in chunks:
@@ -679,20 +696,18 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                         if key in _progress_done:
                             continue
                         _progress_done.add(key)
-                        if name == "search_web":
-                            yield "\n🔍 正在搜索相关资料…\n"
-                        elif name == "fetch_web_page":
-                            yield "\n📄 正在读取网页原文…\n"
+                        if name in _TOOL_STATUS:
+                            yield {"status": _TOOL_STATUS[name]}
                     continue
                 if not c or _is_process_text(c):
                     continue
-                yield c
+                yield {"delta": c}
             else:  # 主图消息（闲聊等直接 LLM 的专家）
                 node = meta.get("langgraph_node", "")
                 if node in ("summarize", "supervisor", "reviewer", "memory_postprocess", "profile_updater"):
                     continue
                 c = getattr(msg, "content", "") or ""
                 if c:
-                    yield c
+                    yield {"delta": c}
         except Exception:
             continue  # 单条事件异常不影响整体

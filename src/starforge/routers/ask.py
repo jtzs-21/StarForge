@@ -37,8 +37,9 @@ async def ask_stream(req: AskRequest):
     """SSE 流式：按 thread_id 挂上下文，逐字推送 agent 回答（HTML 前端用）。"""
     async def gen():
         try:
-            async for chunk in stream_answer(req.request, thread_id=req.thread_id):
-                yield "data: " + json.dumps({"delta": chunk}, ensure_ascii=False) + "\n\n"
+            async for ev in stream_answer(req.request, thread_id=req.thread_id):
+                # stream_answer 已产出结构化事件 {status|delta}，原样透传给前端
+                yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
         except Exception as exc:
             yield "data: " + json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n\n"
 

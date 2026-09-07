@@ -21,7 +21,6 @@ dependencies = [
     "redis>=8.1.0",
     "rich>=15.0.0",
     "skyfield>=1.55",
-    "streamlit>=1.30",
     "tavily-python>=0.7.27",
     "trafilatura>=2.2.0",
     "typer>=0.27.1",

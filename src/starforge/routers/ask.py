@@ -1,21 +1,52 @@
+import json
+
 from fastapi import APIRouter
+from fastapi.responses import StreamingResponse
 
 from starforge.schemas.ask import AskRequest, AskResponse
-from starforge.multiagent import build_multiagent
+from starforge.multiagent import build_multiagent, stream_answer, delete_thread
 
 router = APIRouter(prefix="/api/ask", tags=["ask"])
-multiagent = build_multiagent()
+_multiagent = None
+
+
+async def _get_multiagent():
+    """懒加载异步图（首个请求时构建 AsyncRedisSaver 持久连接，避免 import 期起事件循环）。"""
+    global _multiagent
+    if _multiagent is None:
+        _multiagent = await build_multiagent()
+    return _multiagent
 
 
 @router.post("", response_model=AskResponse)
-def ask(req: AskRequest):
-    """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。"""
-    result = multiagent.invoke(
+async def ask(req: AskRequest):
+    """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
+    result = await (await _get_multiagent()).ainvoke(
         {"request": req.request, "retry_count": 0},
-        config={"configurable": {"thread_id": "api-1"}},
+        config={"configurable": {"thread_id": req.thread_id}},
     )
     return AskResponse(
         route=result["next"],
         answer=result["answer"],
         memory_hits=result.get("memory_hits", 0),
     )
+
+
+@router.post("/stream")
+async def ask_stream(req: AskRequest):
+    """SSE 流式：按 thread_id 挂上下文，逐字推送 agent 回答（HTML 前端用）。"""
+    async def gen():
+        try:
+            async for chunk in stream_answer(req.request, thread_id=req.thread_id):
+                yield "data: " + json.dumps({"delta": chunk}, ensure_ascii=False) + "\n\n"
+        except Exception as exc:
+            yield "data: " + json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream")
+
+
+@router.delete("/threads/{thread_id}")
+async def delete_session(thread_id: str):
+    """删除某会话：清掉 Redis checkpoint（前端删除会话时调用）。"""
+    ok = await delete_thread(thread_id)
+    return {"ok": ok, "thread_id": thread_id}

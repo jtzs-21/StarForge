@@ -14,6 +14,7 @@ wheels/
 
 # Runtime data
 *.db
+*.sqlite*
 logs/
 
 # Eval run artifacts（任何层级的 eval-runs 目录都忽略）

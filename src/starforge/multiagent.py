@@ -4,9 +4,12 @@ import operator
 import threading
 from typing import Annotated, TypedDict
 
+from starforge.config import settings
+
 logger = logging.getLogger(__name__)
 
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Overwrite
 
@@ -508,7 +511,43 @@ def route_after_supervisor(state: AgentState) -> str:
 
 
 #path 是 LangGraph 在流式输出时，给每条消息贴的一个“地址标签”，告诉你这条消息是哪一层、哪个节点发出来的。
-def build_multiagent():
+# ========== 会话 checkpoint：Redis 持久化（纯异步） ==========
+# 会话状态存 Redis（AsyncRedisSaver），键前缀 ckpt:/write:，与 cache.py 的 semantic:/qa:/mem: 分离，
+# 不冲突。Redis 需开持久化（AOF/RDB）否则重启丢会话。连接失败时回退内存 InMemorySaver（与 cache 降级风格一致）。
+
+_async_checkpointer = None
+
+
+async def _get_async_checkpointer():
+    """进程级单例：异步 AsyncRedisSaver。失败回退 InMemorySaver。"""
+    global _async_checkpointer
+    if _async_checkpointer is None:
+        try:
+            _async_checkpointer = AsyncRedisSaver(redis_url=settings.redis_url)
+            # setup() 建 RedisJSON 表 + RediSearch 索引（checkpoint_write 等），不建则 FT.SEARCH 报错
+            await _async_checkpointer.setup()
+            logger.info("会话 checkpoint 已持久化(异步, Redis): %s", settings.redis_url)
+        except Exception as exc:
+            logger.warning("Redis checkpoint 不可用，回退内存 InMemorySaver: %s", exc)
+            _async_checkpointer = InMemorySaver()
+    return _async_checkpointer
+
+
+async def delete_thread(thread_id: str) -> bool:
+    """删除某会话的 Redis checkpoint（前端删除会话时调用）。回退内存 saver 时无法持久删除。"""
+    try:
+        cp = await _get_async_checkpointer()
+        if hasattr(cp, "adelete_thread"):
+            await cp.adelete_thread(thread_id)
+            logger.info("已删除会话 checkpoint: %s", thread_id)
+            return True
+    except Exception as exc:
+        logger.warning("删除会话 checkpoint 失败: %s", exc)
+    return False
+
+
+def _build_graph() -> StateGraph:
+    """构建图（不含 compile），供同步/异步两种 compile 复用同一张图结构。"""
     graph = StateGraph(AgentState)
     graph.add_node("summarize", summarize_node)
     graph.add_node("load_memory", load_memory_node)
@@ -560,7 +599,17 @@ def build_multiagent():
     )
     graph.add_edge("memory_creator", END)
     graph.add_edge("memory_updater", END)
-    return graph.compile(checkpointer=InMemorySaver())
+    return graph
+
+
+async def build_multiagent(checkpointer=None):
+    """构建异步图。默认持久化 AsyncRedisSaver（会话跨重启保留），供 ainvoke/astream。
+
+    checkpointer 传入 InMemorySaver() 时用内存态（如测评每题独立会话、跑完即弃）。
+    """
+    if checkpointer is None:
+        checkpointer = await _get_async_checkpointer()
+    return _build_graph().compile(checkpointer=checkpointer)
 
 
 def _is_process_text(text: str) -> bool:
@@ -579,8 +628,8 @@ def _is_process_text(text: str) -> bool:
     return False
 
 
-def stream_answer(request: str, thread_id: str = "web-1", graph=None):
-    """流式输出各专家的最终回答。
+async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
+    """流式输出各专家的最终回答（async generator，供 SSE 端点用）。
 
     消息分两类（用 subgraphs 路径区分）：
     - 子图消息（PATH 非空）：研究员/观星/数据的 create_agent 内部输出
@@ -592,13 +641,13 @@ def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     单条事件异常不影响整体流（try/except 兜底）。
     """
 
-    #开启了父图的 graph.stream(..., stream_mode="messages", subgraphs=True)，
-    # LangGraph 的执行运行时（Runtime） 会自动检测并穿透这个内部的 invoke 调用，将其内部产生的流式消息（LLM Token、工具调用等）实时透传出来，
+    #开启了父图的 graph.astream(..., stream_mode="messages", subgraphs=True)，
+    # LangGraph 的执行运行时（Runtime） 会自动检测并穿透这个内部的 ainvoke 调用，将其内部产生的流式消息（LLM Token、工具调用等）实时透传出来，
     # 并为它们打上 ('researcher:<run_id>', ...) 这样的路径标签。
-    graph = graph or build_multiagent()
+    graph = graph or await build_multiagent()
     config = {"configurable": {"thread_id": thread_id}}
     _progress_done = set()  # 去重：同一次工具调用只提示一次
-    for event in graph.stream(
+    async for event in graph.astream(
         {"request": request, "retry_count": 0},
         config=config,
         stream_mode="messages",

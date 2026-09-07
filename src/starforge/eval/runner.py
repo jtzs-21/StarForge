@@ -8,6 +8,7 @@
 输出统一是"结果 dict 列表"，report.py 据此渲染/存 JSON。
 """
 
+import asyncio
 import logging
 import time
 from uuid import uuid4
@@ -24,10 +25,10 @@ class EvalRunner:
         self.mock = mock
 
     def run(self, cases: list[EvalCase]) -> list[dict]:
-        """逐题判定，返回结果 dict 列表。mock 走离线，real 走真实 agent。"""
+        """逐题判定，返回结果 dict 列表。mock 走离线，real 走真实 agent（异步，用 asyncio.run 包装）。"""
         if self.mock:
             return [self._run_mock(c) for c in cases]
-        return self._run_real(cases)
+        return asyncio.run(self._run_real(cases))
 
     # ── mock：纯判定，不触网 ──
 
@@ -47,18 +48,20 @@ class EvalRunner:
 
     # ── real：真实调用 agent ──
 
-    def _run_real(self, cases: list[EvalCase]) -> list[dict]:
+    async def _run_real(self, cases: list[EvalCase]) -> list[dict]:
+        from langgraph.checkpoint.memory import InMemorySaver
         from starforge.middleware.logger import set_trajectory_recorder
         from starforge.multiagent import build_multiagent
 
-        graph = build_multiagent()
+        # 测评每题独立会话、跑完即弃，用内存 saver——不写持久化 Redis（避免大量 checkpoint 污染）
+        graph = await build_multiagent(checkpointer=InMemorySaver())
         results = []
         for i, case in enumerate(cases, 1):
             recorder = []
             set_trajectory_recorder(recorder)   #中间件开始往这个 list 追加每个工具调用。
             t0 = time.time()
             try:
-                result = graph.invoke(
+                result = await graph.ainvoke(
                     {"request": case.question, "retry_count": 0},
                     config={"configurable": {"thread_id": f"eval-{case.id}-{uuid4()}"}},  #每题独立会话
                 )

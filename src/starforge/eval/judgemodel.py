@@ -22,9 +22,13 @@ from starforge.config import settings
 
 logger = logging.getLogger("starforge.eval")
 
-# 推理模型思考耗 token 大，JSON 预算要足；4096 
+# 推理模型思考耗 token 大，JSON 预算要足；4096
 JUDGE_MAX_TOKENS = 4096
 _MAX_ATTEMPTS = 2  # 解析失败/截断时最多重试 2 次（第 3 次以后几乎不成功）
+
+# 确定性失败、重试无意义的错误特征：内容安全过滤（1301/contentFilter）、账户余额不足（402）。
+# 这类错误重试多少次都一样，需短路跳过（返回 None），避免无意义重试拖慢测评。
+_NON_RETRY_ERR = ("1301", "contentfilter", "敏感内容", "content filter", "402", "insufficient_balance")
 
 
 # 三维度 rubric：0-10 分，附判分锚点，让 LLM 有明确的打分依据而非拍脑袋
@@ -111,6 +115,11 @@ def _call_judge(question: str, answer: str, system_prompt: str = _RUBRIC,
         ],
         temperature=0.0,
         max_tokens=max_tokens,
+        # MiMo-v2.5 支持关闭思考（托管 API 用 thinking.type: disabled），避免 reasoning_content
+        # 占满预算导致 content 空/截断；配合 response_format=json_object 强制合法 JSON，judge 输出更稳。
+        # 非 OpenAI 标准参数经 extra_body 透传。
+        extra_body={"thinking": {"type": "disabled"}},
+        response_format={"type": "json_object"},
     )
     msg = resp.choices[0].message
     content = (msg.content or "").strip()
@@ -159,6 +168,11 @@ def score_answer(question: str, answer: str) -> dict | None:
             }
         except Exception as exc:
             last_err = str(exc)
+            # 内容安全过滤（1301）/余额不足（402）等确定性失败，重试多少次都一样，
+            # 直接跳过评分（返回 None），避免无意义的反复重试拖慢测评。
+            if any(k in last_err.lower() for k in _NON_RETRY_ERR):
+                logger.warning("[judge] 触发内容安全过滤，跳过质量评分: %s", last_err.splitlines()[0])
+                return None
             logger.warning("[judge] 第 %d 次尝试失败: %s", attempt + 1, last_err)
     logger.warning("[judge] 评分失败（重试%d次）: %s", _MAX_ATTEMPTS + 2, last_err)
     return None

@@ -26,10 +26,12 @@ class Settings(BaseSettings):
     nasa_api_key: str = ""
     log_level: str = "INFO"
     redis_url: str = "redis://localhost:6379"
-    # LLM-as-judge（测评回答质量用，智谱 GLM，独立于被测 agent 的 DeepSeek，避免自测偏好）
+    # LLM-as-judge（测评回答质量用，独立于被测 agent 的 DeepSeek，避免自测偏好）
+    # 用 MiMo-v2.5：支持关闭思考（thinking.type=disabled）+ response_format=json_object，
+    # 能避免 GLM-5.3"永远思考→content 空/截断"导致的评分解析失败。
     judge_api_key: str = ""
-    judge_base_url: str = "https://open.bigmodel.cn/api/paas/v4"
-    judge_model: str = "glm-5.3-flash"
+    judge_base_url: str = "https://api.xiaomimimo.com/v1"
+    judge_model: str = "mimo-v2.5"
 
 
 settings = Settings()

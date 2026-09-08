@@ -16,6 +16,8 @@ wheels/
 *.db
 *.sqlite*
 logs/
+# 记忆库备份快照（可选保留，不提交）
+_mem_backup.json
 
 # Eval run artifacts（任何层级的 eval-runs 目录都忽略）
 eval-runs/

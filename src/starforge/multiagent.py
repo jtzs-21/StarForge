@@ -8,6 +8,17 @@ from starforge.config import settings
 
 logger = logging.getLogger(__name__)
 
+# 记忆沉淀开关：默认开启。测评（EvalRunner）等场景置 False，
+# 防止测评答案写进长期记忆库（Milvus）污染后续检索、以及写用户画像（SQLite）。
+# eval 是独立进程运行，不与应用共享，此全局开关无跨请求污染。
+_MEMORY_PERSIST = True
+
+
+def set_memory_persistence(enabled: bool) -> None:
+    """开关记忆沉淀。False 时：记忆库写入（creator/updater）、用户画像写入 均跳过。"""
+    global _MEMORY_PERSIST
+    _MEMORY_PERSIST = enabled
+
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.graph import END, START, StateGraph
@@ -323,6 +334,8 @@ def memory_creator_node(state: AgentState) -> dict:
 
 
 def _memory_creator_worker(state: dict) -> None:
+    if not _MEMORY_PERSIST:  # 测评等场景：不沉淀记忆库
+        return
     try:
         memory_creator_agent.invoke(
             {"messages": [
@@ -340,6 +353,8 @@ def memory_updater_node(state: AgentState) -> dict:
 
 
 def _memory_updater_worker(state: dict) -> None:
+    if not _MEMORY_PERSIST:  # 测评等场景：不沉淀记忆库
+        return
     try:
         old_text = state["old_memory"] or "无"
         old_topic = state["old_topic"]
@@ -358,6 +373,8 @@ def _memory_updater_worker(state: dict) -> None:
 
 def profile_updater_node(state: AgentState) -> dict:
     """用户画像（L3）：把 postprocess 提取的画像写入 SQLite。"""
+    if not _MEMORY_PERSIST:  # 测评等场景：不写用户画像
+        return {}
     for p in state.profiles:
         if isinstance(p, dict) and p.get("key") and p.get("value"):
             save_profile(p["key"], p["value"])

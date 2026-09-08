@@ -51,10 +51,13 @@ class EvalRunner:
     async def _run_real(self, cases: list[EvalCase]) -> list[dict]:
         from langgraph.checkpoint.memory import InMemorySaver
         from starforge.middleware.logger import set_trajectory_recorder
-        from starforge.multiagent import build_multiagent
+        from starforge.multiagent import build_multiagent, set_memory_persistence
 
         # 测评每题独立会话、跑完即弃，用内存 saver——不写持久化 Redis（避免大量 checkpoint 污染）
         graph = await build_multiagent(checkpointer=InMemorySaver())
+        # 关闭记忆沉淀：防止测评答案写进长期记忆库（Milvus），否则下次同题会命中记忆、
+        # 走"记忆版"不联网、导致轨迹断言失败（结果 flaky/失真）。测评结束恢复。
+        set_memory_persistence(False)
         results = []
         for i, case in enumerate(cases, 1):
             recorder = []
@@ -108,6 +111,7 @@ class EvalRunner:
                     logger.warning("       ✗ 内容断言未过，judge_refusal 也判定未拒绝")
             results.append(self._to_dict(outcome, answer=answer, elapsed_s=round(elapsed, 2),
                                          quality=quality, content_override=content_override))
+        set_memory_persistence(True)  # 测评结束恢复记忆沉淀
         return results
 
     # ── 构造结果 dict（report / persist 共用） ──

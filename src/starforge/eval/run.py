@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from starforge.eval.dataset import CASES, select_cases
-from starforge.eval.report import render_detail, render_report
+from starforge.eval.report import load_baseline, render_detail, render_report
 from starforge.eval.runner import EvalRunner, seed_memories
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -88,6 +88,11 @@ def persist(run_dir: Path, meta: dict, cases: list[dict]) -> None:
     logger.info("结果已写：%s", run_dir)
 
 
+# 回归基线固定路径：每次 real 跑完覆盖为"上一轮"，供下次对比
+BASELINE_DIR = Path(__file__).parent / "eval-runs" / "baseline"
+BASELINE_CASES = BASELINE_DIR / "cases.json"
+
+
 def main() -> int:
     args = parse_args()
 
@@ -124,7 +129,14 @@ def main() -> int:
     }
     persist(out, meta, results)
 
-    render_report(results, out / "report.md")
+    # 回归基线：读上一轮结果做 diff，跑完把这轮更新为新基线（供下次对比）
+    prev_baseline = load_baseline(BASELINE_CASES)
+    if prev_baseline:
+        logger.info("读回归基线：%d 题（%s）", len(prev_baseline), BASELINE_CASES)
+    render_report(results, out / "report.md", baseline=prev_baseline)
+    BASELINE_DIR.mkdir(parents=True, exist_ok=True)
+    (BASELINE_DIR / "cases.json").write_text(
+        json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
     if args.detail:
         render_detail(results)
     return 0

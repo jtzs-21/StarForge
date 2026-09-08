@@ -87,6 +87,12 @@
   #input:focus { border-color: rgba(126,200,227,.5); }
   #send { background: #7ec8e3; color: #0b1020; border: none; border-radius: 12px; padding: 12px 22px; font-size: 15px; font-weight: 600; cursor: pointer; transition: .2s; }
   #send:disabled { opacity: .5; cursor: not-allowed; }
+  .btn-util {
+    background: transparent; color: #7ec8e3; border: 1px solid rgba(126,200,227,.35);
+    border-radius: 12px; padding: 12px 14px; font-size: 14px; cursor: pointer; white-space: nowrap; transition: .2s;
+  }
+  .btn-util:hover { background: rgba(126,200,227,.15); }
+  #stop-btn:hover { color: #ff8a8a; border-color: rgba(255,120,120,.45); }
   .hint { margin-top: 6px; font-size: 11px; color: #8a9bb5; text-align: center; }
   .thinking { color: #8a9bb5; font-style: italic; animation: breath 1.2s ease-in-out infinite; }
   @keyframes breath { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
@@ -113,6 +119,8 @@
     <footer>
       <div class="input-row">
         <textarea id="input" rows="1" placeholder="问它任何太空问题：木星大红斑 / 今晚在北京看木星 / 查小行星数据…"></textarea>
+        <button id="retry-btn" class="btn-util" hidden title="重新回答上一条问题">↻ 重试</button>
+        <button id="stop-btn" class="btn-util" hidden title="停止生成">⏹ 停止</button>
         <button id="send">发送</button>
       </div>
       <div class="hint">每轮工具调用最多 6 次 · 会话上下文自动保留 · 可新会话/切换</div>
@@ -139,7 +147,10 @@
   const threadsEl = document.getElementById("threads");
   const input = document.getElementById("input");
   const sendBtn = document.getElementById("send");
+  const stopBtn = document.getElementById("stop-btn");
+  const retryBtn = document.getElementById("retry-btn");
   const tidLabel = document.getElementById("tid-label");
+  let streaming = false, abortC = null, stopped = false; // 生成中状态 + 本次中止控制器
 
   function escapeHtml(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
@@ -320,21 +331,30 @@
     return { wrap, st, bubble };
   }
 
-  async function send() {
-    const text = input.value.trim();
-    if (!text || sendBtn.disabled) return;
-    input.value = ""; input.style.height = "auto";
-    appendMsg("user", text);
+  // ── 发送 / 停止 / 重试 ──
+  function setBusy(b) { // 生成中：只显示"停止"；空闲：显示"发送"，有上一问则显示"重试"
+    sendBtn.hidden = b; sendBtn.disabled = b;
+    stopBtn.hidden = !b;
+    refreshActions();
+  }
+  function refreshActions() {
+    retryBtn.hidden = streaming || !curSession().messages.some(m => m.role === "user");
+  }
+
+  async function doStream(text) {
+    streaming = true; stopped = false;
+    setBusy(true);
     const { st, bubble } = freshAssistant(); // 已并入本地消息记录
-    sendBtn.disabled = true;
     let acc = "", got = false; // got：是否收到首段正文
     const showContent = () => { if (!got) { got = true; st.style.display = "none"; bubble.style.display = ""; } };
     const setStatus = t => { if (!got) st.textContent = t; };
     const render = () => { bubble.innerHTML = renderMd(acc); scroll(); };
+    abortC = new AbortController();
     try {
       const resp = await fetch("/api/ask/stream", {
         method: "POST", headers: {"Content-Type": "application/json"},
         body: JSON.stringify({request: text, thread_id: curId}),
+        signal: abortC.signal,
       });
       if (!resp.ok || !resp.body) throw new Error("请求失败 " + resp.status);
       const reader = resp.body.getReader();
@@ -359,23 +379,52 @@
       if (!got) { // 全程只有状态、无正文（如空返回）
         showContent(); acc = acc || "（无返回内容）"; render();
       }
-      // 用最终完整回答更新持久化
+    } catch (e) {
+      showContent();
+      if (stopped) acc = acc ? acc + "\n\n⏹ 已停止" : "（已停止）";
+      else acc += (acc ? "\n\n" : "") + "⚠️ " + e.message;
+      render();
+    } finally {
+      streaming = false; abortC = null;
+      // 用最终内容更新持久化
       const s = curSession();
       const last = s.messages[s.messages.length - 1];
       if (last && last.role === "assistant") { last.content = acc; last.ts = Date.now(); s.ts = Date.now(); saveSessions(sessions); renderThreads(); }
-    } catch (e) {
-      showContent(); acc += "\n\n⚠️ " + e.message; render();
-    } finally {
-      sendBtn.disabled = false; scroll();
+      setBusy(false); scroll();
     }
+  }
+
+  async function send() {
+    const text = input.value.trim();
+    if (!text || streaming) return;
+    input.value = ""; input.style.height = "auto";
+    appendMsg("user", text); // 保存并渲染用户消息
+    await doStream(text);
+  }
+
+  function stop() { if (streaming && abortC) { stopped = true; abortC.abort(); } }
+
+  function retry() {
+    if (streaming) return;
+    const s = curSession();
+    let ui = -1;
+    for (let k = s.messages.length - 1; k >= 0; k--) if (s.messages[k].role === "user") { ui = k; break; }
+    if (ui < 0) return;
+    const text = s.messages[ui].content;
+    s.messages = s.messages.slice(0, ui + 1); // 丢掉该轮已生成的助手内容，仅保留到这条问题
+    s.ts = Date.now(); saveSessions(sessions); renderThreads();
+    renderChat();
+    doStream(text);
   }
 
   input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
   input.addEventListener("input", () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 160) + "px"; });
   sendBtn.addEventListener("click", send);
+  stopBtn.addEventListener("click", stop);
+  retryBtn.addEventListener("click", retry);
   document.getElementById("new-btn").addEventListener("click", newSession);
 
-  curSession(); renderThreads(); renderChat();
+  curSession(); renderThreads(); renderChat(); refreshActions();
 </script>
 </body>
 </html>

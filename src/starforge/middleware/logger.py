@@ -71,9 +71,22 @@ def tool_monitor(
         raise
 
 
-@before_model
-def log_model_call(state: AgentState, runtime) -> None:
-    """模型调用前日志：记录当前消息数和时间。"""
-    msg_count = len(state.get("messages", []))
-    logger.info("[model] 调用模型，当前 %d 条消息", msg_count)
-    return None
+def make_model_log(route: str):
+    """工厂：生成带路由标签的模型调用前日志中间件。
+
+    每个专家 agent 路由不同（research/teach/person/observe/data/memory_creator/memory_updater），
+    用闭包携带 route，日志就能区分"是哪条路由触发的模型调用"，不再是一句无主的"调用模型"。
+    名字带 route（name=f"model_log_{route}"）保证 LangChain 为其生成的中间件类名唯一。
+    """
+
+    @before_model(name=f"model_log_{route}")
+    def _model_log(state: AgentState, runtime) -> None:
+        msg_count = len(state.get("messages", []))
+        logger.info("[model] %s 调用模型，当前 %d 条消息", route, msg_count)
+        return None
+
+    return _model_log
+
+
+# 兼容别名：无路由信息时的默认标签（保持旧签名可 import）
+log_model_call = make_model_log("agent")

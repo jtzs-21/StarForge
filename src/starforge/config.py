@@ -24,7 +24,6 @@ class Settings(BaseSettings):
     embedding_model: str = ""
     milvus_uri: str = "http://localhost:19530"
     nasa_api_key: str = ""
-    max_queries: int = 5
     log_level: str = "INFO"
     redis_url: str = "redis://localhost:6379"
     # LLM-as-judge（测评回答质量用，智谱 GLM，独立于被测 agent 的 DeepSeek，避免自测偏好）

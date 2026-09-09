@@ -6,99 +6,201 @@
 <meta name="api-token" content="__API_TOKEN__">
 <title>StarForge 太空研究 Agent</title>
 <style>
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg-0:#090d1c; --bg-1:#0f1730; --bg-2:#131e3a;
+    --surface: rgba(17,26,51,.78); --surface-2: rgba(126,200,227,.12);
+    --primary:#7ec8e3; --primary-strong:#93d7f2; --primary-dim: rgba(126,200,227,.6);
+    --text:#e7eef7; --text-dim:#a9b8cd; --text-mute:#7c8ba6;
+    --line: rgba(126,200,227,.16); --line-soft: rgba(126,200,227,.10);
+    --danger:#ff8f8f;
+    --radius:14px; --radius-s:9px;
+    --shadow-1: 0 1px 2px rgba(0,0,0,.28), 0 8px 24px -12px rgba(0,0,0,.5);
+    --shadow-2: 0 3px 10px -2px rgba(0,0,0,.4), 0 18px 40px -18px rgba(0,0,0,.6);
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  html,body { height:100%; }
   body {
-    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
-    background: linear-gradient(180deg, #0b1020 0%, #101b33 100%);
-    color: #dbe4f0;
-    height: 100vh; display: flex; overflow: hidden;
+    font-family: "Segoe UI", "MiSans", "Microsoft YaHei", -apple-system, sans-serif;
+    font-size:15px; line-height:1.6; color:var(--text);
+    background: radial-gradient(1200px 800px at 78% -10%, rgba(126,200,227,.10), transparent 60%),
+                linear-gradient(180deg, var(--bg-0) 0%, var(--bg-1) 60%, var(--bg-2) 100%);
+    display:flex; overflow:hidden;
+    -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
   }
-  /* ── 侧栏：会话列表 ── */
-  #sidebar {
-    width: 260px; flex-shrink: 0; border-right: 1px solid rgba(126,200,227,.15);
-    background: rgba(10, 15, 30, .7); display: flex; flex-direction: column;
-  }
-  #sidebar header { padding: 16px; border-bottom: 1px solid rgba(126,200,227,.15); }
-  #sidebar header h1 { font-size: 16px; color: #7ec8e3; }
-  #sidebar header .sub { font-size: 11px; color: #8a9bb5; margin-top: 2px; }
-  #new-btn {
-    margin: 14px; background: transparent; color: #7ec8e3; border: 1px solid rgba(126,200,227,.4);
-    border-radius: 8px; padding: 9px; font-size: 13px; cursor: pointer; transition: .2s;
-  }
-  #new-btn:hover { background: rgba(126,200,227,.15); }
-  #threads { flex: 1; overflow-y: auto; padding: 0 10px 14px; }
-  .thread {
-    position: relative; padding: 10px 30px 10px 12px; border-radius: 9px; cursor: pointer; margin-bottom: 6px;
-    font-size: 13px; color: #b9c6d8; border: 1px solid transparent;
-  }
-  .thread:hover { background: rgba(126,200,227,.1); }
-  .thread.active { background: rgba(126,200,227,.18); border-color: rgba(126,200,227,.3); color: #e6f2fa; }
-  .thread .meta { font-size: 10px; color: #6f8299; margin-top: 3px; }
-  .thread > div:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .th-del {
-    position: absolute; top: 50%; right: 8px; transform: translateY(-50%);
-    background: transparent; color: #6f8299; border: none; font-size: 16px; cursor: pointer;
-    width: 20px; height: 20px; line-height: 1; border-radius: 50%; display: none;
-  }
-  .thread:hover .th-del { display: block; }
-  .th-del:hover { color: #ff8a8a; background: rgba(255,120,120,.12); }
+  ::selection { background: rgba(126,200,227,.28); color:#fff; }
+  #input { caret-color: var(--primary); }
 
-  /* ── 主区 ── */
-  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  /* side bar: conversation nav */
+  #sidebar {
+    width:264px; flex-shrink:0; display:flex; flex-direction:column;
+    background: linear-gradient(180deg, rgba(10,15,30,.9), rgba(10,15,30,.72));
+    border-right:1px solid var(--line-soft);
+  }
+  #sidebar header { padding:18px 18px 14px; border-bottom:1px solid var(--line-soft); }
+  #sidebar header h1 { font-size:17px; font-weight:700; letter-spacing:.01em; color:var(--primary-strong); }
+  #sidebar header .sub { font-size:11px; color:var(--text-mute); margin-top:3px; letter-spacing:.02em; }
+  #new-btn {
+    margin:14px 14px 8px; padding:10px 12px; cursor:pointer;
+    background:var(--surface-2); color:var(--primary);
+    border:1px solid var(--primary-dim); border-radius:var(--radius-s);
+    font-size:13.5px; font-weight:600; transition:background .16s, border-color .16s, transform .16s;
+  }
+  #new-btn:hover { background: rgba(126,200,227,.2); border-color: var(--primary); }
+  #new-btn:active { transform: translateY(1px); }
+  #threads { flex:1; overflow-y:auto; padding:6px 10px 16px; }
+  #threads:empty::after {
+    content:"还没有会话"; display:block; padding:34px 0; text-align:center;
+    color:var(--text-mute); font-size:12.5px; letter-spacing:.02em;
+  }
+  .thread {
+    position:relative; padding:10px 34px 10px 12px; cursor:pointer; margin-bottom:4px;
+    font-size:13.5px; color:var(--text-dim); border-radius:var(--radius-s);
+    border:1px solid transparent; transition:background .14s, border-color .14s;
+  }
+  .thread:hover { background: rgba(126,200,227,.09); }
+  .thread.active { background: linear-gradient(90deg, rgba(126,200,227,.18), rgba(126,200,227,.08)); border-color: rgba(126,200,227,.28); color:var(--text); }
+  .thread > div:first-child { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .thread .meta { font-size:10.5px; color:var(--text-mute); margin-top:3px; font-variant-numeric:tabular-nums; }
+  .th-del {
+    position:absolute; top:50%; right:7px; transform:translateY(-50%);
+    background:transparent; color:var(--text-mute); border:none; cursor:pointer;
+    width:22px; height:22px; line-height:1; border-radius:50%; font-size:15px; display:none;
+    transition:background .14s, color .14s;
+  }
+  .thread:hover .th-del { display:block; }
+  .th-del:hover { color:var(--danger); background: rgba(255,140,140,.14); }
+
+  /* main */
+  #main { flex:1; display:flex; flex-direction:column; min-width:0; }
   #main header {
-    padding: 14px 24px; border-bottom: 1px solid rgba(126,200,227,.15);
-    background: rgba(11,16,32,.6); display: flex; align-items: center; justify-content: space-between;
+    padding:14px 26px; border-bottom:1px solid var(--line-soft);
+    background: rgba(11,16,32,.55); display:flex; align-items:center; justify-content:space-between; gap:16px;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
   }
-  #main header h2 { font-size: 15px; color: #7ec8e3; font-weight: 500; }
-  #main header .tid { font-size: 11px; color: #6f8299; font-family: monospace; }
-  #chat { flex: 1; overflow-y: auto; padding: 24px; }
-  .msg { margin-bottom: 16px; display: flex; }
-  .msg.user { justify-content: flex-end; }
-  .msg.assistant { flex-direction: column; align-items: flex-start; }
+  #main header h2 { font-size:15px; font-weight:600; color:var(--primary-strong); letter-spacing:.01em; }
+  #main header .tid { font-size:11px; color:var(--text-mute); font-variant-numeric:tabular-nums; }
+
+  #chat { flex:1; overflow-y:auto; padding:26px; scroll-behavior:smooth; }
+  .msg { margin-bottom:18px; display:flex; }
+  .msg.user { justify-content:flex-end; }
+  .msg.assistant { flex-direction:column; align-items:flex-start; }
   .bubble {
-    max-width: 78%; padding: 12px 16px; border-radius: 14px; line-height: 1.65;
-    white-space: normal; word-break: break-word; font-size: 15px;
+    max-width: min(80%, 62ch); padding:12px 18px; border-radius:var(--radius); line-height:1.7;
+    white-space:normal; word-break:break-word; font-size:15px; box-shadow: var(--shadow-1);
   }
-  .user .bubble { background: rgba(126,200,227,.18); border: 1px solid rgba(126,200,227,.25); border-bottom-right-radius: 4px; }
-  .assistant .bubble { background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1); border-bottom-left-radius: 4px; }
-  .bubble a { color: #7ec8e3; }
-  /* ── 助手回答的 markdown 排版 ── */
-  .bubble p { margin: 6px 0; }
-  .bubble h1, .bubble h2, .bubble h3, .bubble h4, .bubble h5, .bubble h6 { color: #7ec8e3; margin: 12px 0 5px; line-height: 1.35; font-weight: 600; }
-  .bubble h1 { font-size: 17px; } .bubble h2 { font-size: 16px; }
-  .bubble h3, .bubble h4, .bubble h5, .bubble h6 { font-size: 15px; }
-  .bubble ul, .bubble ol { margin: 6px 0; padding-left: 22px; }
-  .bubble li { margin: 3px 0; }
-  .bubble code { background: rgba(126,200,227,.14); padding: 1px 6px; border-radius: 4px; font-family: Consolas, "Courier New", monospace; font-size: 13px; }
-  .bubble pre { background: rgba(0,0,0,.35); border: 1px solid rgba(126,200,227,.18); border-radius: 8px; padding: 10px 12px; overflow-x: auto; margin: 8px 0; }
-  .bubble pre code { background: none; padding: 0; white-space: pre-wrap; word-break: break-word; }
-  .bubble .codelang { display: block; color: #8a9bb5; font-size: 11px; margin-bottom: 6px; }
-  .bubble blockquote { border-left: 3px solid rgba(126,200,227,.45); margin: 6px 0; padding: 4px 12px; background: rgba(126,200,227,.07); color: #a7b6c9; border-radius: 0 6px 6px 0; }
-  .bubble hr { border: none; border-top: 1px dashed rgba(126,200,227,.3); margin: 12px 0; }
-  .bubble table { border-collapse: collapse; margin: 8px 0; font-size: 13.5px; }
-  .bubble th, .bubble td { border: 1px solid rgba(126,200,227,.25); padding: 5px 10px; text-align: left; }
-  .bubble th { background: rgba(126,200,227,.1); color: #dceafa; }
-  footer { padding: 14px 24px; border-top: 1px solid rgba(126,200,227,.15); background: rgba(11,16,32,.6); }
-  .input-row { display: flex; gap: 10px; align-items: flex-end; }
+  .user .bubble { background: linear-gradient(180deg, rgba(126,200,227,.20), rgba(126,200,227,.14)); border:1px solid rgba(126,200,227,.3); border-bottom-right-radius:5px; }
+  .assistant .bubble { background: rgba(20,30,55,.82); border:1px solid var(--line-soft); border-bottom-left-radius:5px; }
+  .bubble a { color:var(--primary); text-underline-offset:2px; }
+  .bubble p { margin:6px 0; }
+  .bubble h1, .bubble h2, .bubble h3, .bubble h4, .bubble h5, .bubble h6 { color:var(--primary-strong); margin:16px 0 6px; line-height:1.35; font-weight:650; }
+  .bubble h1 { font-size:19px; } .bubble h2 { font-size:17px; }
+  .bubble h3,.bubble h4,.bubble h5,.bubble h6 { font-size:15.5px; }
+  .bubble ul,.bubble ol { margin:6px 0; padding-left:24px; }
+  .bubble li { margin:3px 0; }
+  .bubble code { background: rgba(126,200,227,.12); padding:1px 6px; border-radius:5px; font-family:"JetBrains Mono",Consolas,"Courier New",monospace; font-size:13px; }
+  .bubble pre { background: rgba(0,0,0,.34); border:1px solid var(--line-soft); border-radius:10px; padding:12px 14px; overflow-x:auto; margin:10px 0; }
+  .bubble pre code { background:none; padding:0; white-space:pre-wrap; word-break:break-word; }
+  .bubble .codelang { display:block; color:var(--text-mute); font-size:11px; margin-bottom:6px; letter-spacing:.02em; }
+  .bubble blockquote { margin:8px 0; padding:8px 14px; background: rgba(126,200,227,.08); color:var(--text-dim); border-left:1px solid var(--primary-dim); border-radius:var(--radius-s); }
+  .bubble hr { border:none; border-top:1px dashed rgba(126,200,227,.3); margin:14px 0; }
+  .bubble table { border-collapse:collapse; margin:8px 0; font-size:13.5px; font-variant-numeric:tabular-nums; }
+  .bubble th,.bubble td { border:1px solid var(--line); padding:6px 12px; text-align:left; }
+  .bubble th { background: rgba(126,200,227,.1); color:var(--primary-strong); }
+
+  #logout-btn { margin-left:auto; }
+
+  footer { padding:14px 26px; border-top:1px solid var(--line-soft); background: rgba(11,16,32,.55); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); }
+  .input-row { display:flex; gap:10px; align-items:flex-end; }
   #input {
-    flex: 1; background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.12);
-    border-radius: 12px; padding: 12px 16px; color: #e6edf5; font-size: 15px;
-    resize: none; outline: none; max-height: 160px; font-family: inherit;
+    flex:1; background: rgba(255,255,255,.06); border:1px solid var(--line);
+    border-radius:12px; padding:12px 16px; color:var(--text); font-size:15px; font-family:inherit;
+    resize:none; outline:none; max-height:160px; transition:border-color .16s, background .16s;
   }
-  #input:focus { border-color: rgba(126,200,227,.5); }
-  #send { background: #7ec8e3; color: #0b1020; border: none; border-radius: 12px; padding: 12px 22px; font-size: 15px; font-weight: 600; cursor: pointer; transition: .2s; }
-  #send:disabled { opacity: .5; cursor: not-allowed; }
+  #input::placeholder { color:var(--text-mute); }
+  #input:focus { border-color: var(--primary-dim); background: rgba(255,255,255,.08); }
+  #send {
+    background: var(--primary); color:#0b1020; border:none; border-radius:12px;
+    padding:12px 22px; font-size:15px; font-weight:650; cursor:pointer; transition:background .16s, opacity .16s, transform .16s;
+  }
+  #send:hover { background: var(--primary-strong); }
+  #send:active { transform:translateY(1px); }
+  #send:disabled { opacity:.48; cursor:not-allowed; }
   .btn-util {
-    background: transparent; color: #7ec8e3; border: 1px solid rgba(126,200,227,.35);
-    border-radius: 12px; padding: 12px 14px; font-size: 14px; cursor: pointer; white-space: nowrap; transition: .2s;
+    background:transparent; color:var(--primary); border:1px solid var(--primary-dim);
+    border-radius:12px; padding:12px 14px; font-size:14px; cursor:pointer; white-space:nowrap; transition:background .16s, border-color .16s, color .16s;
   }
-  .btn-util:hover { background: rgba(126,200,227,.15); }
-  #stop-btn:hover { color: #ff8a8a; border-color: rgba(255,120,120,.45); }
-  .hint { margin-top: 6px; font-size: 11px; color: #8a9bb5; text-align: center; }
-  .thinking { color: #8a9bb5; font-style: italic; animation: breath 1.2s ease-in-out infinite; }
-  @keyframes breath { 0%,100% { opacity: 1; } 50% { opacity: .45; } }
-  .bubble.status { font-size: 13px; color: #a7b6c9; animation: breath 1.4s ease-in-out infinite; }
-  @media (max-width: 640px) { #sidebar { width: 72px; } #sidebar .txt { display: none; } }
+  .btn-util:hover { background: rgba(126,200,227,.16); }
+  #stop-btn:hover { color:var(--danger); border-color: rgba(255,143,143,.5); }
+  .hint { margin-top:7px; font-size:11px; color:var(--text-mute); text-align:center; letter-spacing:.02em; }
+  .thinking { color:var(--text-dim); font-style:italic; animation:breath 1.2s ease-in-out infinite; }
+  @keyframes breath { 0%,100%{opacity:1} 50%{opacity:.45} }
+  .bubble.status { font-size:13px; color:var(--text-dim); animation:breath 1.4s ease-in-out infinite; }
+
+  #login-overlay { position:fixed; inset:0; overflow:hidden; display:flex; align-items:center; justify-content:center; z-index:999;
+    background: linear-gradient(180deg, rgba(6,9,18,.98), rgba(8,12,24,.96)); }
+  #login-overlay.hidden { display:none; }
+  /* 星云光晕：提亮 + 多色层 + 中央微光，让四周有氛围不空 */
+  #login-overlay::before { content:""; position:absolute; inset:0; z-index:0; pointer-events:none;
+    background:
+      radial-gradient(900px 620px at 50% 42%, rgba(126,200,227,.10), transparent 62%),
+      radial-gradient(closest-side at 20% 28%, rgba(126,200,227,.30), transparent 66%),
+      radial-gradient(620px 520px at 82% 16%, rgba(156,120,246,.22), transparent 62%),
+      radial-gradient(560px 660px at 20% 86%, rgba(88,150,238,.20), transparent 62%),
+      radial-gradient(520px 520px at 90% 84%, rgba(80,190,210,.14), transparent 64%);
+    animation: loginDrift 30s ease-in-out infinite alternate; }
+  /* 细密星光：更亮更大颗 + 分两层平铺，闪烁有层次 */
+  #login-overlay::after { content:""; position:absolute; inset:0; z-index:0; pointer-events:none; opacity:.8;
+    background-image:
+      radial-gradient(1.8px 1.8px at 22px 34px, rgba(255,255,255,.98), transparent 52%),
+      radial-gradient(1.4px 1.4px at 128px 92px, rgba(255,255,255,.75), transparent 52%),
+      radial-gradient(2px 2px at 214px 46px, rgba(215,238,255,.95), transparent 52%),
+      radial-gradient(1.4px 1.4px at 84px 168px, rgba(255,255,255,.7), transparent 52%),
+      radial-gradient(1.8px 1.8px at 244px 210px, rgba(255,255,255,.9), transparent 52%),
+      radial-gradient(1.4px 1.4px at 46px 252px, rgba(255,255,255,.65), transparent 52%),
+      radial-gradient(2px 2px at 162px 262px, rgba(255,255,255,.95), transparent 52%),
+      radial-gradient(1.5px 1.5px at 288px 150px, rgba(255,255,255,.8), transparent 52%),
+      radial-gradient(1.3px 1.3px at 340px 240px, rgba(255,255,255,.6), transparent 52%);
+    background-size: 380px 380px;
+    animation: loginTwinkle 8s ease-in-out infinite; }
+  .login-card { position:relative; z-index:1; width:min(424px, 92vw); background: linear-gradient(180deg, rgba(19,28,54,.92), rgba(12,18,38,.95)); border:1px solid var(--line); border-radius:24px; padding:46px 44px; text-align:center;
+    box-shadow: 0 1px 2px rgba(0,0,0,.35), 0 0 0 1px rgba(126,200,227,.07), 0 0 70px -20px rgba(126,200,227,.45), var(--shadow-2);
+    animation: loginCardIn .5s cubic-bezier(.2,.8,.2,1) both; }
+  .login-card h1 { color:var(--primary-strong); font-size:27px; font-weight:700; letter-spacing:.01em; margin-bottom:6px; }
+  .login-card .sub { color:var(--text-mute); font-size:14px; margin-bottom:30px; letter-spacing:.02em; }
+  @keyframes loginDrift { from { transform:scale(1); } to { transform:scale(1.08); } }
+  @keyframes loginTwinkle { 0%,100% { opacity:.4; } 50% { opacity:.75; } }
+  @keyframes loginCardIn { from { opacity:0; transform:translateY(12px) scale(.98); } to { opacity:1; transform:none; } }
+  .login-card input { width:100%; background: rgba(255,255,255,.06); border:1px solid var(--line); border-radius:12px; padding:14px 16px; color:var(--text); font-size:15.5px; margin-bottom:13px; outline:none; transition:border-color .16s, background .16s; }
+  .login-card input::placeholder { color:var(--text-mute); }
+  .login-card input:focus { border-color:var(--primary-dim); background: rgba(255,255,255,.08); }
+  .login-actions { display:flex; gap:10px; margin-top:8px; }
+  .login-actions button { flex:1; padding:14px; border-radius:12px; border:none; font-size:15.5px; font-weight:650; cursor:pointer; transition:background .16s, border-color .16s; }
+  #login-btn { background:var(--primary); color:#0b1020; }
+  #login-btn:hover { background:var(--primary-strong); }
+  #register-btn { background:transparent; color:var(--primary); border:1px solid var(--primary-dim); }
+  #register-btn:hover { background: rgba(126,200,227,.16); }
+  .login-err { color:var(--danger); font-size:12.5px; min-height:17px; margin-top:10px; }
+
+  ::-webkit-scrollbar { width:10px; height:10px; }
+  ::-webkit-scrollbar-track { background:transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(126,200,227,.22); border-radius:20px; border:3px solid transparent; background-clip:content-box; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(126,200,227,.4); background-clip:content-box; }
+
+  :focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
+  #input:focus-visible, .login-card input:focus-visible { outline:none; }
+
+  @media (max-width:720px) {
+    #sidebar { width:200px; }
+    .bubble { max-width:88%; }
+    #main header, footer { padding-left:18px; padding-right:18px; }
+    #chat { padding:18px; }
+  }
+  @media (max-width:520px) {
+    #sidebar { width:76px; }
+    #sidebar .txt, #sidebar .sub { display:none; }
+    .bubble { max-width:92%; }
+    .btn-util { padding:12px 11px; }
+  }
 </style>
 </head>
 <body>
@@ -115,6 +217,7 @@
     <header>
       <h2>对话</h2>
       <div class="tid" id="tid-label"></div>
+      <button id="logout-btn" class="btn-util" style="display:none">退出</button>
     </header>
     <main id="chat"></main>
     <footer>
@@ -128,16 +231,31 @@
     </footer>
   </section>
 
+<div id="login-overlay">
+  <div class="login-card">
+    <h1>🔭 StarForge</h1>
+    <div class="sub">登录后开始太空研究</div>
+    <input id="login-email" type="email" placeholder="邮箱" autocomplete="username">
+    <input id="login-password" type="password" placeholder="密码" autocomplete="current-password">
+    <div class="login-err" id="login-err"></div>
+    <div class="login-actions">
+      <button id="login-btn">登录</button>
+      <button id="register-btn">注册</button>
+    </div>
+  </div>
+</div>
+
 <script>
   // ── 会话存储：localStorage 存所有会话消息；sessionStorage 存当前线程 id ──
-  const LS_KEY = "starforge_sessions";
+  let currentUserId = sessionStorage.getItem("starforge_user_id") || ""; // 当前登录用户 id，用于按用户隔离本地会话
+  function lsKey() { return "starforge_sessions_" + (currentUserId || "anon"); }
   const MAX_SESSION_MESSAGES = 50; // 单会话最多保留消息条数：防 localStorage 无限涨、页面渲染卡。
                                    // 只影响前端显示/存储；agent 上下文由后端 checkpoint+摘要管理，不受影响。
-  function loadSessions() { try { return JSON.parse(localStorage.getItem(LS_KEY)) || []; } catch { return []; } }
+  function loadSessions() { try { return JSON.parse(localStorage.getItem(lsKey())) || []; } catch { return []; } }
   function saveSessions(s) {
     // 统一在此截断：所有写入路径（追加/新助手占位/重试）都走这里，每个会话只留最近 N 条。
     for (const x of s) if (x.messages.length > MAX_SESSION_MESSAGES) x.messages = x.messages.slice(-MAX_SESSION_MESSAGES);
-    localStorage.setItem(LS_KEY, JSON.stringify(s));
+    localStorage.setItem(lsKey(), JSON.stringify(s));
   }
   let sessions = loadSessions();
   let curId = sessionStorage.getItem("starforge_thread") || (() => { const s = mkId(); sessionStorage.setItem("starforge_thread", s); return s; })();
@@ -159,11 +277,72 @@
   const tidLabel = document.getElementById("tid-label");
   let streaming = false, abortC = null, stopped = false; // 生成中状态 + 本次中止控制器
 
-  // API 鉴权：从页面 <meta> 读 token（后端启用 API_TOKEN 时注入），非空则带上 Authorization。
+  // ── 多用户登录：token 存 sessionStorage；无 token 显示登录遮罩，登录/注册成功后放行 ──
+  const TOKEN_KEY = "starforge_token";
+  function setToken(t) { if (t) sessionStorage.setItem(TOKEN_KEY, t); else sessionStorage.removeItem(TOKEN_KEY); }
+  function getToken() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
+  function showLogin() { document.getElementById("login-overlay").classList.remove("hidden"); }
+  function hideLogin() { document.getElementById("login-overlay").classList.add("hidden"); }
+
+  async function doAuth(url, body, isForm) {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: isForm ? {"Content-Type":"application/x-www-form-urlencoded"} : {"Content-Type":"application/json"},
+      body: isForm ? new URLSearchParams(body).toString() : JSON.stringify(body),
+    });
+    const data = await resp.json().catch(()=>({}));
+    if (!resp.ok) throw new Error(data.detail || data.message || ("请求失败 " + resp.status));
+    return data;
+  }
+
+  function bindLogin() {
+    const email = document.getElementById("login-email"), pw = document.getElementById("login-password");
+    const err = document.getElementById("login-err");
+    async function handleLogin(e) {
+      e.preventDefault(); err.textContent = "";
+      try {
+        const d = await doAuth("/auth/jwt/login", {username: email.value.trim(), password: pw.value}, true);
+        setToken(d.access_token);
+        // 拿当前用户 id 作为本地会话的分隔 key；取不到就不缓存 key，视为登录失败，避免落入 anon 混用。
+        const me = await fetch("/users/me", {headers: authHeaders()}).then(r => r.json());
+        if (!me.id) throw new Error("无法获取用户信息");
+        currentUserId = me.id; sessionStorage.setItem("starforge_user_id", currentUserId);
+        reloadSessions();
+      } catch(ex) {
+        setToken(""); sessionStorage.removeItem("starforge_user_id"); currentUserId = "";  // 失败回退，避免半登录卡死
+        err.textContent = ex.message;
+      }
+    }
+    async function handleRegister(e) {
+      e.preventDefault(); err.textContent = "";
+      try {
+        await doAuth("/auth/register", {email: email.value.trim(), password: pw.value}, false);
+        err.textContent = "注册成功，请直接登录";
+      } catch(ex) { err.textContent = ex.message; }
+    }
+    document.getElementById("login-btn").onclick = handleLogin;
+    document.getElementById("register-btn").onclick = handleRegister;
+  }
+
+  // 登录/登出后强制整页重载：sessions/curId 等在页面加载时初始化一次，纯 JS 重载清不干净
+  // 旧用户状态（旧 DOM、旧 user 标记）。整页 reload 让页面按当前用户重新初始化，彻底隔离。
+  function reloadSessions() {
+    location.reload();
+  }
+
+  function renderLoginState() {
+    const logout = document.getElementById("logout-btn");
+    if (!getToken()) { showLogin(); if (logout) logout.style.display = "none"; return; }
+    hideLogin(); if (logout) logout.style.display = "";
+  }
+
+  // API 鉴权：优先带登录 token；无则退回页面 <meta> 的 API_TOKEN（兼容）。
   function authHeaders(extra) {
-    const m = document.querySelector('meta[name="api-token"]');
-    const token = (m && m.content) ? m.content : "";
-    return Object.assign({}, extra || {}, token ? {Authorization: "Bearer " + token} : {});
+    const h = Object.assign({}, extra || {});
+    const tok = getToken();
+    if (tok) h.Authorization = "Bearer " + tok;
+    else { const m = document.querySelector('meta[name="api-token"]'); if (m && m.content) h.Authorization = "Bearer " + m.content; }
+    return h;
   }
 
   function escapeHtml(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -438,6 +617,16 @@
   retryBtn.addEventListener("click", retry);
   document.getElementById("new-btn").addEventListener("click", newSession);
 
+  document.getElementById("logout-btn").addEventListener("click", () => {
+      setToken(""); sessionStorage.removeItem("starforge_user_id"); currentUserId = "";
+      reloadSessions();
+    });
+  bindLogin();
+  const loginEmail = document.getElementById("login-email");
+  loginEmail.addEventListener("keydown", e => { if (e.key === "Enter") document.getElementById("login-btn").click(); });
+  document.getElementById("login-password").addEventListener("keydown", e => { if (e.key === "Enter") document.getElementById("login-btn").click(); });
+
+  renderLoginState();
   curSession(); renderThreads(); renderChat(); refreshActions();
 </script>
 </body>

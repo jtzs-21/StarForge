@@ -1,11 +1,11 @@
 import json
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 
+from starforge.auth import current_active_user
 from starforge.schemas.ask import AskRequest, AskResponse
 from starforge.multiagent import build_multiagent, stream_answer, delete_thread
-from starforge.memory import USER_ID
 
 router = APIRouter(prefix="/api/ask", tags=["ask"])
 _multiagent = None
@@ -19,16 +19,21 @@ async def _get_multiagent():
     return _multiagent
 
 
+def _scoped_thread(user_id: str, thread_id: str) -> str:
+    """线程 id 加用户前缀：隔离不同用户的会话（防互相读/删）。thread_id 来自前端 sessionStorage。"""
+    return f"{user_id}:{thread_id}"
+
+
 @router.post("", response_model=AskResponse)
-async def ask(req: AskRequest):
+async def ask(req: AskRequest, user=Depends(current_active_user)):
     """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
     result = await (await _get_multiagent()).ainvoke(
-        {"request": req.request, "retry_count": 0},
+        {"request": req.request, "retry_count": 0, "user_id": str(user.id)},
         config={
-            "configurable": {"thread_id": req.thread_id},
+            "configurable": {"thread_id": _scoped_thread(str(user.id), req.thread_id)},
             "metadata": {
                 "thread_id": req.thread_id,
-                "user_id": USER_ID,
+                "user_id": str(user.id),
                 "request": req.request[:200],
             },
         },
@@ -41,11 +46,13 @@ async def ask(req: AskRequest):
 
 
 @router.post("/stream")
-async def ask_stream(req: AskRequest):
+async def ask_stream(req: AskRequest, user=Depends(current_active_user)):
     """SSE 流式：按 thread_id 挂上下文，逐字推送 agent 回答（HTML 前端用）。"""
+    scoped = _scoped_thread(str(user.id), req.thread_id)
+
     async def gen():
         try:
-            async for ev in stream_answer(req.request, thread_id=req.thread_id):
+            async for ev in stream_answer(req.request, thread_id=scoped):
                 # stream_answer 已产出结构化事件 {status|delta}，原样透传给前端
                 yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
         except Exception as exc:
@@ -55,7 +62,9 @@ async def ask_stream(req: AskRequest):
 
 
 @router.delete("/threads/{thread_id}")
-async def delete_session(thread_id: str):
-    """删除某会话：清掉 Redis checkpoint（前端删除会话时调用）。"""
-    ok = await delete_thread(thread_id)
-    return {"ok": ok, "thread_id": thread_id}
+async def delete_session(thread_id: str, user=Depends(current_active_user)):
+    """删除某会话：清掉 Redis checkpoint（前端删除会话时调用）。只删当前用户的。"""
+    scoped = _scoped_thread(str(user.id), thread_id)
+    ok = await delete_thread(scoped)
+    return {"ok": ok, "thread_id": thread_id, "user_id": str(user.id)}
+

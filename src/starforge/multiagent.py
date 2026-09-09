@@ -39,11 +39,12 @@ from starforge.agents import (
     science_teacher_agent_memory,
 )
 from starforge.cache import qa_get, qa_set, semantic_get
-from starforge.memory import USER_ID, load_profiles, save_profile, search_research
+from starforge.memory import load_profiles, save_profile, search_research
 
 
 class AgentState(BaseModel):
     request: str = ""
+    user_id: str = "starforge"  # 当前登录用户（多用户隔离；默认兼容单用户）
     next: str = ""  # supervisor 路由结果：research/teach/person/observe/data/chat/refuse
     answer: str = ""
     review_pass: bool = False
@@ -83,7 +84,7 @@ def _history_text(state: AgentState) -> str:
 def researcher_node(state: AgentState) -> dict:
     """研究员专家：引用 load_memory 注入的记忆，再研究。"""
     history = "\n".join(state.conversation)
-    profiles = load_profiles()
+    profiles = load_profiles(state.user_id)
     profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
     memory_text = state.memory_text or "（无相关记忆）"
 
@@ -229,7 +230,7 @@ def refuse_node(state: AgentState) -> dict:
 
 def chatbot_node(state: AgentState) -> dict:
     llm = _build_llm()
-    profiles = load_profiles()
+    profiles = load_profiles(state.user_id)
     profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
     sys = (
         "你是友好的太空闲聊助手。请轻松地回答。\n"
@@ -377,7 +378,7 @@ def profile_updater_node(state: AgentState) -> dict:
         return {}
     for p in state.profiles:
         if isinstance(p, dict) and p.get("key") and p.get("value"):
-            save_profile(p["key"], p["value"])
+            save_profile(p["key"], p["value"], user_id=state.user_id)
     return {}
 
 
@@ -431,7 +432,7 @@ def load_memory_node(state: AgentState) -> dict:
     request = state.request
     # ① L1：Redis 问答缓存（跨会话高频问题直接命中，省 Milvus）
     #存的是从milvus提取的结果
-    cached = qa_get(USER_ID, request)
+    cached = qa_get(state.user_id, request)
     if cached:
         memory_text = cached.get("memory_text", "")
         old_memory = cached.get("old_memory", "")
@@ -443,10 +444,10 @@ def load_memory_node(state: AgentState) -> dict:
         #    区分干净；高置信判定 memory_high 用 semantic_score ≥0.7 把关）
         #先检查问题中是否包含“过去时间”关键词，决定是否包含旧记忆
         _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
-        memories = search_research(request, include_old=_asks_old, min_score=0.75)
+        memories = search_research(request, include_old=_asks_old, min_score=0.75, user_id=state.user_id)
         #若第一次检索无结果，但问题包含“回忆”类关键词，则强制 include_old=True 再次检索（放宽时间范围）
         if not memories and any(w in request for w in ("问过", "记得", "回忆", "以前", "之前", "有没", "是否")):
-            memories = search_research(request, min_score=0.75, include_old=True)
+            memories = search_research(request, min_score=0.75, include_old=True, user_id=state.user_id)
         memory_text = "\n".join(f"- {m['entity'].get('text', '')}" for m in memories) if memories else ""
         #取第一条记忆的 entity 字典，提取 text 和 topic，并用记忆数量作为命中次数。
         old = memories[0]["entity"] if memories else {}
@@ -464,7 +465,7 @@ def load_memory_node(state: AgentState) -> dict:
     if not cached and memory_hits:  # L2 命中时写回 L1（含搜索结果，下次直接命中）
         # 收集片段涉及的主题（跨主题召回也全记录），供 save_research 后按主题失效
         topics = list({m["entity"].get("topic", "") for m in memories if m["entity"].get("topic")})
-        qa_set(USER_ID, request, memory_text, old_memory, old_topic, topics)
+        qa_set(state.user_id, request, memory_text, old_memory, old_topic, topics)
     # 高置信命中：semantic_score ≥ 0.7 → 用记忆回答版 agent（禁用搜索工具），免联网
     # 时效性问题（问最新/今年/最近等）即使命中记忆也强制走搜索版——记忆可能过时，需联网
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
@@ -677,12 +678,14 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # LangGraph 的执行运行时（Runtime） 会自动检测并穿透这个内部的 ainvoke 调用，将其内部产生的流式消息（LLM Token、工具调用等）实时透传出来，
     # 并为它们打上 ('researcher:<run_id>', ...) 这样的路径标签。
     graph = graph or await build_multiagent()
+    # thread_id 形如 "{user_id}:{session}"，从它解出当前用户供 LangSmith metadata + 记忆检索用
+    user_id = thread_id.split(":", 1)[0] if ":" in thread_id else settings.user_id
     # metadata 注入 LangSmith trace，便于在后台区分是哪个 web 会话/用户的哪次请求
     config = {
         "configurable": {"thread_id": thread_id},
         "metadata": {
             "thread_id": thread_id,
-            "user_id": USER_ID,
+            "user_id": user_id,
             "request": request[:200],
         },
     }
@@ -691,7 +694,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 让前端不至于以为卡住。后续由工具调用/正文事件细化。
     yield {"status": "正在分析你的问题…"}
     async for event in graph.astream(
-        {"request": request, "retry_count": 0},
+        {"request": request, "retry_count": 0, "user_id": user_id},
         config=config,
         stream_mode="messages",
         subgraphs=True,

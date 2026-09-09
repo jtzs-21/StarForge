@@ -94,7 +94,7 @@ def _milvus_client() -> MilvusClient:
 # L2 长期记忆（Mem0 + Milvus）
 # ============================================================
 
-def save_research(topic: str, content: str | list[str], sources: list[str] | None = None, infer: bool = True) -> None:
+def save_research(topic: str, content: str | list[str], sources: list[str] | None = None, infer: bool = True, user_id: str = USER_ID) -> None:
     """
     存研究结论（L2 场景块）。infer=True 时 Mem0 内部会自动提取事实（L1）。
 
@@ -109,7 +109,7 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
             try:
                 result = mem.add(
                     text,
-                    user_id=USER_ID,
+                    user_id=user_id,
                     metadata={"topic": topic, "sources": sources or []},
                     infer=infer,
                 )  # infer=True 默认：LLM 提取原子事实（L1）
@@ -118,7 +118,7 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
                 if not (result or {}).get("results"):
                     mem.add(
                         text,
-                        user_id=USER_ID,
+                        user_id=user_id,
                         metadata={"topic": topic, "sources": sources or []},
                         infer=False,
                     )
@@ -156,6 +156,7 @@ def search_research(
     limit: int = 5,
     include_old: bool = False,
     min_score: float = 0.75,
+    user_id: str = USER_ID,
 ) -> list[dict]:
     """按语义相似度（semantic_score）返回相关记忆。
 
@@ -181,7 +182,7 @@ def search_research(
     # 多取一些候选，供衰减后重排；explain=True 拿 semantic_score（语义分数）
     for attempt in range(3):  # 网络抖动重试（连接 embedding/向量库偶发失败）
         try:
-            hits = mem.search(query, limit=max(limit * 3, 10), filters={"user_id": USER_ID}, explain=True)
+            hits = mem.search(query, limit=max(limit * 3, 10), filters={"user_id": user_id}, explain=True)
             results = hits.get("results", []) if isinstance(hits, dict) else hits
             break
         except Exception as exc:
@@ -273,29 +274,37 @@ def _get_profile_db() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH))
     conn.execute("""
         CREATE TABLE IF NOT EXISTS user_profile (
-            key TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            key TEXT NOT NULL,
             value TEXT,
-            updated_at REAL
+            updated_at REAL,
+            PRIMARY KEY (user_id, key)
         )
     """)
+    # 兼容早期单用户表（无 user_id 列）：补列
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(user_profile)").fetchall()]
+    if "user_id" not in cols:
+        conn.execute("ALTER TABLE user_profile ADD COLUMN user_id TEXT DEFAULT 'starforge'")
     return conn
 
 
-def save_profile(key: str, value: str) -> None:
+def save_profile(key: str, value: str, user_id: str = USER_ID) -> None:
     """存一条用户画像（如家乡/兴趣）。"""
     conn = _get_profile_db()
     conn.execute(
-        "REPLACE INTO user_profile (key, value, updated_at) VALUES (?, ?, ?)",
-        (key, value, time.time()),
+        "REPLACE INTO user_profile (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+        (user_id, key, value, time.time()),
     )
     conn.commit()
     conn.close()
 
 
-def load_profiles() -> list[dict]:
+def load_profiles(user_id: str = USER_ID) -> list[dict]:
     """返回全部用户画像，如 [{"key": "家乡", "value": "武汉"}, ...]。"""
     conn = _get_profile_db()
-    rows = conn.execute("SELECT key, value FROM user_profile").fetchall()
+    rows = conn.execute(
+        "SELECT key, value FROM user_profile WHERE user_id = ?", (user_id,)
+    ).fetchall()
     conn.close()
     return [{"key": r[0], "value": r[1]} for r in rows]
 

@@ -32,6 +32,31 @@ class Settings(BaseSettings):
     judge_api_key: str = ""
     judge_base_url: str = "https://api.xiaomimimo.com/v1"
     judge_model: str = "mimo-v2.5"
+    # 单用户身份（记忆/画像/会话归属）。想换成别的身份改这里即可，不必动代码。
+    user_id: str = "starforge"
+    # API 鉴权 token：留空=不启用鉴权（本地裸跑）；非空=除 /health 外的请求需带
+    # Authorization: Bearer <token>。公网/演示暴露时务必设置。
+    api_token: str = ""
+    # CORS 允许来源，逗号分隔；"*"=全放行（本地/演示默认）。
+    cors_origins: str = "*"
+    # 网页抓取超时（秒）。之前多源 403/timeout 让 eval 每题拖 15s+，默认收紧到 10。
+    fetch_timeout: float = 10.0
+
+    def validate_web(self) -> list[str]:
+        """Web 启动前的配置自检：核心必填缺失直接报错；可选能力缺失返回 warning 文案。
+
+        只在启动 Web（uvicorn）时调用——测评 mock / CLI import 不触发，避免误伤。
+        """
+        if not self.deepseek_api_key:
+            raise RuntimeError(
+                "缺少 DEEPSEEK_API_KEY：请在 .env 配置 DeepSeek 密钥后启动（.env.example 有模板）。"
+            )
+        warnings = []
+        if not (self.tavily_api_key or self.firecrawl_api_key or self.bocha_api_key):
+            warnings.append("未配置搜索密钥（TAVILY/FIRECRAWL/BOCHA 均空）——联网搜索不可用，仅记忆/本地工具可回答。")
+        if not self.embedding_api_key:
+            warnings.append("未配置 EMBEDDING_API_KEY——长期记忆的向量写入/检索不可用（问答会走联网兜底）。")
+        return warnings
 
 
 settings = Settings()

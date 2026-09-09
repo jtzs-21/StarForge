@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="api-token" content="__API_TOKEN__">
 <title>StarForge 太空研究 Agent</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -152,6 +153,13 @@
   const tidLabel = document.getElementById("tid-label");
   let streaming = false, abortC = null, stopped = false; // 生成中状态 + 本次中止控制器
 
+  // API 鉴权：从页面 <meta> 读 token（后端启用 API_TOKEN 时注入），非空则带上 Authorization。
+  function authHeaders(extra) {
+    const m = document.querySelector('meta[name="api-token"]');
+    const token = (m && m.content) ? m.content : "";
+    return Object.assign({}, extra || {}, token ? {Authorization: "Bearer " + token} : {});
+  }
+
   function escapeHtml(s) { return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
   // ── 极简 Markdown 渲染：先整体转义再套结构，仅放行 http/https 链接，杜绝 XSS；不依赖外部库 ──
@@ -278,7 +286,7 @@
     if (!confirm("删除这个会话？")) return;
     sessions = sessions.filter(x => x.id !== id);
     saveSessions(sessions);
-    try { await fetch("/api/ask/threads/" + encodeURIComponent(id), { method: "DELETE" }); } catch {}
+    try { await fetch("/api/ask/threads/" + encodeURIComponent(id), { method: "DELETE", headers: authHeaders() }); } catch {}
     if (id === curId) { curId = sessions[0]?.id || mkId(); sessionStorage.setItem("starforge_thread", curId); curSession(); }
     renderThreads(); renderChat();
   }
@@ -352,7 +360,7 @@
     abortC = new AbortController();
     try {
       const resp = await fetch("/api/ask/stream", {
-        method: "POST", headers: {"Content-Type": "application/json"},
+        method: "POST", headers: authHeaders({"Content-Type": "application/json"}),
         body: JSON.stringify({request: text, thread_id: curId}),
         signal: abortC.signal,
       });

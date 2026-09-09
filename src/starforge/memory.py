@@ -35,7 +35,8 @@ DB_PATH = Path(__file__).parent.parent.parent / "starforge_memory.db"
 
 # Mem0 collection 名
 COLLECTION = "starforge_memory"
-USER_ID = "starforge"
+# 单用户身份：从配置读（settings.user_id，默认 starforge），改 .env USER_ID 即可换身份
+USER_ID = settings.user_id
 
 _mem: Memory | None = None
 

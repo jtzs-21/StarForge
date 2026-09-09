@@ -8,6 +8,7 @@
 """
 
 import logging
+import logging.handlers
 import os
 import time
 from pathlib import Path
@@ -19,6 +20,9 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 logger = logging.getLogger("starforge")
+# 不冒泡到 root：否则同一条日志会被自己 handler 打一遍、又被 eval 里 logging.basicConfig
+# 配的 root handler 冒泡再打一遍（终端两遍、格式还不一样）。关传播后只走自身 handler。
+logger.propagate = False
 
 # 测评录制侧信道：默认 None（不录制，生产零开销）。测评时设为一个 list，
 # tool_monitor 每次调用工具时追加 (tool_name, args, elapsed)。
@@ -38,10 +42,16 @@ if not logger.handlers:  # 只配置一次，避免重复 handler
     console = logging.StreamHandler()  # 控制台（启动服务的终端）
     console.setFormatter(fmt)
     logger.addHandler(console)
-    try:  # 日志文件（项目根/logs/starforge.log），便于回溯
+    try:  # 日志文件（项目根/logs/starforge.log），便于回溯。
+        # 轮转：单文件到 5MB 自动滚动为 .1/.2/...（保留 5 份），防无限增长。
         log_dir = Path(__file__).resolve().parent.parent.parent.parent / "logs"
         os.makedirs(log_dir, exist_ok=True)
-        fh = logging.FileHandler(log_dir / "starforge.log", encoding="utf-8")
+        fh = logging.handlers.RotatingFileHandler(
+            log_dir / "starforge.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        )
         fh.setFormatter(fmt)
         logger.addHandler(fh)
     except OSError:

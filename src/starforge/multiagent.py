@@ -47,8 +47,10 @@ class AgentState(BaseModel):
     user_id: str = "starforge"  # 当前登录用户（多用户隔离；默认兼容单用户）
     next: str = ""  # supervisor 路由结果：research/teach/person/observe/data/chat/refuse
     answer: str = ""
-    review_pass: bool = False
-    retry_count: int = 0
+    review_pass: bool = False  # 评审是否通过（仅记录，不再驱动打回）
+    # 评审意见单独存，不并进 answer：memory_postprocess 与 eval judge 都读 answer，
+    # 混入评审语会污染长期记忆、并干扰评分。展示时才拼接（format_review）。
+    review_comment: str = ""
     memory_hits: int = 0  # 是否命中缓存
     save_type: str = "skip"  # 记忆后处理结果：skip/new/update
     profiles: list[dict] = Field(default_factory=list)
@@ -252,25 +254,60 @@ def chatbot_node(state: AgentState) -> dict:
 
 # ========== 评审专家 ==========
 
+# 评审标准按路由区分：研究报告要求依据来源，科普故事要求通俗性，
+# 名人传记要求史实准确——用同一套标准会给出跑偏的建议。
+_REVIEW_CRITERIA = {
+    "research": "你是评审专家。检查研究回答：内容是否充分、是否有依据和来源。",
+    "teach": "你是评审专家。检查科普讲解：是否准确、是否通俗易懂、比喻是否恰当（不得为生动而失真）。",
+    "person": "你是评审专家。检查人物介绍：生平与成就的史实是否准确、年代与代表作是否有误、有无过度演绎。",
+}
+
+
 def reviewer_node(state: AgentState) -> dict:
+    """评审专家：只出建议，不打回。服务于 research/teach/person 三条路由。
+
+    原先评审不通过会打回研究员重跑，但重跑有两项代价：
+    1. 研究员会重新联网（20~30s），用户等待翻倍；
+    2. stream_mode="messages" 流的是每次 LLM 调用的 token，被否决那一轮的正文
+       已发出、收不回，前端会把多轮回答串进同一气泡（框架也无法按 node/tag
+       区分同名节点的重跑）。详见 [[review-advisory-only]]。
+    故评审降级为建议：结果记入日志 + 未通过时附在回答末尾，回答照常沉淀记忆。
+    """
     llm = _build_llm()
     prompt = (
-        "你是评审专家。检查研究回答：内容是否充分、是否有依据和来源。\n"
-        f"回答：{state.answer}\n"
-        '只输出 JSON：{"pass": true 或 false, "comment": "简短评审意见"}'
+        _REVIEW_CRITERIA.get(state.next, _REVIEW_CRITERIA["research"])
+        + f"\n回答：{state.answer}\n"
+        "comment 会直接展示给用户（附在回答末尾的「评审建议」一栏），"
+        "故须写成面向用户的建议口吻：指出可补强之处即可，不要评价用户、不要提'重做/打回'。\n"
+        '只输出 JSON：{"pass": true 或 false, "comment": "一句中文建议（≤50字）"}'
     )
     resp = llm.invoke(prompt)
     data = json.loads(_extract_json(resp.content))
-    return {
-        "review_pass": data["pass"],
-        "retry_count": state.retry_count + 1,
-    }
+    passed = data["pass"]
+    comment = str(data.get("comment", "")).strip()
+    logger.info("[review] %s 判定 %s | %s", state.next or "?",
+                "通过" if passed else "未通过（仅建议，不重做）", comment[:80])
+    return {"review_pass": passed, "review_comment": comment}
 
 
-def route_after_review(state: AgentState) -> str:
-    if not state.review_pass and state.retry_count < 3:
-        return "researcher"
-    return "memory_postprocess"
+def review_suffix(comment: str, passed: bool) -> str:
+    """评审建议的展示后缀，空字符串表示不附加。
+
+    仅评审「未通过」时附加：通过意味着回答无待改进之处，展示评语只会增加噪音。
+    """
+    comment = (comment or "").strip()
+    if passed or not comment:
+        return ""
+    return "\n\n---\n\n**评审建议**：" + comment.strip()
+
+
+def format_review(answer: str, comment: str, passed: bool = False) -> str:
+    """把评审建议附到回答末尾。
+
+    必须只在输出层拼接，不得写回 state.answer——memory_postprocess 与 eval judge
+    都从 answer 取内容，混入评审语会污染长期记忆并干扰评分。
+    """
+    return answer + review_suffix(comment, passed)
 
 
 def route_after_researcher(state: AgentState) -> str:
@@ -600,13 +637,10 @@ def _build_graph() -> StateGraph:
         route_after_researcher,
         {"reviewer": "reviewer", "memory_postprocess": "memory_postprocess"},
     )
-    graph.add_conditional_edges(
-        "reviewer",
-        route_after_review,
-        {"researcher": "researcher", "memory_postprocess": "memory_postprocess", END: END}
-    )
-    graph.add_edge("science_teacher", "memory_postprocess")
-    graph.add_edge("celebrity", "memory_postprocess")
+    graph.add_edge("reviewer", "memory_postprocess")  # 评审只出建议，不再打回
+    # 科普/名人传记同样过评审（建议会附在回答末尾）
+    graph.add_edge("science_teacher", "reviewer")
+    graph.add_edge("celebrity", "reviewer")
     graph.add_edge("observer", "memory_postprocess")
     graph.add_edge("data_researcher", "memory_postprocess")
     graph.add_edge("chatbot", "memory_postprocess")
@@ -694,7 +728,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 让前端不至于以为卡住。后续由工具调用/正文事件细化。
     yield {"status": "正在分析你的问题…"}
     async for event in graph.astream(
-        {"request": request, "retry_count": 0, "user_id": user_id},
+        # 重置评审字段：状态按 thread 持久化，不清则上一轮的 review_comment 会残留，
+        # 被错误地拼到本轮（如闲聊）的回答末尾
+        {"request": request, "user_id": user_id, "review_pass": False, "review_comment": ""},
         config=config,
         stream_mode="messages",
         subgraphs=True,
@@ -740,3 +776,15 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     yield {"delta": c}
         except Exception:
             continue  # 单条事件异常不影响整体
+    # 评审在研究之后才跑，故评审建议无法边流边拼——流结束后从图状态读取，单独追加。
+    # 仅未通过时附加；其余路由（chat/teach/...）不经 reviewer，字段已重置为空。
+    # 必须用 aget_state：生产图挂 AsyncRedisSaver，同步 get_state 会抛
+    # InvalidStateError（只允许从其他线程同步调用），评语会被静默丢弃。
+    try:
+        _final = (await graph.aget_state(config)).values or {}
+    except Exception as exc:
+        logger.warning("读取评审结果失败（评语将不展示）: %s", exc)
+        _final = {}
+    _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
+    if _tail:
+        yield {"delta": _tail}

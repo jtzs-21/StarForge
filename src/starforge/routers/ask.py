@@ -5,7 +5,7 @@ from fastapi.responses import StreamingResponse
 
 from starforge.auth import current_active_user
 from starforge.schemas.ask import AskRequest, AskResponse
-from starforge.multiagent import build_multiagent, stream_answer, delete_thread
+from starforge.multiagent import build_multiagent, stream_answer, delete_thread, format_review
 
 router = APIRouter(prefix="/api/ask", tags=["ask"])
 _multiagent = None
@@ -28,7 +28,9 @@ def _scoped_thread(user_id: str, thread_id: str) -> str:
 async def ask(req: AskRequest, user=Depends(current_active_user)):
     """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
     result = await (await _get_multiagent()).ainvoke(
-        {"request": req.request, "retry_count": 0, "user_id": str(user.id)},
+        # 重置评审字段，避免上一轮遗留的评语被拼到本轮回答（状态按 thread 持久化）
+        {"request": req.request, "user_id": str(user.id),
+         "review_pass": False, "review_comment": ""},
         config={
             "configurable": {"thread_id": _scoped_thread(str(user.id), req.thread_id)},
             "metadata": {
@@ -40,7 +42,12 @@ async def ask(req: AskRequest, user=Depends(current_active_user)):
     )
     return AskResponse(
         route=result["next"],
-        answer=result["answer"],
+        # 必须传 review_pass：漏传走默认值 False，会把「通过」那轮的评语也拼上
+        answer=format_review(
+            result["answer"],
+            result.get("review_comment", ""),
+            bool(result.get("review_pass")),
+        ),
         memory_hits=result.get("memory_hits", 0),
     )
 

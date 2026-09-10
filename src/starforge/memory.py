@@ -15,6 +15,7 @@
 import logging
 import os
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,41 +40,48 @@ COLLECTION = "starforge_memory"
 USER_ID = settings.user_id
 
 _mem: Memory | None = None
+# 懒加载需加锁：LangGraph 的同步节点跑在工作线程（已实测），后台记忆线程又是另一个线程。
+# 无锁时两个线程可同时通过 _mem is None，各建一个 Memory 实例——后续 flush/写入路径可能
+# 分裂到不同实例，导致落盘保证失效。
+_mem_lock = threading.Lock()
 
 
 def _get_memory() -> Memory:
-    """懒加载 Mem0（连接 Milvus + 阿里云 embedding + DeepSeek 提取）。"""
+    """懒加载 Mem0（连接 Milvus + 阿里云 embedding + DeepSeek 提取）。线程安全。"""
     global _mem
-    if _mem is None:
-        _mem = Memory.from_config({
-            "llm": {
-                "provider": "openai",
-                "config": {
-                    "model": settings.deepseek_model,
-                    "api_key": settings.deepseek_api_key,
-                    "openai_base_url": settings.deepseek_base_url,
+    if _mem is not None:      # 快路径：已初始化则不加锁
+        return _mem
+    with _mem_lock:
+        if _mem is None:      # 双检：等锁期间可能已被其他线程建好
+            _mem = Memory.from_config({
+                "llm": {
+                    "provider": "openai",
+                    "config": {
+                        "model": settings.deepseek_model,
+                        "api_key": settings.deepseek_api_key,
+                        "openai_base_url": settings.deepseek_base_url,
+                    },
                 },
-            },
-            "embedder": {
-                "provider": "openai",
-                "config": {
-                    "model": settings.embedding_model,
-                    "api_key": settings.embedding_api_key,
-                    "openai_base_url": settings.embedding_base_url,
-                    "embedding_dims": 1024,
+                "embedder": {
+                    "provider": "openai",
+                    "config": {
+                        "model": settings.embedding_model,
+                        "api_key": settings.embedding_api_key,
+                        "openai_base_url": settings.embedding_base_url,
+                        "embedding_dims": 1024,
+                    },
                 },
-            },
-            "vector_store": {
-                "provider": "milvus",
-                "config": {
-                    "url": settings.milvus_uri,
-                    "token": "",
-                    "collection_name": COLLECTION,
-                    "embedding_model_dims": 1024,
-                    "metric_type": "COSINE",
+                "vector_store": {
+                    "provider": "milvus",
+                    "config": {
+                        "url": settings.milvus_uri,
+                        "token": "",
+                        "collection_name": COLLECTION,
+                        "embedding_model_dims": 1024,
+                        "metric_type": "COSINE",
+                    },
                 },
-            },
-        })
+            })
     return _mem
 
 

@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import math
+import threading
 
 import redis
 from openai import OpenAI
@@ -20,20 +21,26 @@ from starforge.config import settings
 logger = logging.getLogger(__name__)
 
 _r = None  # None=未初始化，False=不可用，Redis=可用
+# 懒加载需加锁：LangGraph 同步节点跑在工作线程，后台记忆线程是另一个线程，
+# 无锁时可能各自建连接（多连接并非致命，但会重复握手、且 _r=False 的降级判断会互相覆盖）
+_r_lock = threading.Lock()
 
 
 def _get_redis():
     global _r
-    if _r is None:
-        try:
-            client = redis.Redis.from_url(
-                settings.redis_url, socket_timeout=1, decode_responses=True
-            )
-            client.ping()
-            _r = client
-        except Exception as exc:
-            logger.warning("Redis 不可用，缓存降级：%s", exc)
-            _r = False
+    if _r is not None:        # 快路径
+        return _r if _r else None
+    with _r_lock:
+        if _r is None:
+            try:
+                client = redis.Redis.from_url(
+                    settings.redis_url, socket_timeout=1, decode_responses=True
+                )
+                client.ping()
+                _r = client
+            except Exception as exc:
+                logger.warning("Redis 不可用，缓存降级：%s", exc)
+                _r = False
     return _r if _r else None
 
 
@@ -77,16 +84,19 @@ def _key_hash(s: str) -> str:
 SEMANTIC_PREFIX = "semantic:"
 
 _embed_client = None
+_embed_lock = threading.Lock()
 
 
 def _embed(query: str) -> list[float]:
-    """调阿里 DashScope 生成 query 的 embedding 向量（与记忆系统同一模型）。"""
+    """调阿里 DashScope 生成 query 的 embedding 向量（与记忆系统同一模型）。线程安全。"""
     global _embed_client
     if _embed_client is None:
-        _embed_client = OpenAI(
-            api_key=settings.embedding_api_key,
-            base_url=settings.embedding_base_url,
-        )
+        with _embed_lock:
+            if _embed_client is None:
+                _embed_client = OpenAI(
+                    api_key=settings.embedding_api_key,
+                    base_url=settings.embedding_base_url,
+                )
     resp = _embed_client.embeddings.create(model=settings.embedding_model, input=query)
     return resp.data[0].embedding
 

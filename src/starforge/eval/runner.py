@@ -65,7 +65,7 @@ class EvalRunner:
             t0 = time.time()
             try:
                 result = await graph.ainvoke(
-                    {"request": case.question, "retry_count": 0},
+                    {"request": case.question},
                     config={"configurable": {"thread_id": f"eval-{case.id}-{uuid4()}"}},  #每题独立会话
                 )
                 elapsed = time.time() - t0

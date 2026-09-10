@@ -23,3 +23,6 @@ _mem_backup.json
 eval-runs/
 
 de421.bsp
+
+# impeccable 设计工具产物（本地中间态，不入库）
+.impeccable/

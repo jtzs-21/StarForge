@@ -6,208 +6,331 @@
 <meta name="api-token" content="__API_TOKEN__">
 <title>StarForge 太空研究 Agent</title>
 <style>
+  /* ═══ 天文馆穹幕 PLANETARIUM DOME ═══
+     四色阶，禁任意发光；层级由明度与纵深表达，不由边框装饰表达。 */
   :root {
-    --bg-0:#090d1c; --bg-1:#0f1730; --bg-2:#131e3a;
-    --surface: rgba(17,26,51,.78); --surface-2: rgba(126,200,227,.12);
-    --primary:#7ec8e3; --primary-strong:#93d7f2; --primary-dim: rgba(126,200,227,.6);
-    --text:#e7eef7; --text-dim:#a9b8cd; --text-mute:#7c8ba6;
-    --line: rgba(126,200,227,.16); --line-soft: rgba(126,200,227,.10);
-    --danger:#ff8f8f;
-    --radius:14px; --radius-s:9px;
-    --shadow-1: 0 1px 2px rgba(0,0,0,.28), 0 8px 24px -12px rgba(0,0,0,.5);
-    --shadow-2: 0 3px 10px -2px rgba(0,0,0,.4), 0 18px 40px -18px rgba(0,0,0,.6);
+    --ink:  #050A18;   /* 穹顶夜 */
+    --fog:  #0E2038;   /* 地平线雾 */
+    --beam: #3E7FB8;   /* 投影蓝光 */
+    --star: #F2F6FB;   /* 星与字 */
+    --star-80: rgba(242,246,251,.80);
+    --star-62: rgba(242,246,251,.62);
+    --fog-72: rgba(14,32,56,.72);
+    --fog-92: rgba(14,32,56,.92);
+    --beam-40: rgba(62,127,184,.40);
+    --beam-24: rgba(62,127,184,.24);
+    --beam-12: rgba(62,127,184,.12);
+    --font-ui: "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    --line: 1px solid var(--beam-24);
+    --measure: 880px;  /* 对话列宽：行宽上限的唯一来源，超宽屏下居中而非左贴 */
   }
-  * { box-sizing:border-box; margin:0; padding:0; }
-  html,body { height:100%; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
   body {
-    font-family: "Segoe UI", "MiSans", "Microsoft YaHei", -apple-system, sans-serif;
-    font-size:15px; line-height:1.6; color:var(--text);
-    background: radial-gradient(1200px 800px at 78% -10%, rgba(126,200,227,.10), transparent 60%),
-                linear-gradient(180deg, var(--bg-0) 0%, var(--bg-1) 60%, var(--bg-2) 100%);
-    display:flex; overflow:hidden;
-    -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+    font-family: var(--font-ui);
+    font-size: 15px; line-height: 1.7; color: var(--star);
+    background: var(--ink);
+    display: flex; overflow: hidden;
+    -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
   }
-  ::selection { background: rgba(126,200,227,.28); color:#fff; }
-  #input { caret-color: var(--primary); }
+  ::selection { background: var(--beam); color: var(--star); }
+  #input, .login-card input { caret-color: var(--beam); }
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--beam-24); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--beam-40); }
+  :focus-visible { outline: 1px solid var(--beam); outline-offset: 2px; }
+  #input:focus-visible, .login-card input:focus-visible { outline: none; }
+  button { font-family: inherit; border-radius: 0; cursor: pointer; }
+  input, textarea { border-radius: 0; font-family: inherit; }
 
-  /* side bar: conversation nav */
+  /* ── 穹顶星空：整个应用的底面，最上层视觉 ── */
+  #dome { position: fixed; inset: 0; z-index: 0; pointer-events: none; overflow: hidden; }
+  #stars { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  /* 地平线：一条蓝光细线，线上方是雾，下方更深——纵深色阶 */
+  #horizon {
+    position: absolute; left: 0; right: 0; bottom: 26%; height: 1px;
+    background: linear-gradient(90deg, transparent, var(--beam) 18%, var(--beam) 82%, transparent);
+    opacity: .5;
+  }
+  #horizon::before {
+    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 34vh;
+    background: linear-gradient(180deg, rgba(14,32,56,0) 0%, rgba(14,32,56,.55) 62%, rgba(5,10,24,.9) 100%);
+  }
+  @media (prefers-reduced-motion: reduce) { #horizon { opacity: .35; } }
+
+  /* ── 编号脊：会话导航 ── */
   #sidebar {
-    width:264px; flex-shrink:0; display:flex; flex-direction:column;
-    background: linear-gradient(180deg, rgba(10,15,30,.9), rgba(10,15,30,.72));
-    border-right:1px solid var(--line-soft);
+    position: relative; z-index: 1;
+    width: 236px; flex-shrink: 0; display: flex; flex-direction: column;
+    background: linear-gradient(180deg, var(--fog-72), rgba(5,10,24,.86));
+    border-right: var(--line);
   }
-  #sidebar header { padding:18px 18px 14px; border-bottom:1px solid var(--line-soft); }
-  #sidebar header h1 { font-size:17px; font-weight:700; letter-spacing:.01em; color:var(--primary-strong); }
-  #sidebar header .sub { font-size:11px; color:var(--text-mute); margin-top:3px; letter-spacing:.02em; }
+  #sidebar header { padding: 20px 18px 16px; border-bottom: var(--line); }
+  #sidebar header h1 {
+    font-size: 16px; font-weight: 600; letter-spacing: .08em; color: var(--star);
+  }
+  #sidebar header .sub {
+    font-family: var(--font-mono); font-size: 10px; letter-spacing: .18em;
+    color: var(--star-62); margin-top: 5px; text-transform: uppercase;
+  }
   #new-btn {
-    margin:14px 14px 8px; padding:10px 12px; cursor:pointer;
-    background:var(--surface-2); color:var(--primary);
-    border:1px solid var(--primary-dim); border-radius:var(--radius-s);
-    font-size:13.5px; font-weight:600; transition:background .16s, border-color .16s, transform .16s;
+    margin: 16px 16px 10px; padding: 9px 12px;
+    background: transparent; color: var(--beam);
+    border: 1px solid var(--beam-40); font-size: 13px; letter-spacing: .06em;
+    transition: background .16s ease-out, border-color .16s ease-out, color .16s ease-out;
   }
-  #new-btn:hover { background: rgba(126,200,227,.2); border-color: var(--primary); }
-  #new-btn:active { transform: translateY(1px); }
-  #threads { flex:1; overflow-y:auto; padding:6px 10px 16px; }
+  #new-btn:hover { background: var(--beam-12); border-color: var(--beam); color: var(--star); }
+  #threads { flex: 1; overflow-y: auto; counter-reset: thread; }
   #threads:empty::after {
-    content:"还没有会话"; display:block; padding:34px 0; text-align:center;
-    color:var(--text-mute); font-size:12.5px; letter-spacing:.02em;
+    content: "暂无观测记录"; display: block; padding: 40px 18px; text-align: center;
+    font-size: 12px; letter-spacing: .08em; color: var(--star-62);
   }
   .thread {
-    position:relative; padding:10px 34px 10px 12px; cursor:pointer; margin-bottom:4px;
-    font-size:13.5px; color:var(--text-dim); border-radius:var(--radius-s);
-    border:1px solid transparent; transition:background .14s, border-color .14s;
+    position: relative; cursor: pointer; padding: 11px 30px 11px 46px;
+    border-bottom: var(--line); color: var(--star-80); font-size: 13.5px;
+    transition: background .14s ease-out, color .14s ease-out;
   }
-  .thread:hover { background: rgba(126,200,227,.09); }
-  .thread.active { background: linear-gradient(90deg, rgba(126,200,227,.18), rgba(126,200,227,.08)); border-color: rgba(126,200,227,.28); color:var(--text); }
-  .thread > div:first-child { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .thread .meta { font-size:10.5px; color:var(--text-mute); margin-top:3px; font-variant-numeric:tabular-nums; }
+  .thread { counter-increment: thread; }
+  .thread::before {
+    content: counter(thread, decimal-leading-zero);
+    position: absolute; left: 16px; top: 12px;
+    font-family: var(--font-mono); font-size: 10px; letter-spacing: .06em;
+    color: var(--star-62);
+  }
+  .thread:hover { background: var(--beam-12); color: var(--star); }
+  .thread.active { background: var(--fog-92); color: var(--star); }
+  .thread.active::before { color: var(--beam); }
+  .thread.active::after {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 1px; background: var(--beam);
+  }
+  .thread > div:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .thread .meta {
+    font-family: var(--font-mono); font-size: 10px; letter-spacing: .04em;
+    color: var(--star-62); margin-top: 4px;
+  }
   .th-del {
-    position:absolute; top:50%; right:7px; transform:translateY(-50%);
-    background:transparent; color:var(--text-mute); border:none; cursor:pointer;
-    width:22px; height:22px; line-height:1; border-radius:50%; font-size:15px; display:none;
-    transition:background .14s, color .14s;
+    position: absolute; top: 10px; right: 8px; display: none;
+    background: transparent; border: none; color: var(--star-62);
+    width: 20px; height: 20px; line-height: 1; font-size: 14px;
+    transition: color .14s ease-out;
   }
-  .thread:hover .th-del { display:block; }
-  .th-del:hover { color:var(--danger); background: rgba(255,140,140,.14); }
+  .thread:hover .th-del { display: block; }
+  .th-del:hover { color: var(--star); }
 
-  /* main */
-  #main { flex:1; display:flex; flex-direction:column; min-width:0; }
+  /* ── 观测区 ── */
+  #main { position: relative; z-index: 1; flex: 1; display: flex; flex-direction: column; min-width: 0; }
   #main header {
-    padding:14px 26px; border-bottom:1px solid var(--line-soft);
-    background: rgba(11,16,32,.55); display:flex; align-items:center; justify-content:space-between; gap:16px;
-    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    display: flex; align-items: center; gap: 16px;
+    padding: 16px 28px; border-bottom: var(--line);
+    background: linear-gradient(180deg, rgba(14,32,56,.62), rgba(14,32,56,.34));
   }
-  #main header h2 { font-size:15px; font-weight:600; color:var(--primary-strong); letter-spacing:.01em; }
-  #main header .tid { font-size:11px; color:var(--text-mute); font-variant-numeric:tabular-nums; }
+  #main header h2 { font-size: 13px; font-weight: 500; letter-spacing: .14em; color: var(--star-80); }
+  #main header .tid { font-family: var(--font-mono); font-size: 10px; letter-spacing: .08em; color: var(--star-62); }
+  #logout-btn { margin-left: auto; }
+  #chat { flex: 1; overflow-y: auto; padding: 36px 28px 20px; }
 
-  #chat { flex:1; overflow-y:auto; padding:26px; scroll-behavior:smooth; }
-  .msg { margin-bottom:18px; display:flex; }
-  .msg.user { justify-content:flex-end; }
-  .msg.assistant { flex-direction:column; align-items:flex-start; }
-  .bubble {
-    max-width: min(80%, 62ch); padding:12px 18px; border-radius:var(--radius); line-height:1.7;
-    white-space:normal; word-break:break-word; font-size:15px; box-shadow: var(--shadow-1);
+  /* ── 投影：问答 ── */
+  /* 对话列居中：行宽上限由 --measure 单点控制。仅左对齐会让右侧空成死区，
+     而铺满全宽又会让中文一行超 70 字、长文失读。 */
+  .msg { margin-bottom: 26px; display: flex; max-width: var(--measure); margin-left: auto; margin-right: auto; }
+  .msg.user { justify-content: flex-end; }
+  .msg.assistant { flex-direction: column; align-items: flex-start; }
+  .bubble { max-width: 100%; font-size: 15px; line-height: 1.75; word-break: break-word; }
+
+  /* 提问：地平线处发出的信号，右侧对齐，一道蓝色短杠标记来向
+     与助手左侧线严格镜像：助手自穹顶落下（自上淡出），用户自地平线升起（自下淡出） */
+  .user .bubble {
+    position: relative; padding: 6px 22px 6px 0; text-align: right; color: var(--star);
   }
-  .user .bubble { background: linear-gradient(180deg, rgba(126,200,227,.20), rgba(126,200,227,.14)); border:1px solid rgba(126,200,227,.3); border-bottom-right-radius:5px; }
-  .assistant .bubble { background: rgba(20,30,55,.82); border:1px solid var(--line-soft); border-bottom-left-radius:5px; }
-  .bubble a { color:var(--primary); text-underline-offset:2px; }
-  .bubble p { margin:6px 0; }
-  .bubble h1, .bubble h2, .bubble h3, .bubble h4, .bubble h5, .bubble h6 { color:var(--primary-strong); margin:16px 0 6px; line-height:1.35; font-weight:650; }
-  .bubble h1 { font-size:19px; } .bubble h2 { font-size:17px; }
-  .bubble h3,.bubble h4,.bubble h5,.bubble h6 { font-size:15.5px; }
-  .bubble ul,.bubble ol { margin:6px 0; padding-left:24px; }
-  .bubble li { margin:3px 0; }
-  .bubble code { background: rgba(126,200,227,.12); padding:1px 6px; border-radius:5px; font-family:"JetBrains Mono",Consolas,"Courier New",monospace; font-size:13px; }
-  .bubble pre { background: rgba(0,0,0,.34); border:1px solid var(--line-soft); border-radius:10px; padding:12px 14px; overflow-x:auto; margin:10px 0; }
-  .bubble pre code { background:none; padding:0; white-space:pre-wrap; word-break:break-word; }
-  .bubble .codelang { display:block; color:var(--text-mute); font-size:11px; margin-bottom:6px; letter-spacing:.02em; }
-  .bubble blockquote { margin:8px 0; padding:8px 14px; background: rgba(126,200,227,.08); color:var(--text-dim); border-left:1px solid var(--primary-dim); border-radius:var(--radius-s); }
-  .bubble hr { border:none; border-top:1px dashed rgba(126,200,227,.3); margin:14px 0; }
-  .bubble table { border-collapse:collapse; margin:8px 0; font-size:13.5px; font-variant-numeric:tabular-nums; }
-  .bubble th,.bubble td { border:1px solid var(--line); padding:6px 12px; text-align:left; }
-  .bubble th { background: rgba(126,200,227,.1); color:var(--primary-strong); }
+  .user .bubble::after {
+    content: ""; position: absolute; right: 0; top: 0; bottom: 0; width: 1px;
+    background: linear-gradient(0deg, var(--beam) 0%, var(--beam-12) 70%, transparent 100%);
+  }
+  /* 回答：自穹顶沿光路落下，左侧一道极淡的投影锥 */
+  .assistant .bubble {
+    position: relative; padding: 6px 0 6px 22px; color: var(--star-80);
+  }
+  .assistant .bubble::before {
+    content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 1px;
+    background: linear-gradient(180deg, var(--beam) 0%, var(--beam-12) 70%, transparent 100%);
+  }
+  .bubble a { color: var(--beam); text-underline-offset: 3px; text-decoration-thickness: 1px; }
+  .bubble a:hover { color: var(--star); }
+  .bubble p { margin: 8px 0; }
+  .bubble h1, .bubble h2, .bubble h3, .bubble h4, .bubble h5, .bubble h6 {
+    color: var(--star); font-weight: 600; line-height: 1.35; letter-spacing: .01em;
+  }
+  .bubble h1 { font-size: 19px; margin: 22px 0 8px; }
+  .bubble h2 { font-size: 16.5px; margin: 20px 0 7px; }
+  .bubble h3, .bubble h4, .bubble h5, .bubble h6 { font-size: 15px; margin: 16px 0 6px; }
+  .bubble h1:first-child, .bubble h2:first-child { margin-top: 4px; }
+  .bubble ul, .bubble ol { margin: 8px 0; padding-left: 20px; }
+  .bubble li { margin: 4px 0; }
+  .bubble li::marker { color: var(--beam); }
+  .bubble strong { color: var(--star); font-weight: 600; }
+  .bubble code {
+    font-family: var(--font-mono); font-size: 13px;
+    background: var(--fog-92); padding: 1px 6px; color: var(--star);
+  }
+  .bubble pre {
+    background: rgba(5,10,24,.86); border-left: 1px solid var(--beam-40);
+    padding: 14px 16px; overflow-x: auto; margin: 12px 0;
+  }
+  .bubble pre code { background: none; padding: 0; color: var(--star-80); font-size: 12.5px; }
+  .bubble .codelang {
+    display: block; font-family: var(--font-mono); font-size: 10px; letter-spacing: .12em;
+    color: var(--star-62); margin-bottom: 8px; text-transform: uppercase;
+  }
+  .bubble blockquote {
+    margin: 12px 0; padding: 4px 0 4px 16px;
+    border-left: 1px solid var(--beam-40); color: var(--star-62);
+  }
+  .bubble hr { border: none; border-top: var(--line); margin: 20px 0; }
+  .bubble table { border-collapse: collapse; margin: 12px 0; font-size: 13.5px; width: 100%; }
+  .bubble th, .bubble td { border-bottom: var(--line); padding: 8px 14px 8px 0; text-align: left; }
+  .bubble th {
+    font-family: var(--font-mono); font-size: 10px; letter-spacing: .1em;
+    color: var(--star-62); text-transform: uppercase; border-bottom-color: var(--beam-40);
+  }
+  .bubble td { color: var(--star-80); font-variant-numeric: tabular-nums; }
 
-  #logout-btn { margin-left:auto; }
+  .thinking, .bubble.status {
+    color: var(--star-62); font-family: var(--font-mono); font-size: 12px; letter-spacing: .06em;
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%,100% { opacity: 1 } 50% { opacity: .38 } }
 
-  footer { padding:14px 26px; border-top:1px solid var(--line-soft); background: rgba(11,16,32,.55); backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); }
-  .input-row { display:flex; gap:10px; align-items:flex-end; }
+  /* ── 地平线提问区 ── */
+  footer {
+    position: relative; padding: 20px 28px 18px;
+    border-top: var(--line);
+    background: linear-gradient(0deg, rgba(14,32,56,.72), rgba(14,32,56,.38));
+  }
+  /* 投影光路：自提问框向上散开的锥形，极淡 */
+  footer::before {
+    content: ""; position: absolute; left: 50%; bottom: 100%;
+    width: 62%; height: 108px; transform: translateX(-50%);
+    background: linear-gradient(0deg, var(--beam-12), transparent 78%);
+    clip-path: polygon(46% 100%, 54% 100%, 100% 0, 0 0);
+    pointer-events: none;
+  }
+  .input-row { position: relative; display: flex; gap: 10px; align-items: flex-end; }
   #input {
-    flex:1; background: rgba(255,255,255,.06); border:1px solid var(--line);
-    border-radius:12px; padding:12px 16px; color:var(--text); font-size:15px; font-family:inherit;
-    resize:none; outline:none; max-height:160px; transition:border-color .16s, background .16s;
+    flex: 1; background: rgba(5,10,24,.72); border: 1px solid var(--beam-24);
+    padding: 13px 16px; color: var(--star); font-size: 15px; resize: none;
+    outline: none; max-height: 160px;
+    transition: border-color .16s ease-out, background .16s ease-out;
   }
-  #input::placeholder { color:var(--text-mute); }
-  #input:focus { border-color: var(--primary-dim); background: rgba(255,255,255,.08); }
+  #input::placeholder { color: var(--star-62); }
+  #input:focus { border-color: var(--beam); background: rgba(5,10,24,.9); }
   #send {
-    background: var(--primary); color:#0b1020; border:none; border-radius:12px;
-    padding:12px 22px; font-size:15px; font-weight:650; cursor:pointer; transition:background .16s, opacity .16s, transform .16s;
+    background: var(--beam); color: var(--ink); border: none;
+    padding: 13px 24px; font-size: 14px; font-weight: 600; letter-spacing: .1em;
+    transition: background .16s ease-out, opacity .16s ease-out;
   }
-  #send:hover { background: var(--primary-strong); }
-  #send:active { transform:translateY(1px); }
-  #send:disabled { opacity:.48; cursor:not-allowed; }
+  #send:hover { background: var(--star); }
+  #send:disabled { opacity: .38; cursor: not-allowed; }
   .btn-util {
-    background:transparent; color:var(--primary); border:1px solid var(--primary-dim);
-    border-radius:12px; padding:12px 14px; font-size:14px; cursor:pointer; white-space:nowrap; transition:background .16s, border-color .16s, color .16s;
+    background: transparent; color: var(--beam); border: 1px solid var(--beam-24);
+    padding: 13px 15px; font-size: 13px; letter-spacing: .06em; white-space: nowrap;
+    transition: border-color .16s ease-out, color .16s ease-out, background .16s ease-out;
   }
-  .btn-util:hover { background: rgba(126,200,227,.16); }
-  #stop-btn:hover { color:var(--danger); border-color: rgba(255,143,143,.5); }
-  .hint { margin-top:7px; font-size:11px; color:var(--text-mute); text-align:center; letter-spacing:.02em; }
-  .thinking { color:var(--text-dim); font-style:italic; animation:breath 1.2s ease-in-out infinite; }
-  @keyframes breath { 0%,100%{opacity:1} 50%{opacity:.45} }
-  .bubble.status { font-size:13px; color:var(--text-dim); animation:breath 1.4s ease-in-out infinite; }
-
-  #login-overlay { position:fixed; inset:0; overflow:hidden; display:flex; align-items:center; justify-content:center; z-index:999;
-    background: linear-gradient(180deg, rgba(6,9,18,.98), rgba(8,12,24,.96)); }
-  #login-overlay.hidden { display:none; }
-  /* 星云光晕：提亮 + 多色层 + 中央微光，让四周有氛围不空 */
-  #login-overlay::before { content:""; position:absolute; inset:0; z-index:0; pointer-events:none;
-    background:
-      radial-gradient(900px 620px at 50% 42%, rgba(126,200,227,.10), transparent 62%),
-      radial-gradient(closest-side at 20% 28%, rgba(126,200,227,.30), transparent 66%),
-      radial-gradient(620px 520px at 82% 16%, rgba(156,120,246,.22), transparent 62%),
-      radial-gradient(560px 660px at 20% 86%, rgba(88,150,238,.20), transparent 62%),
-      radial-gradient(520px 520px at 90% 84%, rgba(80,190,210,.14), transparent 64%);
-    animation: loginDrift 30s ease-in-out infinite alternate; }
-  /* 细密星光：更亮更大颗 + 分两层平铺，闪烁有层次 */
-  #login-overlay::after { content:""; position:absolute; inset:0; z-index:0; pointer-events:none; opacity:.8;
-    background-image:
-      radial-gradient(1.8px 1.8px at 22px 34px, rgba(255,255,255,.98), transparent 52%),
-      radial-gradient(1.4px 1.4px at 128px 92px, rgba(255,255,255,.75), transparent 52%),
-      radial-gradient(2px 2px at 214px 46px, rgba(215,238,255,.95), transparent 52%),
-      radial-gradient(1.4px 1.4px at 84px 168px, rgba(255,255,255,.7), transparent 52%),
-      radial-gradient(1.8px 1.8px at 244px 210px, rgba(255,255,255,.9), transparent 52%),
-      radial-gradient(1.4px 1.4px at 46px 252px, rgba(255,255,255,.65), transparent 52%),
-      radial-gradient(2px 2px at 162px 262px, rgba(255,255,255,.95), transparent 52%),
-      radial-gradient(1.5px 1.5px at 288px 150px, rgba(255,255,255,.8), transparent 52%),
-      radial-gradient(1.3px 1.3px at 340px 240px, rgba(255,255,255,.6), transparent 52%);
-    background-size: 380px 380px;
-    animation: loginTwinkle 8s ease-in-out infinite; }
-  .login-card { position:relative; z-index:1; width:min(424px, 92vw); background: linear-gradient(180deg, rgba(19,28,54,.92), rgba(12,18,38,.95)); border:1px solid var(--line); border-radius:24px; padding:46px 44px; text-align:center;
-    box-shadow: 0 1px 2px rgba(0,0,0,.35), 0 0 0 1px rgba(126,200,227,.07), 0 0 70px -20px rgba(126,200,227,.45), var(--shadow-2);
-    animation: loginCardIn .5s cubic-bezier(.2,.8,.2,1) both; }
-  .login-card h1 { color:var(--primary-strong); font-size:27px; font-weight:700; letter-spacing:.01em; margin-bottom:6px; }
-  .login-card .sub { color:var(--text-mute); font-size:14px; margin-bottom:30px; letter-spacing:.02em; }
-  @keyframes loginDrift { from { transform:scale(1); } to { transform:scale(1.08); } }
-  @keyframes loginTwinkle { 0%,100% { opacity:.4; } 50% { opacity:.75; } }
-  @keyframes loginCardIn { from { opacity:0; transform:translateY(12px) scale(.98); } to { opacity:1; transform:none; } }
-  .login-card input { width:100%; background: rgba(255,255,255,.06); border:1px solid var(--line); border-radius:12px; padding:14px 16px; color:var(--text); font-size:15.5px; margin-bottom:13px; outline:none; transition:border-color .16s, background .16s; }
-  .login-card input::placeholder { color:var(--text-mute); }
-  .login-card input:focus { border-color:var(--primary-dim); background: rgba(255,255,255,.08); }
-  .login-actions { display:flex; gap:10px; margin-top:8px; }
-  .login-actions button { flex:1; padding:14px; border-radius:12px; border:none; font-size:15.5px; font-weight:650; cursor:pointer; transition:background .16s, border-color .16s; }
-  #login-btn { background:var(--primary); color:#0b1020; }
-  #login-btn:hover { background:var(--primary-strong); }
-  #register-btn { background:transparent; color:var(--primary); border:1px solid var(--primary-dim); }
-  #register-btn:hover { background: rgba(126,200,227,.16); }
-  .login-err { color:var(--danger); font-size:12.5px; min-height:17px; margin-top:10px; }
-
-  ::-webkit-scrollbar { width:10px; height:10px; }
-  ::-webkit-scrollbar-track { background:transparent; }
-  ::-webkit-scrollbar-thumb { background: rgba(126,200,227,.22); border-radius:20px; border:3px solid transparent; background-clip:content-box; }
-  ::-webkit-scrollbar-thumb:hover { background: rgba(126,200,227,.4); background-clip:content-box; }
-
-  :focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
-  #input:focus-visible, .login-card input:focus-visible { outline:none; }
-
-  @media (max-width:720px) {
-    #sidebar { width:200px; }
-    .bubble { max-width:88%; }
-    #main header, footer { padding-left:18px; padding-right:18px; }
-    #chat { padding:18px; }
+  .btn-util:hover { border-color: var(--beam); background: var(--beam-12); color: var(--star); }
+  .hint {
+    margin-top: 10px; font-family: var(--font-mono); font-size: 10px;
+    letter-spacing: .1em; color: var(--star-62); text-align: center;
   }
-  @media (max-width:520px) {
-    #sidebar { width:76px; }
-    #sidebar .txt, #sidebar .sub { display:none; }
-    .bubble { max-width:92%; }
-    .btn-util { padding:12px 11px; }
+
+  /* ── 登录：穹顶之下的入口 ── */
+  /* 未登录时应用壳整体隐去，遮罩下只透出穹顶星空，不泄露会话与已登录界面 */
+  body.gate #sidebar, body.gate #main { visibility: hidden; }
+  #login-overlay {
+    position: fixed; inset: 0; z-index: 999;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(5,10,24,.86);
+  }
+  #login-overlay.hidden { display: none; }
+  .login-card {
+    position: relative; width: min(400px, 92vw);
+    padding: 44px 40px; text-align: left;
+    background: var(--fog-92); border: 1px solid var(--beam-24);
+  }
+  /* 穹顶地平线：卡片上缘的一道蓝光，与背景地平线同语汇 */
+  .login-card::before {
+    content: ""; position: absolute; left: 0; right: 0; top: -1px; height: 1px;
+    background: linear-gradient(90deg, transparent, var(--beam) 30%, var(--beam) 70%, transparent);
+  }
+  .login-card h1 { font-size: 21px; font-weight: 600; letter-spacing: .1em; color: var(--star); }
+  .login-card .sub {
+    font-family: var(--font-mono); font-size: 10px; letter-spacing: .18em;
+    color: var(--star-62); margin: 8px 0 32px; text-transform: uppercase;
+  }
+  .login-card input {
+    width: 100%; background: rgba(5,10,24,.7); border: 1px solid var(--beam-24);
+    padding: 13px 15px; color: var(--star); font-size: 14.5px; margin-bottom: 12px;
+    outline: none; transition: border-color .16s ease-out;
+  }
+  .login-card input::placeholder { color: var(--star-62); }
+  .login-card input:focus { border-color: var(--beam); }
+  .login-actions { display: flex; gap: 10px; margin-top: 10px; }
+  .login-actions button {
+    flex: 1; padding: 13px; border: none; font-size: 14px; font-weight: 600; letter-spacing: .1em;
+    transition: background .16s ease-out, color .16s ease-out;
+  }
+  #login-btn { background: var(--beam); color: var(--ink); }
+  #login-btn:hover { background: var(--star); }
+  #register-btn { background: transparent; color: var(--beam); border: 1px solid var(--beam-40); }
+  #register-btn:hover { background: var(--beam-12); color: var(--star); border-color: var(--beam); }
+  .login-err {
+    font-family: var(--font-mono); font-size: 11px; letter-spacing: .04em;
+    color: var(--beam); min-height: 16px; margin-top: 12px;
+  }
+
+  @media (max-width: 860px) {
+    #sidebar { width: 190px; }
+    #chat { padding: 26px 20px 16px; }
+    footer { padding: 16px 20px 14px; }
+    #main header { padding: 14px 20px; }
+  }
+  @media (max-width: 560px) {
+    #sidebar { width: 58px; }
+    #sidebar header, #new-btn, .thread > div, .thread .meta { display: none; }
+    .thread { padding: 14px 0; text-align: center; }
+    .thread::before { position: static; left: auto; }
+    .bubble { max-width: 92%; }
   }
 </style>
 </head>
-<body>
+<body class="gate">
+<!--
+THESIS: 每一次提问都是一次仰观。穹顶弧面占据视野上缘，回答自穹顶沿投影光路落下，提问发生在
+  地平线处。它拒绝的品类默认是"左侧会话栏 + 居中消息流 + 底部输入框"的聊天三件套，以及
+  "深色渐变 + 霓虹强调色 + 玻璃卡片"的 AI 标配外观。
+OWN-WORLD: 只有四个色阶——#050A18 穹顶夜、#0E2038 地平线雾、#3E7FB8 投影蓝、#F2F6FB 星与字。
+  直角、无阴影、无模糊、无发光装饰；层级一律由明度与纵深表达。组件语汇：1px 蓝光正交细线、
+  编号脊（会话按次序编号）、自地平线散开的投影锥。
+STORY: 访客打开即见一片缓慢转动的穹顶星空，地平线处一个提问框——立刻明白这是"看太空"的地方。
+  提问后回答如投影落下，正文清晰、来源可见。访客理解这是可靠的天文信息入口，相信答案有据，
+  于是接着问下一个。
+FIRST VIEWPORT: 全幅穹顶星空（canvas 星点绕天极缓慢自转，透视压缩）占据整个视域；左侧 236px
+  编号脊列出会话；底部 26% 处一条蓝色地平线横贯，线下是提问框与"发问"按钮，框上一道锥形
+  投影光路向上散开；回答与提问在中央投影区按左右分栏落下。
+FORM: 天文馆穹幕（Planetarium Dome）——接地候选清单第 7 位，即掷骰指定项；seed key e2bcc195。
+  它从三个落选挑战者各取一项纪律：Game Boy 四色场的调色板硬纪律、折鹤序列的单一连续纸面
+  （无嵌套容器）、深潜剖面的纵深色阶（越深越冷越暗即层级轴）。
+FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
+-->
+  <div id="dome" aria-hidden="true">
+    <canvas id="stars"></canvas>
+    <div id="horizon"></div>
+  </div>
+
   <aside id="sidebar">
     <header>
       <h1>🔭 StarForge</h1>
-      <div class="sub">太空研究 Agent</div>
+      <div class="sub">Space Research Agent</div>
     </header>
     <button id="new-btn">＋ 新会话</button>
     <div id="threads"></div>
@@ -222,30 +345,90 @@
     <main id="chat"></main>
     <footer>
       <div class="input-row">
-        <textarea id="input" rows="1" placeholder="问它任何太空问题：木星大红斑 / 今晚在北京看木星 / 查小行星数据…"></textarea>
-        <button id="retry-btn" class="btn-util" hidden title="重新回答上一条问题">↻ 重试</button>
-        <button id="stop-btn" class="btn-util" hidden title="停止生成">⏹ 停止</button>
-        <button id="send">发送</button>
+        <textarea id="input" rows="1" placeholder="问它任何太空问题：木星大红斑为什么是红的 / 今晚在北京能看到什么 / 查小行星数据"></textarea>
+        <button id="retry-btn" class="btn-util" hidden title="重新回答上一条问题">重试</button>
+        <button id="stop-btn" class="btn-util" hidden title="停止生成">停止</button>
+        <button id="send">发问</button>
       </div>
-      <div class="hint">每轮工具调用最多 6 次 · 会话上下文自动保留 · 可新会话/切换</div>
+      <div class="hint">每轮最多 6 次工具调用 · 会话上下文自动保留 · 回答均标注来源</div>
     </footer>
   </section>
 
-<div id="login-overlay">
-  <div class="login-card">
-    <h1>🔭 StarForge</h1>
-    <div class="sub">登录后开始太空研究</div>
-    <input id="login-email" type="email" placeholder="邮箱" autocomplete="username">
-    <input id="login-password" type="password" placeholder="密码" autocomplete="current-password">
-    <div class="login-err" id="login-err"></div>
-    <div class="login-actions">
-      <button id="login-btn">登录</button>
-      <button id="register-btn">注册</button>
+  <div id="login-overlay">
+    <div class="login-card">
+      <h1>🔭 StarForge</h1>
+      <div class="sub">Space Research Agent</div>
+      <input id="login-email" type="email" placeholder="邮箱" autocomplete="username">
+      <input id="login-password" type="password" placeholder="密码" autocomplete="current-password">
+      <div class="login-err" id="login-err"></div>
+      <div class="login-actions">
+        <button id="login-btn">登录</button>
+        <button id="register-btn">注册</button>
+      </div>
     </div>
   </div>
-</div>
 
 <script>
+/* 穹顶星空：星点绕天极缓慢自转，纵向椭圆压缩模拟穹顶透视。尊重 prefers-reduced-motion。 */
+(function () {
+  var cv = document.getElementById("stars");
+  if (!cv || !cv.getContext) return;
+  var ctx = cv.getContext("2d");
+  var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var w = 0, h = 0, dpr = 1, stars = [], rot = 0, raf = null;
+
+  function build() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    w = cv.width = Math.floor(cv.clientWidth * dpr);
+    h = cv.height = Math.floor(cv.clientHeight * dpr);
+    var n = Math.round((cv.clientWidth * cv.clientHeight) / 6200);
+    stars = [];
+    for (var i = 0; i < n; i++) {
+      stars.push({
+        a: Math.random() * 6.2832,               // 极角
+        r: Math.pow(Math.random(), 0.55),         // 天极距离（0=天顶）
+        s: Math.random() * 1.05 + 0.25,           // 星点半径
+        o: Math.random() * 0.55 + 0.22,           // 亮度
+        k: 0.35 + Math.random() * 0.65            // 自转速率系数（近天极慢）
+      });
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    var cx = w / 2, cy = h * 0.30, R = Math.max(w, h) * 0.95;
+    for (var i = 0; i < stars.length; i++) {
+      var st = stars[i];
+      var ang = st.a + rot * st.k;
+      var x = cx + Math.cos(ang) * st.r * R;
+      var y = cy + Math.sin(ang) * st.r * R * 0.58;
+      if (y > h * 0.80) continue;                 // 地平线以下不投影
+      ctx.beginPath();
+      ctx.fillStyle = "rgba(242,246,251," + st.o + ")";
+      ctx.arc(x, y, st.s * dpr, 0, 6.2832);
+      ctx.fill();
+    }
+  }
+
+  function loop() {
+    rot += 0.00028;
+    draw();
+    raf = requestAnimationFrame(loop);
+  }
+
+  function start() {
+    if (reduce) { rot = 0.9; draw(); return; }
+    if (raf === null) loop();
+  }
+  function stop() { if (raf !== null) { cancelAnimationFrame(raf); raf = null; } }
+
+  build(); start();
+  window.addEventListener("resize", function () { build(); draw(); });
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) stop(); else start();
+  });
+})();
+</script><script>
   // ── 会话存储：localStorage 存所有会话消息；sessionStorage 存当前线程 id ──
   let currentUserId = sessionStorage.getItem("starforge_user_id") || ""; // 当前登录用户 id，用于按用户隔离本地会话
   function lsKey() { return "starforge_sessions_" + (currentUserId || "anon"); }
@@ -264,7 +447,7 @@
 
   function curSession() {
     let s = sessions.find(x => x.id === curId);
-    if (!s) { s = { id: curId, messages: [] }; sessions.unshift(s); saveSessions(sessions); }
+    if (!s) { s = { id: curId, messages: [], ts: Date.now() }; sessions.unshift(s); saveSessions(sessions); }
     return s;
   }
 
@@ -332,7 +515,12 @@
 
   function renderLoginState() {
     const logout = document.getElementById("logout-btn");
-    if (!getToken()) { showLogin(); if (logout) logout.style.display = "none"; return; }
+    if (!getToken()) {
+      // 未登录：整个应用壳隐去（body.gate），只留穹顶星空作登录背景
+      document.body.classList.add("gate");
+      showLogin(); if (logout) logout.style.display = "none"; return;
+    }
+    document.body.classList.remove("gate");
     hideLogin(); if (logout) logout.style.display = "";
   }
 
@@ -450,7 +638,7 @@
     const first = (s.messages.find(m => m.role === "user") || { content: "（空会话）" }).content;
     return first.length > 26 ? first.slice(0, 26) + "…" : first;
   }
-  function time(s) { return new Date(s.ts).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit"}); }
+  function time(s) { return s.ts ? new Date(s.ts).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit"}) : "--:--"; }
 
   function renderThreads() {
     threadsEl.innerHTML = "";
@@ -574,7 +762,7 @@
       }
     } catch (e) {
       showContent();
-      if (stopped) acc = acc ? acc + "\n\n⏹ 已停止" : "（已停止）";
+      if (stopped) acc = acc ? acc + "\n\n（已停止）" : "（已停止）";
       else acc += (acc ? "\n\n" : "") + "⚠️ " + e.message;
       render();
     } finally {

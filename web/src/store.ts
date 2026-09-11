@@ -35,12 +35,17 @@ export const state = reactive({
 let abortC: AbortController | null = null
 
 function persist(): void {
-  const capped = state.sessions.map(s => ({
-    ...s,
-    messages: s.messages.slice(-MAX_SESSION_MESSAGES),
-  }))
+  // 在内存里也裁剪，不只是裁剪存储副本：上限本来的理由就是"防 localStorage 无限涨、
+  // 页面渲染卡"——只裁副本的话，长会话仍会把 DOM 撑大，卡顿照旧。
+  // 裁剪只发生在 persist 里，而 persist 不在流式过程中调用，
+  // 所以不会打乱流式期间用到的 messages[idx] 下标。
+  for (const s of state.sessions) {
+    if (s.messages.length > MAX_SESSION_MESSAGES) {
+      s.messages.splice(0, s.messages.length - MAX_SESSION_MESSAGES)
+    }
+  }
   try {
-    localStorage.setItem(LS_KEY, JSON.stringify(capped))
+    localStorage.setItem(LS_KEY, JSON.stringify(state.sessions))
   } catch {
     // 配额满（或隐私模式）就放弃这次持久化——不该因为存不下而让界面崩掉
   }

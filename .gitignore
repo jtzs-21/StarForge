@@ -31,3 +31,4 @@ de421.bsp
 # dist/ 由 `npm run build` 生成，部署时现build；package-lock.json 要提交（锁版本）。
 web/node_modules/
 web/dist/
+web/.smoke/

@@ -1,0 +1,137 @@
+/**
+ * 前端冒烟测试：驱动真实浏览器验证渲染与关键交互。
+ *
+ * 为什么要它：只跑 `vite build` 能证明"编译得出来"，证明不了"页面是好的"。
+ * 类型检查同理。这个脚本用系统已有的 Edge/Chrome 打开真实页面，
+ * 断言首屏渲染 + 记忆库弹层的打开/加载/关闭。
+ *
+ * 不下载浏览器（puppeteer-core + 本机 Edge），**不发消息**（不烧模型额度）。
+ *
+ * 前提：后端起着（python main.py），前端已构建（npm run build）。
+ * 用法：node scripts/smoke.mjs
+ */
+import { existsSync, mkdirSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import puppeteer from 'puppeteer-core'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const SHOT_DIR = resolve(HERE, '../.smoke')
+const BASE = process.env.SMOKE_BASE || 'http://127.0.0.1:8000/'
+
+// 按顺序找第一个存在的浏览器。Edge 在 Windows 上几乎必然有，所以通常零额外安装。
+const BROWSER = [
+  'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+  'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
+  'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+].find(existsSync)
+
+const results = []
+function check(name, ok, detail = '') {
+  results.push({ name, ok, detail })
+  console.log(`${ok ? '  ✓' : '  ✗'} ${name}${detail ? '  — ' + detail : ''}`)
+}
+
+async function text(page, sel) {
+  return page.$eval(sel, el => el.textContent?.trim() ?? '').catch(() => null)
+}
+
+async function main() {
+  if (!BROWSER) {
+    console.error('找不到 Edge/Chrome，跳过冒烟测试')
+    process.exit(1)
+  }
+  mkdirSync(SHOT_DIR, { recursive: true })
+
+  const browser = await puppeteer.launch({
+    executablePath: BROWSER,
+    headless: true,
+    args: ['--disable-gpu', '--hide-scrollbars'],
+  })
+  try {
+    const page = await browser.newPage()
+    await page.setViewport({ width: 1440, height: 900 })
+
+    // 带上出错资源的 URL：只报"404"没法定位，要报"哪个 URL 404"
+    const consoleErrors = []
+    page.on('pageerror', e => consoleErrors.push(String(e)))
+    page.on('console', m => { if (m.type() === 'error') consoleErrors.push(m.text()) })
+    page.on('requestfailed', r => consoleErrors.push(`请求失败 ${r.url()}`))
+    page.on('response', r => {
+      if (r.status() >= 400) consoleErrors.push(`HTTP ${r.status()} ${r.url()}`)
+    })
+
+    console.log(`\n打开 ${BASE}`)
+    const resp = await page.goto(BASE, { waitUntil: 'networkidle0', timeout: 30000 })
+    check('页面返回 200', resp?.status() === 200, `status=${resp?.status()}`)
+
+    // ── 首屏 ──
+    await page.waitForSelector('#app > *', { timeout: 10000 })
+    check('侧栏渲染', !!(await page.$('.sidebar')))
+    check('侧栏含品牌名', (await text(page, '.brand-name')) === 'StarForge')
+    check('欢迎语渲染', (await text(page, '.welcome-title'))?.includes('仰望星空') === true)
+    check('输入框存在', !!(await page.$('.composer-input')))
+    check('发送按钮初始禁用', await page.$eval('.send-btn', el => el.disabled))
+    await page.screenshot({ path: resolve(SHOT_DIR, '01-welcome.png') })
+
+    // ── 记忆库弹层 ──
+    await page.click('.foot-btn')
+    await page.waitForSelector('.modal-card', { timeout: 10000 })
+    // 弹层内的数据是异步取的，等 loading 文案消失
+    await page.waitForFunction(
+      () => !document.querySelector('.mem-body')?.textContent?.includes('正在读取'),
+      { timeout: 15000 },
+    )
+    const body = await text(page, '.mem-body')
+    check('弹层打开', !!(await page.$('.modal-card')))
+    check('含「跨会话工作记忆」小节', body?.includes('跨会话工作记忆') === true)
+    check('含「用户画像」小节', body?.includes('用户画像') === true)
+    check('含「主题」小节', body?.includes('主题') === true)
+    check('弹层无报错文案', !body?.includes('请求失败'))
+    check('记忆条数已加载', /长期记忆/.test((await text(page, '.mem-sub')) ?? ''))
+    await page.screenshot({ path: resolve(SHOT_DIR, '02-memory.png') })
+
+    // 主题下钻（有主题才点，空库时跳过）
+    const topicCount = await page.$$eval('.topic', els => els.length)
+    if (topicCount > 0) {
+      await page.click('.topic')
+      await page.waitForFunction(
+        () => document.querySelector('.mem-title')?.textContent?.includes('主题：'),
+        { timeout: 10000 },
+      )
+      check('主题下钻可用', topicCount > 0, `共 ${topicCount} 个主题`)
+      await page.screenshot({ path: resolve(SHOT_DIR, '03-topic.png') })
+      await page.click('.ghost')       // 返回
+    } else {
+      check('主题下钻可用', true, '记忆库为空，跳过')
+    }
+
+    // ── 关闭 ──
+    await page.click('.close-btn')
+    await page.waitForFunction(() => !document.querySelector('.modal-card'), { timeout: 5000 })
+    check('弹层可关闭', !(await page.$('.modal-card')))
+
+    check('无 JS 运行时报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
+
+    // ── 窄屏 ──
+    await page.setViewport({ width: 420, height: 820 })
+    await new Promise(r => setTimeout(r, 300))
+    const sidebarHidden = await page.$eval('.sidebar', el => getComputedStyle(el).display === 'none')
+    check('窄屏收起侧栏', sidebarHidden)
+    check('窄屏显示菜单按钮', await page.$eval('.mobile-only', el => getComputedStyle(el).display !== 'none'))
+    await page.screenshot({ path: resolve(SHOT_DIR, '04-mobile.png') })
+  } finally {
+    await browser.close()
+  }
+
+  const failed = results.filter(r => !r.ok)
+  console.log(`\n${results.length - failed.length}/${results.length} 通过`)
+  console.log(`截图目录：${SHOT_DIR}`)
+  if (failed.length) {
+    console.log('失败项：' + failed.map(f => f.name).join('、'))
+    process.exit(1)
+  }
+}
+
+main().catch(e => { console.error('冒烟测试异常：', e); process.exit(1) })

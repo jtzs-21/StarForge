@@ -2,9 +2,9 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from starforge.config import settings
@@ -48,6 +48,19 @@ app.include_router(memory.router)
 # 让 GET / 给出"尚未构建"的明确提示，而不是启动就报错。
 if (WEB_DIST / "assets").exists():
     app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+def favicon():
+    """站点图标。
+
+    mount("/assets") 只覆盖 /assets 下的文件，而 favicon 在 dist 根目录，
+    所以需要单独一条路由——否则浏览器自动请求它拿到 404，标签页显示空白图标。
+    """
+    f = WEB_DIST / "favicon.svg"
+    if not f.exists():
+        return Response(status_code=404)
+    return FileResponse(f, media_type="image/svg+xml")
 
 
 @app.get("/health")

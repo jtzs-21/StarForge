@@ -1,0 +1,151 @@
+# StarForge
+
+中文太空研究 Agent。用自然语言提问，系统自动判断意图并分派给对应专家，给出一份**带来源**的回答。
+
+```
+问：木星大红斑为什么是红的 / 今晚在北京能看到什么 / 查小行星数据
+```
+
+## 快速开始
+
+```bash
+# 1. 配置（.env.example 有全部模板）
+cp .env.example .env
+#    至少填 DEEPSEEK_API_KEY；搜索与 embedding 的 key 缺失时功能降级但不报错
+
+# 2. 安装后端依赖
+uv sync            # 或 pip install -e .
+
+# 3. 构建前端（首次必须做一次）
+cd web && npm install && npm run build && cd ..
+
+# 4. 启动
+python main.py
+#    打开 http://127.0.0.1:8000/
+```
+
+一条命令同时提供前端页面（`GET /`）和 API（`/api/*`），同源，无需额外配置跨域。
+
+### 前端开发模式（改 UI 时用）
+
+构建产物没有热更新。改前端时开两个终端：
+
+```bash
+python main.py            # 终端 1：后端 8000
+cd web && npm run dev     # 终端 2：Vite 5173，/api 自动代理到 8000
+```
+
+然后开 **`http://127.0.0.1:5173/`**（注意是 5173）。改 `.vue`/`.ts`/`.css` 存盘即生效。
+
+## 架构
+
+### 请求流
+
+```
+用户提问
+   ↓
+summarize（≥10 轮时压缩历史）
+   ↓
+load_memory（统一检索：Redis 问答缓存 → Milvus 混合检索 → 搜索缓存 → 注入工作记忆）
+   ↓
+supervisor（安全门 + 路由到 7 类之一）
+   ↓
+专家：research / teach / person / observe / data / chat / refuse
+   ↓
+reviewer（研究/科普/人物经评审：只出建议，不打回）
+   ↓
+memory_postprocess（判断 skip/new/update + 提取画像）
+   ↓
+profile_updater（写画像 + 更新跨会话工作记忆）
+   ↓
+memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
+```
+
+`refuse` 直接到 END（拒绝内容不沉淀记忆）。
+
+### 记忆系统
+
+四层，职责不同：
+
+| 层 | 存哪 | 取用方式 |
+|---|---|---|
+| 工作记忆 | SQLite `working_memory` | **每轮无条件注入**（补"换会话就断片"） |
+| 用户画像 | SQLite `user_profile` | 每轮注入 |
+| 长期记忆 | Milvus `starforge_memory` | 语义 + 中文 BM25 双路 RRF 融合检索 |
+| 会话上下文 | Redis checkpointer | 按 thread_id |
+
+长期记忆的写入是**两段**：`extraction.py` 提炼出 ≤5 条（规则前置 → 保守 LLM → quote 支撑校验），
+`store.py` 逐字存原文进 Milvus。**不使用 Mem0**——原因见 [docs/memory-system.md](docs/memory-system.md) 第九节。
+
+## 配置
+
+全部经 `.env`（`src/starforge/config.py` 定义）。关键项：
+
+| 变量 | 说明 |
+|---|---|
+| `DEEPSEEK_API_KEY` | **必填**，缺失启动即报错 |
+| `TAVILY_API_KEY` / `FIRECRAWL_API_KEY` / `BOCHA_API_KEY` | 搜索，三源自动 fallback；全缺则只能靠记忆回答 |
+| `EMBEDDING_API_KEY` / `EMBEDDING_BASE_URL` / `EMBEDDING_MODEL` | 向量（阿里 DashScope） |
+| `MILVUS_URI` | 默认 `http://localhost:19530` |
+| `REDIS_URL` | 缓存与会话持久化；不可用时自动降级 |
+| `API_TOKEN` | 留空=不鉴权（本地）；非空则除 `/health` 外需 `Authorization: Bearer <token>` |
+| `JUDGE_API_KEY` 等 | 测评用的 LLM-as-judge，独立于被测模型 |
+
+## 测试
+
+三层，各管一件事：
+
+```bash
+# 1. 单元测试（离线，秒级）
+python -m pytest -q
+#    115 个。Milvus 相关用例在服务不可达时自动跳过。
+
+# 2. 端到端测评（40 题，真实调用 agent + 搜索 + judge，约 1-2 小时）
+python -m starforge.eval.run --seed --clean-redis
+python -m starforge.eval.run --mock          # 离线验证判定引擎，秒级
+#    跑完在 eval-runs/<时间戳>/ 出 report.md 与 summary.json
+
+# 3. 记忆质量度量（跑真实写入路径，给记忆质量打分）
+python -m starforge.eval.mem_run             # 默认每条 3 次取均值
+python -m starforge.eval.mem_run --mock      # 离线验证打分框架
+#    跑在 memq_ 前缀的沙箱集合上，不会碰生产记忆库
+
+# 4. 前端冒烟（需后端起着 + 前端已构建）
+cd web && npm run smoke
+#    用系统已有的 Edge/Chrome 驱动真实页面，验证渲染与记忆库弹层；
+#    不发消息、不烧模型额度。截图落在 web/.smoke/。
+```
+
+## 目录结构
+
+```
+src/starforge/
+├── api.py              FastAPI 应用（含前端产物托管）
+├── multiagent.py       LangGraph 图：15 个节点 + 3 个路由函数
+├── agents.py           各专家 agent 的构建（模型/工具/中间件/提示词）
+├── store.py            Milvus 直连：中文 analyzer + BM25 + 混合检索
+├── extraction.py       记忆提炼：规则前置 → 保守 LLM → quote 校验
+├── memory.py           记忆对外 API：保存/检索/画像/工作记忆/衰减
+├── memory_migrate.py   记忆库迁移（备份 → 重建 → 向量搬回）
+├── tools/              工具定义（搜索/抓取/NASA/观测/记忆）
+├── middleware/         日志与安全中间件
+├── routers/            HTTP 端点
+└── eval/               测评与度量
+
+web/                    Vue 3 + TypeScript + Vite 前端
+├── src/components/     ConversationList / ChatArea / MessageBubble / ChatInput / MemoryModal
+├── src/store.ts        响应式会话状态 + 流式收发
+├── src/api.ts          所有请求收口（含手写 SSE 解析）
+└── scripts/smoke.mjs   浏览器冒烟测试
+
+docs/                   改动记录、记忆系统、测评说明
+```
+
+## 已知限制
+
+- **无成本约束**：不做 token 统计，也不做按用户的预算上限。
+- **无 HITL**：没有需要人工审批的操作。
+- **单用户**：2026-09-11 移除了多用户认证，记忆与画像归属固定身份。
+- **`RESCUE_BY_KEYWORD` 默认关闭**：关键词救援有明确假阳性，未经量化验证不启用。
+- **观测类回答多不沉淀**：观星指南结构上以时效数据为主，提炼阶段多被判为"不值得长期记住"。
+  这与 30 天软删除的既有行为一致，但它是一个可见的行为差异。

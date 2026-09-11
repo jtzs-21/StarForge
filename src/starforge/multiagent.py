@@ -1,6 +1,7 @@
 import json
 import logging
 import operator
+import re
 import threading
 from typing import Annotated
 
@@ -30,8 +31,6 @@ from starforge.agents import (
     celebrity_agent,
     celebrity_agent_memory,
     data_researcher_agent,
-    memory_creator_agent,
-    memory_updater_agent,
     observer_agent,
     researcher_agent,
     researcher_agent_memory,
@@ -39,7 +38,15 @@ from starforge.agents import (
     science_teacher_agent_memory,
 )
 from starforge.cache import qa_get, qa_set, semantic_get
-from starforge.memory import load_profiles, save_profile, search_research
+from starforge.extraction import extract_memories, harvest_sources
+from starforge.memory import (
+    USER_ID,
+    delete_research,
+    load_profiles,
+    save_profile,
+    save_research,
+    search_research,
+)
 
 
 class AgentState(BaseModel):
@@ -53,6 +60,7 @@ class AgentState(BaseModel):
     review_comment: str = ""
     memory_hits: int = 0  # 是否命中缓存
     save_type: str = "skip"  # 记忆后处理结果：skip/new/update
+    topic: str = ""  # 记忆主题：memory_postprocess 判定后写入，供沉淀时复用
     profiles: list[dict] = Field(default_factory=list)
     summary: str = ""
     # load_memory 节点统一注入，全图共享（专家/监督/记忆后处理都从这读）
@@ -70,6 +78,16 @@ def _extract_json(text: str) -> str:
         if text.startswith("json"):
             text = text[4:]
     return text.strip()
+
+
+def derive_topic(answer: str, request: str = "") -> str:
+    """推导记忆主题：答案的首个一级标题 → 问题前 15 字 → 固定名。
+
+    两级兜底的理由：memory_postprocess 的 LLM 偶尔不给 topic，而主题是
+    沉淀和"按主题覆盖更新"的主键——不能为空。
+    """
+    m = re.search(r"^#\s+(.+)$", answer or "", re.M)
+    return (m.group(1).strip() if m else "") or (request or "")[:15] or "未命名"
 
 
 def _history_text(state: AgentState) -> str:
@@ -359,8 +377,12 @@ def memory_postprocess_node(state: AgentState) -> dict:
     )
     resp = llm.invoke(prompt)
     data = json.loads(_extract_json(resp.content))
+    # topic 原先被丢弃（只返回 save_type/profiles），导致下游沉淀时只能现编一个主题，
+    # 同一话题每次生成不同的 topic，按主题失效缓存/删除都会漏。
+    topic = str(data.get("topic", "")).strip() or derive_topic(state.answer, state.request)
     return {
         "save_type": data.get("save_type", "skip"),
+        "topic": topic,
         "profiles": data.get("profiles", []),
     }
 
@@ -371,15 +393,33 @@ def memory_creator_node(state: AgentState) -> dict:
     return {}
 
 
+def _write_items(state: dict, topic: str, answer: str, items: list[dict]) -> int:
+    """把已提炼的条目写入记忆库，返回写入条数。
+
+    写入是逐字存原文，不再经过任何 LLM 改写：
+    - 提炼由 starforge.extraction 负责（规则前置 + 保守 LLM + quote 校验）；
+    - 落库走 starforge.store（Milvus 直连），中文分词交给服务端 analyzer。
+    这两处替换掉了原先"creator agent 压缩 + mem0 再抽一次"的双层 LLM 路径。
+    """
+    if not items:
+        logger.info("[memory] 无可沉淀内容（主题「%s」），跳过写入", topic)
+        return 0
+    save_research(
+        topic, [it["text"] for it in items],
+        sources=harvest_sources(answer),
+        user_id=state.get("user_id") or USER_ID,
+    )
+    logger.info("[memory] 已沉淀 %d 条（主题「%s」）", len(items), topic)
+    return len(items)
+
+
 def _memory_creator_worker(state: dict) -> None:
     if not _MEMORY_PERSIST:  # 测评等场景：不沉淀记忆库
         return
     try:
-        memory_creator_agent.invoke(
-            {"messages": [
-                {"role": "user", "content": f"请将以下内容存入记忆库（topic 由你根据内容生成）：\n\n{state['answer']}"},
-            ]}
-        )
+        answer = state.get("answer", "")
+        topic = state.get("topic") or derive_topic(answer, state.get("request", ""))
+        _write_items(state, topic, answer, extract_memories(answer, topic))
     except Exception as exc:
         logger.warning("记忆创建失败（后台）: %s", exc)
 
@@ -391,22 +431,25 @@ def memory_updater_node(state: AgentState) -> dict:
 
 
 def _memory_updater_worker(state: dict) -> None:
+    """确定性覆盖更新：先提炼新内容，成功才清旧主题、写新主题。
+
+    顺序不能反：提炼可能返回空（表示这段内容不值一存），此时必须**保留旧记忆**。
+    先删后写会在提炼失败时白丢数据。
+    """
     if not _MEMORY_PERSIST:  # 测评等场景：不沉淀记忆库
         return
     try:
-        old_text = state["old_memory"] or "无"
-        old_topic = state["old_topic"]
-        memory_updater_agent.invoke(
-            {"messages": [
-                {"role": "user", "content": (
-                    f"旧记忆：{old_text}\n\n新内容：{state['answer']}\n\n"
-                    f"合并后调用 memory_save 工具存入记忆库。topic 参数必须填「{old_topic}」——这是旧记忆的主题，用于覆盖更新，禁止生成新主题。"
-                )},
-            ]}
-        )
+        answer = state.get("answer", "")
+        topic = state.get("old_topic") or state.get("topic") \
+            or derive_topic(answer, state.get("request", ""))
+        items = extract_memories(answer, topic)   # 只提炼一次，别白烧一次 LLM
+        if not items:
+            logger.info("[memory] 更新时无可沉淀内容（主题「%s」），保留旧记忆", topic)
+            return
+        delete_research(topic)  # 覆盖更新：清掉旧主题下的旧条目
+        _write_items(state, topic, answer, items)
     except Exception as exc:
         logger.warning("记忆更新失败（后台）: %s", exc)
-    return {} 
 
 
 def profile_updater_node(state: AgentState) -> dict:

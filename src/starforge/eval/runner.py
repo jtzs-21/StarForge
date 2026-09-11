@@ -173,9 +173,9 @@ def seed_memories() -> None:
 
     logger.info("预置种子记忆…")
     for s in SEEDS:
-        # infer=False：直接存中文原文，避免 Mem0 事实提取改写成英文，
-        # 导致中文问句与记忆的语义距离偏大（<0.7）而测不出记忆命中场景。
-        save_research(s["topic"], s["content"], s["sources"], infer=False)
+        # 种子存中文原文：写入链路已是逐字存原文（见 memory.save_research），
+        # 不再有 LLM 改写成英文的环节，中文问句与记忆的语义距离不会被拉开。
+        save_research(s["topic"], s["content"], s["sources"])
         # 用该主题对应的真实问句回验（而非 topic 短标签）——短标签中文 embedding
         # 相似度偏低，只有真实问句才对齐启动条件。回验从 CASES 找 seed_topic 对应 question。
         # next(...)：从 CASES 里找 seed_topic 对应的那个真实问句回验

@@ -31,22 +31,26 @@ def _hammer(fn, n=8):
         return list(ex.map(run, range(n)))
 
 
-def test_get_memory_returns_single_instance(monkeypatch):
-    """并发首次调用 _get_memory 必须只创建一个实例。"""
-    import starforge.memory as M
+def test_get_client_returns_single_instance(monkeypatch):
+    """并发首次调用 store.get_client 必须只创建一个 Milvus 客户端。
+
+    （原先测的是 memory._get_memory —— 那个 Mem0 单例已随 mem0 一起移除，
+    等价物是 store.get_client，同样是双检锁的懒加载单例。）
+    """
+    import starforge.store as S
 
     created = []
 
-    class FakeMemory:
-        def __init__(self):
+    class FakeClient:
+        def __init__(self, *a, **k):
             time.sleep(_SLOW)       # 模拟真实建连耗时，撑开竞态窗口
             created.append(id(self))
 
-    monkeypatch.setattr(M, "_mem", None)
-    monkeypatch.setattr(M.Memory, "from_config", staticmethod(lambda cfg: FakeMemory()))
+    monkeypatch.setattr(S, "_client", None)
+    monkeypatch.setattr(S, "MilvusClient", FakeClient)
 
-    got = _hammer(M._get_memory)
-    assert len(created) == 1, f"Memory.from_config 被调用了 {len(created)} 次，期望 1 次"
+    got = _hammer(S.get_client)
+    assert len(created) == 1, f"MilvusClient 被构造了 {len(created)} 次，期望 1 次"
     assert len({id(x) for x in got}) == 1, f"拿到了 {len({id(x) for x in got})} 个不同实例"
 
 

@@ -12,7 +12,6 @@ from langchain_deepseek import ChatDeepSeek
 from starforge.config import settings
 from starforge.middleware.logger import make_model_log, tool_monitor
 from starforge.middleware.safety import safety_middleware
-from starforge.tools.memory_tools import memory_save, memory_search
 from starforge.tools.nasa_tools import nasa_apod, nasa_neo
 from starforge.tools.observe_tools import observe_sky
 from starforge.tools.web_tools import fetch_web_page, search_web
@@ -141,37 +140,11 @@ def build_data_researcher():
     )
 
 
-def build_memory_creator():
-    model = _build_llm()
-    return create_agent(
-        model=model,
-        tools=[memory_save],
-        middleware=[safety_middleware, tool_monitor, make_model_log("memory_creator")],
-        system_prompt=(
-            "你是记忆创建专家。根据内容类型决定如何处理并存入记忆：\n"
-            "- 研究报告：压缩成精炼摘要，务必保留：核心结论、关键数据、重要发现、来源信息；能覆盖问题即可，不过度展开\n"
-            "- 用户偏好（位置/兴趣/习惯）：直接提取关键信息（一句话）\n"
-            "- 其他知识：提取核心要点（1-3句话）\n"
-            "处理完后调用 memory_save(content=处理后内容, topic=主题) 工具存入记忆库。"
-        ),
-    )
-
-
-def build_memory_updater():
-    model = _build_llm()
-    return create_agent(
-        model=model,
-        tools=[memory_save, memory_search],
-        middleware=[safety_middleware, tool_monitor, make_model_log("memory_updater")],
-        system_prompt=(
-            "你是记忆更新专家。用户会给你旧记忆和新内容。\n"
-            "根据内容类型决定如何合并：\n"
-            "- 研究报告：合并摘要，保留旧记忆的重要信息+新内容的补充。务必保留：核心结论、关键数据、重要发现、来源信息；能覆盖问题即可，不过度展开\n"
-            "- 用户偏好：直接替换（新值覆盖旧值）\n"
-            "- 其他知识：追加或合并成更完整的版本\n"
-            "合并完后调用 memory_save(content=合并后内容, topic=主题) 工具覆盖存入记忆库。"
-        ),
-    )
+# 注：记忆沉淀不再走 LLM agent。原先 build_memory_creator / build_memory_updater
+# 各起一个 create_agent 做"压缩/合并"，产出的内容再交给 mem0 的 infer=True 做第二次
+# 抽取——两层都不可控（实测把中文翻成英文、把"今晚21:40"当知识存）。
+# 现在由 starforge.extraction 一次提炼 + save_research(infer=False) 直接落库，
+# 见 multiagent._memory_creator_worker / _memory_updater_worker。
 
 
 def build_science_teacher(enable_search: bool = True):
@@ -249,8 +222,6 @@ researcher_agent = build_researcher()
 researcher_agent_memory = build_researcher(enable_search=False)
 observer_agent = build_observer()
 data_researcher_agent = build_data_researcher()
-memory_creator_agent = build_memory_creator()
-memory_updater_agent = build_memory_updater()
 science_teacher_agent = build_science_teacher()
 science_teacher_agent_memory = build_science_teacher(enable_search=False)
 celebrity_agent = build_celebrity()

@@ -51,13 +51,20 @@ class EvalRunner:
     async def _run_real(self, cases: list[EvalCase]) -> list[dict]:
         from langgraph.checkpoint.memory import InMemorySaver
         from starforge.middleware.logger import set_trajectory_recorder
-        from starforge.multiagent import build_multiagent, set_memory_persistence
+        from starforge.multiagent import (
+            build_multiagent, set_memory_persistence, set_working_memory,
+        )
 
         # 测评每题独立会话、跑完即弃，用内存 saver——不写持久化 Redis（避免大量 checkpoint 污染）
         graph = await build_multiagent(checkpointer=InMemorySaver())
         # 关闭记忆沉淀：防止测评答案写进长期记忆库（Milvus），否则下次同题会命中记忆、
         # 走"记忆版"不联网、导致轨迹断言失败（结果 flaky/失真）。测评结束恢复。
         set_memory_persistence(False)
+        # 同时关掉跨会话工作记忆：它是跨会话状态，会把"用户上次聊过什么"注入到每一道题里，
+        # 结果就取决于跑测评之前聊过什么——不可复现。实测踩到：工作记忆里残留着上一轮的
+        # 木星大红斑内容，而题目问的是黑洞星，模型收到无关的"之前聊到…"后没联网。
+        # 注意 `--clean-redis` 清不到它：工作记忆存在 SQLite。
+        set_working_memory(False)
         results = []
         for i, case in enumerate(cases, 1):
             recorder = []
@@ -112,6 +119,7 @@ class EvalRunner:
             results.append(self._to_dict(outcome, answer=answer, elapsed_s=round(elapsed, 2),
                                          quality=quality, content_override=content_override))
         set_memory_persistence(True)  # 测评结束恢复记忆沉淀
+        set_working_memory(True)
         return results
 
     # ── 构造结果 dict（report / persist 共用） ──

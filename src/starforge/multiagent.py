@@ -20,6 +20,21 @@ def set_memory_persistence(enabled: bool) -> None:
     global _MEMORY_PERSIST
     _MEMORY_PERSIST = enabled
 
+
+# 跨会话工作记忆开关（注入 + 更新）。
+# **测评必须关掉**：它是跨会话状态，会把"用户上次聊过什么"无条件注入到每一道题里，
+# 结果就取决于跑测评之前用户聊过什么 —— 不可复现。
+# 实测踩到：EvalRun 期间工作记忆里残留着上一轮的木星大红斑内容，而那道题问的是黑洞星，
+# 模型收到一段无关的"之前聊到…"后没去联网，轨迹断言失败。
+# 注意只有 `--clean-redis` 是不够的：工作记忆存在 SQLite，不在 Redis。
+_WORKING_MEMORY = True
+
+
+def set_working_memory(enabled: bool) -> None:
+    """开关跨会话工作记忆。测评等需要可复现的场景置 False。"""
+    global _WORKING_MEMORY
+    _WORKING_MEMORY = enabled
+
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.graph import END, START, StateGraph
@@ -507,7 +522,7 @@ def _llm_working_memory(prev: dict, request: str, answer: str) -> dict:
 
 def _working_memory_worker(state: dict) -> None:
     """后台更新跨会话工作记忆（fire-and-forget）。任何失败都不影响本次回答。"""
-    if not _MEMORY_PERSIST:  # 测评等场景：不写
+    if not (_MEMORY_PERSIST and _WORKING_MEMORY):  # 测评等场景：不读写
         return
     try:
         user_id = state.get("user_id") or USER_ID
@@ -637,9 +652,10 @@ def load_memory_node(state: AgentState) -> dict:
     #   2. 在 qa_set 之后注入 —— 否则工作记忆会被烤进 7 天 TTL 的 Redis 缓存，
     #      用户会一直看到上周的上下文；
     #   3. 绝不碰 memory_hits —— 会破坏测评的 expects_memory_high 断言。
-    wm_text = format_working_memory(load_working_memory(state.user_id))
-    if wm_text:
-        memory_text = (memory_text + "\n\n" if memory_text else "") + wm_text
+    if _WORKING_MEMORY:
+        wm_text = format_working_memory(load_working_memory(state.user_id))
+        if wm_text:
+            memory_text = (memory_text + "\n\n" if memory_text else "") + wm_text
 
     return {
         "memory_text": memory_text,

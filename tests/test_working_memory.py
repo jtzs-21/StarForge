@@ -161,6 +161,44 @@ def test_working_memory_does_not_pollute_hit_judgement(tmp_db, monkeypatch):
     assert out["old_memory"] == "" and out["old_topic"] == ""
 
 
+def test_working_memory_can_be_disabled(tmp_db, monkeypatch):
+    """测评必须能关掉工作记忆的注入 —— 否则结果不可复现。
+
+    实测踩到：EvalRun 期间工作记忆里残留着上一轮的木星大红斑内容，
+    而那道题问的是黑洞星，模型收到一段无关的"之前聊到…"后没去联网，轨迹断言失败。
+    `--clean-redis` 清不到它（工作记忆在 SQLite）。
+    """
+    from starforge import multiagent as MA
+    M.save_working_memory("上次聊了木星大红斑", ["大红斑"], user_id="u1")
+    monkeypatch.setattr(MA, "search_research", lambda *a, **k: [])
+    monkeypatch.setattr(MA, "qa_get", lambda *a, **k: None)
+    monkeypatch.setattr(MA, "qa_set", lambda *a, **k: None)
+    monkeypatch.setattr(MA, "semantic_get", lambda *a, **k: None)
+
+    MA.set_working_memory(False)
+    try:
+        out = MA.load_memory_node(MA.AgentState(request="黑洞星是什么", user_id="u1"))
+        assert "跨会话工作记忆" not in out["memory_text"], "关掉后仍在注入"
+        assert "木星大红斑" not in out["memory_text"]
+    finally:
+        MA.set_working_memory(True)
+
+    # 打开时应当注入（确认开关真的在起作用，而不是碰巧没内容）
+    out2 = MA.load_memory_node(MA.AgentState(request="黑洞星是什么", user_id="u1"))
+    assert "木星大红斑" in out2["memory_text"], "打开时没注入"
+
+
+def test_working_memory_off_by_default_when_persist_off(tmp_db, monkeypatch):
+    """两个开关都关时（测评状态），连读都不读。"""
+    from starforge import multiagent as MA
+    monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
+    called = {"n": 0}
+    monkeypatch.setattr(MA, "load_working_memory",
+                        lambda uid: called.update(n=called["n"] + 1) or {"summary": "x", "open_topics": []})
+    MA._working_memory_worker({"answer": "答案", "user_id": "u1"})
+    assert called["n"] == 0, "关闭状态下不该读工作记忆"
+
+
 def test_rule_update_only_echoes_inputs():
     """兜底更新只由【已有工作记忆 + 本轮文本】拼装，不引入任何外部知识。
 

@@ -874,6 +874,11 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         },
     }
     _progress_done = set()  # 去重：同一次工具调用只提示一次
+    # 已经放过正文的子图路径。过程性文字过滤**只能作用于每条路径的第一个块**：
+    # stream_mode="messages" 流的是 token 级增量（实测平均 1.7 字/块），
+    # 若逐块套用 _is_process_text，正文中间的常用词会被当成过程文字删掉且没有任何提示
+    # ——"大红斑正在缩小"里的 "正在" 会凭空消失。
+    _lead_done: set[str] = set()
     # 先推一个初态：确认 SSE 已连上，覆盖 supervisor/记忆检索/专家首 token 前那段"无输出空白期"，
     # 让前端不至于以为卡住。后续由工具调用/正文事件细化。
     yield {"status": "正在分析你的问题…"}
@@ -914,8 +919,12 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                         if name in _TOOL_STATUS:
                             yield {"status": _TOOL_STATUS[name]}
                     continue
-                if not c or _is_process_text(c):
+                if not c:
                     continue
+                if path_str not in _lead_done:
+                    _lead_done.add(path_str)   # 只检查一次，见上方 _lead_done 的说明
+                    if _is_process_text(c):
+                        continue
                 yield {"delta": c}
             else:  # 主图消息（闲聊等直接 LLM 的专家）
                 node = meta.get("langgraph_node", "")

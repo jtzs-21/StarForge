@@ -7,28 +7,45 @@ StarForge 是一个基于 FastAPI + LangGraph 的多智能体太空研究平台�
 借鉴腾讯 TencentDB Agent Memory 的"语义金字塔"思想，记忆被组织成四级递进结构——越往上越精炼、越贴近用户：
 
 ```
-┌─────────────────────────────────────────────────┐
-│  L3 用户画像    SQLite user_profile 表            │  家乡/兴趣/偏好（精确匹配）
-├─────────────────────────────────────────────────┤
-│  L2 场景块      Milvus 向量库 (Mem0 管理)         │  研究结论/知识（语义检索）
-├─────────────────────────────────────────────────┤
-│  L1 原子事实    Mem0 add() 内部 LLM 自动提取      │  把长内容提炼成知识点
-├─────────────────────────────────────────────────┤
-│  L0 原始对话    LangGraph conversation 字段       │  本次会话上下文
-└─────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│  L3 用户画像    SQLite user_profile 表                     │  家乡/兴趣/偏好（精确匹配）
+├──────────────────────────────────────────────────────────┤
+│  工作记忆       SQLite working_memory 表                   │  当前状态 / 待跟进话题（每轮无条件注入）
+├──────────────────────────────────────────────────────────┤
+│  L2 场景块      Milvus 向量库（store.py 直连）              │  研究结论/知识（语义 + BM25 混合检索）
+├──────────────────────────────────────────────────────────┤
+│  L1 原子事实    extraction.py 提炼                         │  把长内容提炼成知识点
+├──────────────────────────────────────────────────────────┤
+│  L0 原始对话    LangGraph conversation 字段                │  本次会话上下文
+└──────────────────────────────────────────────────────────┘
 ```
 
-每轮对话从 L0 产生，逐级沉淀：原始对话 → 事实提取 → 向量存储 → 画像升级。
+每轮对话从 L0 产生，逐级沉淀：原始对话 → 事实提炼 → 向量存储 → 画像升级。
+
+> **2026-09-11 起，记忆层不再使用 Mem0**。原因与替代方案见
+> [docs/2026-09-11-changes.md](2026-09-11-changes.md) 第二节。简言之三条：
+> 它的提取提示词硬编码（导致中文被翻成英文）、它的英文词形还原会破坏写入的中文文本
+> （实测 142 条里 46 条被破坏、96 条被清空、**完好 0 条**）、它的 `limit=` 参数被静默吞掉。
+> 现在 L1 由 `extraction.py` 做、L2 由 `store.py` 直连 Milvus。
 
 ## 二、存储分工
 
 | 存储 | 放什么 | 生命周期 | 查询方式 |
 |---|---|---|---|
-| **Milvus**（`starforge_memory` collection） | L2 记忆：向量 + metadata(topic/sources/data/created_at) | 跨会话永久 | 语义相似度（Mem0 管理） |
+| **Milvus**（`starforge_memory` collection） | L2 记忆：稠密向量 + 中文 BM25 稀疏向量 + metadata(topic/sources/created_at/user_id) | 跨会话永久 | 语义 + BM25 双路 RRF 融合 |
 | **SQLite**（`starforge_memory.db` → `user_profile` 表） | L3 画像：key/value | 永久 | 精确查表 |
-| **内存**（LangGraph InMemorySaver） | L0 对话历史 `conversation` | 本次会话（重启丢失） | checkpointer 按 thread_id |
+| **SQLite**（`starforge_memory.db` → `working_memory` 表） | 跨会话工作记忆：summary + open_topics | 永久 | 按身份取一行 |
+| **Redis**（checkpointer） | L0 对话历史 `conversation` | 跨重启 | checkpointer 按 thread_id |
 
-**核心分工**：知识靠"语义找"（Milvus 向量），画像靠"精确记"（SQLite 表），对话靠"临时存"（内存）。
+**核心分工**：知识靠"混合检索找"（Milvus），画像与工作状态靠"精确记"（SQLite），对话靠"按会话存"（Redis）。
+
+**长期记忆 vs 工作记忆**（易混，单列）：
+
+| | 长期记忆（L2） | 工作记忆 |
+|---|---|---|
+| 内容 | 具体事实、研究结论 | 当前状态摘要、未聊完的话题 |
+| 取用 | **按相关性检索**，可能检索不到 | **每轮无条件注入**，不依赖检索 |
+| 补什么洞 | 用户问过的知识不用重查 | 换了会话仍知道刚才在聊什么 |
 
 ## 三、记忆写入流程（L1 提取 + L2 存储）
 
@@ -37,58 +54,85 @@ StarForge 是一个基于 FastAPI + LangGraph 的多智能体太空研究平台�
 ```
 AI 回答（几百字的研究结论）
    │
-   ▼ ① save_research() 调 split_text 切分
-   长内容按 500 字符切块（不够 500 字 = 1 块）
+   ▼ ① extraction.extract_memories(answer, topic)  —— 一次提炼，出 ≤5 条
+   规则前置（丢工具叙述/时效数据/Markdown 脚手架）
+     → 保守 LLM（明确允许返回空、禁止推测）
+     → quote 支撑校验 → 硬上限 5 条
    │
-   ▼ ② 每块调 mem.add(text, user_id, metadata={topic, sources})
+   ▼ ② save_research(topic, [每条正文], sources=harvest_sources(answer))
+   逐字存原文，**不再经任何 LLM 改写**
    │
-   ▼ ③ Mem0 infer=True：LLM 事实提取
-   LLM 读这一块，按知识点提炼成多条独立原子事实
-   │
-   ▼ ④ 存进 Milvus
-   每条独立 hash、独立 id、同 topic
+   ▼ ③ 每块取 embedding → store.insert_rows 写进 Milvus
+   text 字段由服务端中文 analyzer 建索引，sparse 由 BM25 函数自动生成
 ```
 
 **关键点**：
-- **切分（split_text）**：我们做的，按固定 500 字符硬切，用于控制 embedding 粒度
-- **提取（Mem0 infer）**：Mem0 做的，LLM 按语义把一块内容拆成多条知识点
-- 最终 Milvus 条数 = 切分块数 × 每块提取的事实数
-- **提取失败兜底**：LLM 偶发返回空 `memory`（认为没有值得提取的事实）时，`add()` 静默不写入 → `save_research` 检测 `results` 为空，改用 `infer=False` 直接存原文，保证记忆不丢（详见"踩坑记录"）
+- **提炼（extraction.py）**：把"什么值得长期记住"这一步显式做出来，而不是交给第三方库的隐藏提示词
+- **切分（split_text）**：只对超过 500 字的单条做硬切，控制 embedding 粒度
+- **写入是 verbatim**：没有再让任何模型改写文本，所以不存在"中文被翻成英文"
+- **没有值得记的就一条都不写**：`extract_memories` 返回空是**正常结果**（闲聊、纯时效的观测计划等），不是失败
+
+### 为什么 quote 校验是三级判定
+
+提炼时要求模型给出「支撑这句话的原文片段」，**片段在原文里找不到依据就丢弃该条**——这是最便宜的防编造闸，不需要额外 LLM 调用。
+
+判定分三级，从严到宽：`精确子串 → 归一化（去空白标点）后子串 → bigram 包含度 ≥0.9`。
+
+只用第一级会出问题：原文「观测前让眼睛适应黑暗约 **20** 分钟」（有空格）与模型写的「约20分钟」
+会让精确子串失败，**几乎所有好条目被误判成编造**——实测因此丢掉 0.128 分。第三级的 0.9 阈值
+仍能拦住凭空生成的句子。
 
 ### 记忆后处理节点
 
 所有专家回答后都走 `memory_postprocess_node`，LLM 判断如何处理：
 
 ```
-memory_postprocess（判断 skip/new/update）
+memory_postprocess（判断 skip/new/update，并产出 topic）
    │ 同时提取用户画像（L3）
    ▼
-profile_updater（画像写 SQLite）
+profile_updater（画像写 SQLite；**并触发跨会话工作记忆的后台更新**）
    │
    ▼ route_after_memory_postprocess
-   new → memory_creator（Mem0.add 存新记忆）
-   update → memory_updater（合并旧+新，强制复用旧 topic）
+   new → memory_creator（后台线程：extract_memories → save_research）
+   update → memory_updater（后台线程：先提炼，成功才删旧主题再写新的）
    skip → 结束
 ```
+
+**注意 `update` 的顺序**：先提炼，**成功才**删旧主题。反过来写会在提炼为空时白丢数据——
+而"提炼为空"是正常结果。代码里有注释和回归测试锁住这一点。
 
 ## 四、记忆读取流程（检索 + 阈值 + 衰减 + 软删除）
 
 `search_research(query)` 是核心检索函数，三道关卡：
 
 ```
-Mem0.search() 混合检索（语义 + BM25 + 实体 加性融合）
+store.search_dense()   语义检索 → 原始余弦
+store.search_sparse()  BM25 全文检索 → BM25 得分（量级 3~12）
    │
-   ▼ ① 相关度阈值
-   score < min_score（默认 0.75）直接丢弃
+   ▼ ① RRF 融合（k=60）
+   score = Σ 1/(60 + rank + 1)     ← 按**排名**融合，不看分数量纲
    │
-   ▼ ② 时间衰减
-   超过 30 天的记忆：score *= 0.98 ^ (age - 30)
+   ▼ ② 相关度阈值
+   entity.semantic_score（原始余弦）< min_score（默认 0.75）丢弃
    │
-   ▼ ③ 软删除
+   ▼ ③ 时间衰减
+   超过 30 天的记忆：score 与 semantic_score 同乘 0.98 ^ (age - 30)
+   │
+   ▼ ④ 软删除
    超过 30 天默认不返回（include_old=True 才放行）
    │
    ▼ 排序取 top-k
 ```
+
+**为什么用 RRF 而不是加权求和**：两路分数量纲完全不同（余弦 0~1，中文 BM25 可达 10+），
+加权必须先归一化——而归一化正是旧实现翻车的地方（mem0 的融合分对中文标定错误，
+相关记忆被压到 0.4~0.5，与不相关的 0.29~0.35 难以区分）。RRF 只看排名，绕开这个问题。
+
+**两个分数语义不同，不能混用**：
+- `entity.semantic_score` = **原始余弦**，`load_memory_node` 用 `>= 0.7` 判断 `memory_high`
+- `score` = RRF 融合值（约 1/61 起），**只用于排序**
+
+**降级**：BM25 分支异常时退化为纯语义检索——绝不退化为零召回。
 
 ### 统一记忆加载（load_memory 节点）
 
@@ -105,14 +149,18 @@ if not memories and any(w in request for w in ("问过", "记得", "回忆", "�
 
 ### 阈值 min_score
 
-- 默认 **0.75**：高精度，只召回高度匹配的记忆（如"木星大红斑"0.85、"地心说"0.79）
-- **记忆回顾场景**：load_memory 命中为空时降到 **0.65** 重试，避免"问以前的内容却说不记得"
-- 中文场景 Mem0 融合分数偏低（相关记忆常在 0.3~0.65），需要召回中等相关记忆时可下调 min_score
+- 默认 **0.75**，作用在**原始余弦**上：高精度，只召回高度匹配的记忆
+- **记忆回顾场景**：`load_memory_node` 命中为空时用 `include_old=True` 重试，放行旧记忆
+- 阈值**没有**因为引入 BM25 而放宽。代码里留了一个 `RESCUE_BY_KEYWORD` 开关
+  （BM25 前 3 命中即使余弦不达标也放行），**默认关闭**：实测「今晚能看到什么」
+  会把一条黑洞记忆捞进来（BM25 命中的是"看到"这个常用词），而这条查询的正确答案
+  其实是"没有相关记忆"。要打开必须先有量化对比数据。
 
 ### 时间衰减与软删除
 
-- **时间戳**：Mem0 自动在每条 metadata 写入 `created_at`/`updated_at`，无需手动
-- **时间衰减**：`score *= 0.98 ^ (age - DECAY_DAYS)`，每天衰减 2%，约 35 天权重减半
+- **时间戳**：写入时由 `save_research` 写进 `metadata.created_at`（不再依赖第三方库自动写）
+- **时间衰减**：`score *= 0.98 ^ (age - DECAY_DAYS)`，每天衰减 2%，约 35 天权重减半。
+  **同时作用于 `score` 与 `semantic_score`**，保证排序与过滤口径一致
 - **软删除**：超过 30 天默认不参与检索（`include_old=False`），不是物理删除
 - **显式回溯**：用户问"去年/以前/很久"时，`load_memory_node` 检测关键词设置 `include_old=True`，放行旧记忆
 
@@ -131,6 +179,30 @@ START → summarize → load_memory → supervisor → 各专家 → ...
 
 `_history_text` 注入时读 `summary + conversation`（摘要 + 最近对话）。
 
+### 跨会话工作记忆（补"换会话就断片"的洞）
+
+上面的 `summary` 是**按会话**的，活在 thread checkpointer 里。会话 A 聊完木星大红斑，
+用户在会话 B 问「那它会消失吗」——原句里没有"木星"，语义检索必然命不中，B 完全不知道在说什么。
+
+工作记忆（SQLite `working_memory` 表）解决这个：存 `summary` + `open_topics`，
+**每轮无条件注入**，不依赖检索命中。
+
+- **写**：`profile_updater_node`（每轮末尾，后台线程）调 LLM 合并；失败退化为规则更新
+  （规则版只由已有记忆 + 本轮文本拼装，不可能编造）
+- **读**：`load_memory_node` 注入到 `memory_text`
+- **重置**：`DELETE /api/memory/working-memory`（删会话**不会**清它——两者作用域不同）
+
+三个必须遵守的约束（都有回归测试）：
+
+1. **只注入 `memory_text`，不碰 `memory_hits` / `memory_high`** —— 后者由 Milvus 命中派生，
+   混进去会把 `memory_high` 抬成 True，让专家走"无搜索 agent"——等于用一句摘要骗系统说
+   "记忆已覆盖"，从此不再联网。
+2. **在 `qa_set` 之后注入** —— 否则工作记忆会被烤进 7 天 TTL 的 Redis 缓存，
+   用户会一直看到上周的上下文。
+3. **放在 `profile_updater_node` 而不是 `summarize_node`** —— 后者在图开头跑，
+   那时 `state.answer` 还是上一轮的残留；用户答完就切会话的话这一轮永远进不去，
+   而"切会话能接上"恰恰是它要解决的事。
+
 ## 六、记忆管理 API
 
 所有路由前缀 `/api/memory`：
@@ -144,6 +216,11 @@ START → summarize → load_memory → supervisor → 各专家 → ...
 | POST | `/search` | 语义检索 |
 | GET | `/profiles` | 用户画像列表 |
 | DELETE | `/delete/topic/{topic}` | 按主题删除 |
+| GET | `/working-memory` | 跨会话工作记忆（summary + open_topics） |
+| DELETE | `/working-memory` | 清空工作记忆 |
+
+前端消费这些端点的是记忆库弹层（`web/src/components/MemoryModal.vue`）——
+在这之前它们**调用 0 处**，是死代码。
 
 ## 七、搜索工具：三源 fallback 链
 
@@ -163,30 +240,60 @@ FallbackProvider([
 
 ```
 src/starforge/
-├── memory.py        # 记忆存储/检索/画像（L1-L3 落地）
-├── agents.py        # 工具 + 专家 Agent 创建
-├── multiagent.py    # LangGraph 节点编排 + stream_answer
+├── store.py           # Milvus 直连：建表/中文 analyzer/混合检索/CRUD（取代 mem0）
+├── extraction.py      # L1 提炼：规则前置 → 保守 LLM → quote 校验 → 上限 5
+├── memory.py          # 记忆对外 API：save/search/list/delete + 画像 + 工作记忆 + 衰减
+├── memory_migrate.py  # 记忆库迁移：备份 → 重建（中文 analyzer）→ 原向量搬回
+├── agents.py          # 工具 + 专家 Agent 创建
+├── multiagent.py      # LangGraph 节点编排 + stream_answer
 ├── tools/
-│   ├── search.py    # SearchProvider / FallbackProvider
-│   └── fetch.py     # fetch_text（网页正文提取）
+│   ├── search.py      # SearchProvider / FallbackProvider
+│   └── fetch.py       # fetch_text（网页正文提取）
 ├── routers/memory.py  # 记忆管理 API
-└── schemas/memory.py  # 记忆相关 Pydantic 模型
+├── schemas/memory.py  # 记忆相关 Pydantic 模型
+└── eval/
+    ├── memquality.py  # 记忆质量度量：fixture/沙箱/评分
+    ├── mem_run.py     # 度量 CLI（python -m starforge.eval.mem_run）
+    └── datasets/memquality/*.yaml   # 4 条度量 fixture
 ```
+
+分层职责：`store.py` 只管"怎么跟 Milvus 打交道"，`extraction.py` 只管"什么值得记"，
+`memory.py` 是领域逻辑（衰减、软删除、缓存、画像、工作记忆）。
 
 ## 九、设计权衡
 
 | 决策 | 原因 |
 |---|---|
-| Milvus 存向量 + SQLite 存画像 | 向量检索快、画像需精确匹配，各司其职 |
-| 用 Mem0 而非手写 | Mem0 成熟稳定（事实提取/混合检索/去重），效果有保障 |
-| 相关度阈值 min_score 默认 0.75 | 过滤低质量记忆，避免噪声污染；中文融合分数偏低，可下调（记忆回顾场景用 0.65） |
+| Milvus 存向量 + SQLite 存画像/工作记忆 | 向量检索快、结构化状态需精确匹配，各司其职 |
+| **不用 Mem0，自建提炼 + 直连 Milvus** | 见下方"为什么反过来" |
+| 相关度阈值 min_score 默认 0.75（作用在原始余弦） | 过滤低质量记忆，避免噪声污染 |
+| 阈值不因引入 BM25 而放宽 | 关键词救援有明确假阳性（见四节末尾），未经量化不启用 |
 | 时间衰减 + 软删除 | 旧记忆自动降权/隐藏，除非用户显式回溯 |
-| 10 轮摘要 | 控制短期记忆上下文窗口，避免撑爆 |
+| 10 轮摘要 + 跨会话工作记忆 | 前者控制单会话上下文窗口，后者解决换会话就断片 |
 | 三源搜索 fallback | 单个搜索 API 配额/网络不稳定时自动切换 |
+
+**为什么反过来（2026-09-11 的结论）**：原表格写的是"用 Mem0 而非手写，因为它成熟稳定"。
+实测推翻了这个判断——它的三处行为对我们是净损害：
+
+1. **提取提示词硬编码**在 `_add_to_vector_store` 里（"每条可记忆信息都必须捕获"），
+   调用方传的 `prompt=` 只进 user prompt，压不过它。结果是中文被翻成英文
+   （度量里 4/12 次）、"今晚21:40"这类时效数据被当知识存。
+2. **`lemmatize_for_bm25` 用英文 spaCy 处理中文，且在写入和查询两侧都跑**。
+   实测 142 条记忆里 46 条 `text` 被破坏（"卡尔·萨根"41 字传记被还原成 "day"）、
+   96 条被清空、**完好 0 条**。BM25 对我们的数据 100% 失效。
+3. **`Memory.search()` 的 `limit=` 被 `**kwargs` 静默吞掉**，"超量召回"那行代码从未生效。
+
+"成熟稳定"是对英文场景而言的。中文 + 我们这种内容类型下，它的默认行为是错的，
+而**默认行为改不动**——这才是决定自建的根本原因。
 
 ## 十、踩坑记录（2026-08-25）
 
 当天排查"记忆系统坏了"过程中遇到的一系列问题与最终解决办法，按排查顺序记录。
+
+> ⚠️ **本节是历史记录**（2026-08-25，当时仍在用 Mem0）。里面提到的
+> `Mem0.search()` 融合行为、`infer=True` 空返回等，都是**当时**的现象；
+> 2026-09-11 剥离 Mem0 后这些代码路径已不存在。保留它是为了记住
+> "为什么当时会那么判"，以及哪些坑是换了实现之后才真正消失的。
 
 ### 1. 问以前的内容却不记得
 

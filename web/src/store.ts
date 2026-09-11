@@ -46,7 +46,15 @@ function persist(): void {
   }
 }
 
-export function curSession(): Session {
+/**
+ * 建立"当前会话一定存在"这个不变量。
+ *
+ * 必须显式调用（初始化时 + 每次换 curId 后）：`curSession()` 会被 computed 调用
+ * （canRetry / 聊天区的 messages），**在 computed 里改响应式状态会触发依赖变化
+ * 与重算**，首次渲染时若会话不存在就有递归更新的风险。提前建好之后，
+ * curSession() 就退化成一次纯查找。
+ */
+function ensureSession(): Session {
   let s = state.sessions.find(x => x.id === state.curId)
   if (!s) {
     s = { id: state.curId, messages: [], ts: Date.now() }
@@ -55,22 +63,32 @@ export function curSession(): Session {
   return s
 }
 
+/** 取当前会话。调用方必须先保证不变量成立（见 ensureSession）。 */
+export function curSession(): Session {
+  return ensureSession()
+}
+
+ensureSession()  // 模块加载即建立不变量，让首次渲染就是纯查找
+
 export const sortedSessions = computed(() =>
   state.sessions.slice().sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)))
 
 export const canRetry = computed(() =>
   !state.streaming && curSession().messages.some(m => m.role === 'user'))
 
-export function switchTo(id: string): void {
+/** 换会话后立刻重建不变量，别留给渲染期去补建。 */
+function setCurrent(id: string): void {
   state.curId = id
   sessionStorage.setItem(THREAD_KEY, id)
+  ensureSession()
+}
+
+export function switchTo(id: string): void {
+  setCurrent(id)
 }
 
 export function newSession(): void {
-  const id = mkId()
-  sessionStorage.setItem(THREAD_KEY, id)
-  state.curId = id
-  curSession()
+  setCurrent(mkId())
 }
 
 export async function removeSession(id: string): Promise<void> {
@@ -78,10 +96,7 @@ export async function removeSession(id: string): Promise<void> {
   persist()
   try { await deleteThread(id) } catch { /* 服务端删不掉不影响本地体验 */ }
   if (id === state.curId) {
-    const next = state.sessions[0]?.id ?? mkId()
-    sessionStorage.setItem(THREAD_KEY, next)
-    state.curId = next
-    curSession()
+    setCurrent(state.sessions[0]?.id ?? mkId())
   }
 }
 

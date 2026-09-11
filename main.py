@@ -1,10 +1,13 @@
-"""StarForge 启动入口：python main.py
+r"""StarForge 启动入口：python main.py
 
-    .venv\Scripts\python.exe main.py api
+    .venv\Scripts\python.exe main.py
 
-    http://localhost:8000/
+    http://127.0.0.1:8000/
 
-FastAPI 一个服务同时提供前端页面（GET /）和 API（/api/*），一键启动即可。
+FastAPI 一个服务同时提供前端（GET /，来自 web/dist 的构建产物）和 API（/api/*）。
+前端改了要先构建：cd web && npm run build
+
+（上面的 r""" 是 raw 字符串：路径里的 \S 会被当成非法转义序列报警告。）
 """
 import uvicorn
 

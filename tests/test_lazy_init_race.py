@@ -9,6 +9,7 @@
 
 触发场景很日常：进程启动后第一个请求还在后台存记忆（实测 ~25s），用户又问了下一个问题。
 """
+import itertools
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -77,7 +78,12 @@ def test_get_redis_returns_single_instance(monkeypatch):
 
 
 def test_embed_client_created_once(monkeypatch):
-    """并发首次调用 _embed 只应创建一个 OpenAI 客户端（调用本身被假客户端吸收）。"""
+    """并发首次调用 _embed 只应创建一个 OpenAI 客户端（调用本身被假客户端吸收）。
+
+    **每个线程用不同文本**：`_embed_cached` 是 lru_cache，同文本会被合并成一次调用，
+    那样只有一个线程会走到加锁路径，测试就测不到锁了（而且会假通过）。
+    不同文本才让 8 个线程真正并发争锁。
+    """
     import starforge.cache as C
 
     created = []
@@ -93,9 +99,12 @@ def test_embed_client_created_once(monkeypatch):
                 "create": staticmethod(lambda **kw: FakeResp()),
             })()
 
+    C._embed_cached.cache_clear()   # lru_cache 跨测试存活，先清干净
     monkeypatch.setattr(C, "_embed_client", None)
     monkeypatch.setattr(C, "OpenAI", FakeOpenAI)
 
-    got = _hammer(lambda: C._embed("测试"))
+    seq = itertools.count()          # _hammer 只传 fn()，用闭包给每次调用一个不同文本
+    got = _hammer(lambda: C._embed(f"测试文本{next(seq)}"), n=8)
     assert len(created) == 1, f"OpenAI 客户端被创建了 {len(created)} 次，期望 1 次"
     assert all(g == [0.1, 0.2] for g in got)
+    C._embed_cached.cache_clear()

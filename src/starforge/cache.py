@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import threading
+from functools import lru_cache
 
 import redis
 from openai import OpenAI
@@ -87,8 +88,8 @@ _embed_client = None
 _embed_lock = threading.Lock()
 
 
-def _embed(query: str) -> list[float]:
-    """调阿里 DashScope 生成 query 的 embedding 向量（与记忆系统同一模型）。线程安全。"""
+def _get_embed_client() -> OpenAI:
+    """懒加载 embedding 客户端（双检锁，线程安全）。"""
     global _embed_client
     if _embed_client is None:
         with _embed_lock:
@@ -97,8 +98,31 @@ def _embed(query: str) -> list[float]:
                     api_key=settings.embedding_api_key,
                     base_url=settings.embedding_base_url,
                 )
-    resp = _embed_client.embeddings.create(model=settings.embedding_model, input=query)
-    return resp.data[0].embedding
+    return _embed_client
+
+
+@lru_cache(maxsize=512)
+def _embed_cached(query: str) -> tuple[float, ...]:
+    """带进程内记忆化的 embedding。
+
+    **为什么值得缓存**：实测一次 `load_memory_node` 会对**同一段提问文本调用 4 次**
+    embedding —— qa_get / search_research / semantic_get 各走一条路径，还有重试。
+    每次都是一次网络往返（实测单次 0.5~1.7s），而这 4 次的结果必然完全相同。
+
+    embedding 是确定性的（无采样、无温度），同文本必然同向量，所以记忆化安全。
+    `lru_cache` 自带线程安全，容量上限 512 条足够覆盖单次会话的全部查询。
+    返回 tuple 而不是 list：否则调用方拿到的是缓存里的同一个对象，改一下会污染缓存。
+    """
+    resp = _get_embed_client().embeddings.create(model=settings.embedding_model, input=query)
+    return tuple(resp.data[0].embedding)
+
+
+def _embed(query: str) -> list[float]:
+    """调阿里 DashScope 生成 query 的 embedding 向量（与记忆系统同一模型）。
+
+    带进程内缓存；返回新 list，调用方可安全持有/传递。
+    """
+    return list(_embed_cached(query))
 
 
 def _cosine(a: list[float], b: list[float]) -> float:

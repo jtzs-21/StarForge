@@ -44,7 +44,7 @@ from starforge.memory import load_profiles, save_profile, search_research
 
 class AgentState(BaseModel):
     request: str = ""
-    user_id: str = "starforge"  # 当前登录用户（多用户隔离；默认兼容单用户）
+    user_id: str = "starforge"  # 记忆/画像归属身份（单用户，取自 settings.user_id）
     next: str = ""  # supervisor 路由结果：research/teach/person/observe/data/chat/refuse
     answer: str = ""
     review_pass: bool = False  # 评审是否通过（仅记录，不再驱动打回）
@@ -712,9 +712,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # LangGraph 的执行运行时（Runtime） 会自动检测并穿透这个内部的 ainvoke 调用，将其内部产生的流式消息（LLM Token、工具调用等）实时透传出来，
     # 并为它们打上 ('researcher:<run_id>', ...) 这样的路径标签。
     graph = graph or await build_multiagent()
-    # thread_id 形如 "{user_id}:{session}"，从它解出当前用户供 LangSmith metadata + 记忆检索用
-    user_id = thread_id.split(":", 1)[0] if ":" in thread_id else settings.user_id
-    # metadata 注入 LangSmith trace，便于在后台区分是哪个 web 会话/用户的哪次请求
+    # 单用户身份：记忆/画像归属固定为配置里的 USER_ID（多用户认证已移除）
+    user_id = settings.user_id
+    # metadata 注入 LangSmith trace，便于在后台区分是哪个 web 会话的哪次请求
     config = {
         "configurable": {"thread_id": thread_id},
         "metadata": {

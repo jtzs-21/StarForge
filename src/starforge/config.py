@@ -41,11 +41,6 @@ class Settings(BaseSettings):
     cors_origins: str = "*"
     # 网页抓取超时（秒）。之前多源 403/timeout 让 eval 每题拖 15s+，默认收紧到 10。
     fetch_timeout: float = 10.0
-    # 多用户认证：JWT 签名密钥 + token 有效期（秒）。auth_secret 必须设，否则登录不可用。
-    auth_secret: str = ""
-    auth_token_ttl: int = 86400  # 24h
-    # 用户库位置（独立于记忆/画像库）
-    users_db_path: str = "starforge_users.db"
 
     def validate_web(self) -> list[str]:
         """Web 启动前的配置自检：核心必填缺失直接报错；可选能力缺失返回 warning 文案。

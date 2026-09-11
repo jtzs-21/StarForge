@@ -35,13 +35,13 @@
     -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
   }
   ::selection { background: var(--beam); color: var(--star); }
-  #input, .login-card input { caret-color: var(--beam); }
+  #input { caret-color: var(--beam); }
   ::-webkit-scrollbar { width: 8px; height: 8px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: var(--beam-24); }
   ::-webkit-scrollbar-thumb:hover { background: var(--beam-40); }
   :focus-visible { outline: 1px solid var(--beam); outline-offset: 2px; }
-  #input:focus-visible, .login-card input:focus-visible { outline: none; }
+  #input:focus-visible { outline: none; }
   button { font-family: inherit; border-radius: 0; cursor: pointer; }
   input, textarea { border-radius: 0; font-family: inherit; }
 
@@ -128,7 +128,6 @@
   }
   #main header h2 { font-size: 13px; font-weight: 500; letter-spacing: .14em; color: var(--star-80); }
   #main header .tid { font-family: var(--font-mono); font-size: 10px; letter-spacing: .08em; color: var(--star-62); }
-  #logout-btn { margin-left: auto; }
   #chat { flex: 1; overflow-y: auto; padding: 36px 28px 20px; }
 
   /* ── 投影：问答 ── */
@@ -243,51 +242,6 @@
     letter-spacing: .1em; color: var(--star-62); text-align: center;
   }
 
-  /* ── 登录：穹顶之下的入口 ── */
-  /* 未登录时应用壳整体隐去，遮罩下只透出穹顶星空，不泄露会话与已登录界面 */
-  body.gate #sidebar, body.gate #main { visibility: hidden; }
-  #login-overlay {
-    position: fixed; inset: 0; z-index: 999;
-    display: flex; align-items: center; justify-content: center;
-    background: rgba(5,10,24,.86);
-  }
-  #login-overlay.hidden { display: none; }
-  .login-card {
-    position: relative; width: min(400px, 92vw);
-    padding: 44px 40px; text-align: left;
-    background: var(--fog-92); border: 1px solid var(--beam-24);
-  }
-  /* 穹顶地平线：卡片上缘的一道蓝光，与背景地平线同语汇 */
-  .login-card::before {
-    content: ""; position: absolute; left: 0; right: 0; top: -1px; height: 1px;
-    background: linear-gradient(90deg, transparent, var(--beam) 30%, var(--beam) 70%, transparent);
-  }
-  .login-card h1 { font-size: 21px; font-weight: 600; letter-spacing: .1em; color: var(--star); }
-  .login-card .sub {
-    font-family: var(--font-mono); font-size: 10px; letter-spacing: .18em;
-    color: var(--star-62); margin: 8px 0 32px; text-transform: uppercase;
-  }
-  .login-card input {
-    width: 100%; background: rgba(5,10,24,.7); border: 1px solid var(--beam-24);
-    padding: 13px 15px; color: var(--star); font-size: 14.5px; margin-bottom: 12px;
-    outline: none; transition: border-color .16s ease-out;
-  }
-  .login-card input::placeholder { color: var(--star-62); }
-  .login-card input:focus { border-color: var(--beam); }
-  .login-actions { display: flex; gap: 10px; margin-top: 10px; }
-  .login-actions button {
-    flex: 1; padding: 13px; border: none; font-size: 14px; font-weight: 600; letter-spacing: .1em;
-    transition: background .16s ease-out, color .16s ease-out;
-  }
-  #login-btn { background: var(--beam); color: var(--ink); }
-  #login-btn:hover { background: var(--star); }
-  #register-btn { background: transparent; color: var(--beam); border: 1px solid var(--beam-40); }
-  #register-btn:hover { background: var(--beam-12); color: var(--star); border-color: var(--beam); }
-  .login-err {
-    font-family: var(--font-mono); font-size: 11px; letter-spacing: .04em;
-    color: var(--beam); min-height: 16px; margin-top: 12px;
-  }
-
   @media (max-width: 860px) {
     #sidebar { width: 190px; }
     #chat { padding: 26px 20px 16px; }
@@ -303,7 +257,7 @@
   }
 </style>
 </head>
-<body class="gate">
+<body>
 <!--
 THESIS: 每一次提问都是一次仰观。穹顶弧面占据视野上缘，回答自穹顶沿投影光路落下，提问发生在
   地平线处。它拒绝的品类默认是"左侧会话栏 + 居中消息流 + 底部输入框"的聊天三件套，以及
@@ -340,7 +294,6 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     <header>
       <h2>对话</h2>
       <div class="tid" id="tid-label"></div>
-      <button id="logout-btn" class="btn-util" style="display:none">退出</button>
     </header>
     <main id="chat"></main>
     <footer>
@@ -353,20 +306,6 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
       <div class="hint">每轮最多 6 次工具调用 · 会话上下文自动保留 · 回答均标注来源</div>
     </footer>
   </section>
-
-  <div id="login-overlay">
-    <div class="login-card">
-      <h1>🔭 StarForge</h1>
-      <div class="sub">Space Research Agent</div>
-      <input id="login-email" type="email" placeholder="邮箱" autocomplete="username">
-      <input id="login-password" type="password" placeholder="密码" autocomplete="current-password">
-      <div class="login-err" id="login-err"></div>
-      <div class="login-actions">
-        <button id="login-btn">登录</button>
-        <button id="register-btn">注册</button>
-      </div>
-    </div>
-  </div>
 
 <script>
 /* 穹顶星空：星点绕天极缓慢自转，纵向椭圆压缩模拟穹顶透视。尊重 prefers-reduced-motion。 */
@@ -430,8 +369,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
 })();
 </script><script>
   // ── 会话存储：localStorage 存所有会话消息；sessionStorage 存当前线程 id ──
-  let currentUserId = sessionStorage.getItem("starforge_user_id") || ""; // 当前登录用户 id，用于按用户隔离本地会话
-  function lsKey() { return "starforge_sessions_" + (currentUserId || "anon"); }
+  function lsKey() { return "starforge_sessions"; }  // 单用户：本地会话存一份
   const MAX_SESSION_MESSAGES = 50; // 单会话最多保留消息条数：防 localStorage 无限涨、页面渲染卡。
                                    // 只影响前端显示/存储；agent 上下文由后端 checkpoint+摘要管理，不受影响。
   function loadSessions() { try { return JSON.parse(localStorage.getItem(lsKey())) || []; } catch { return []; } }
@@ -460,76 +398,11 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   const tidLabel = document.getElementById("tid-label");
   let streaming = false, abortC = null, stopped = false; // 生成中状态 + 本次中止控制器
 
-  // ── 多用户登录：token 存 sessionStorage；无 token 显示登录遮罩，登录/注册成功后放行 ──
-  const TOKEN_KEY = "starforge_token";
-  function setToken(t) { if (t) sessionStorage.setItem(TOKEN_KEY, t); else sessionStorage.removeItem(TOKEN_KEY); }
-  function getToken() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
-  function showLogin() { document.getElementById("login-overlay").classList.remove("hidden"); }
-  function hideLogin() { document.getElementById("login-overlay").classList.add("hidden"); }
-
-  async function doAuth(url, body, isForm) {
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: isForm ? {"Content-Type":"application/x-www-form-urlencoded"} : {"Content-Type":"application/json"},
-      body: isForm ? new URLSearchParams(body).toString() : JSON.stringify(body),
-    });
-    const data = await resp.json().catch(()=>({}));
-    if (!resp.ok) throw new Error(data.detail || data.message || ("请求失败 " + resp.status));
-    return data;
-  }
-
-  function bindLogin() {
-    const email = document.getElementById("login-email"), pw = document.getElementById("login-password");
-    const err = document.getElementById("login-err");
-    async function handleLogin(e) {
-      e.preventDefault(); err.textContent = "";
-      try {
-        const d = await doAuth("/auth/jwt/login", {username: email.value.trim(), password: pw.value}, true);
-        setToken(d.access_token);
-        // 拿当前用户 id 作为本地会话的分隔 key；取不到就不缓存 key，视为登录失败，避免落入 anon 混用。
-        const me = await fetch("/users/me", {headers: authHeaders()}).then(r => r.json());
-        if (!me.id) throw new Error("无法获取用户信息");
-        currentUserId = me.id; sessionStorage.setItem("starforge_user_id", currentUserId);
-        reloadSessions();
-      } catch(ex) {
-        setToken(""); sessionStorage.removeItem("starforge_user_id"); currentUserId = "";  // 失败回退，避免半登录卡死
-        err.textContent = ex.message;
-      }
-    }
-    async function handleRegister(e) {
-      e.preventDefault(); err.textContent = "";
-      try {
-        await doAuth("/auth/register", {email: email.value.trim(), password: pw.value}, false);
-        err.textContent = "注册成功，请直接登录";
-      } catch(ex) { err.textContent = ex.message; }
-    }
-    document.getElementById("login-btn").onclick = handleLogin;
-    document.getElementById("register-btn").onclick = handleRegister;
-  }
-
-  // 登录/登出后强制整页重载：sessions/curId 等在页面加载时初始化一次，纯 JS 重载清不干净
-  // 旧用户状态（旧 DOM、旧 user 标记）。整页 reload 让页面按当前用户重新初始化，彻底隔离。
-  function reloadSessions() {
-    location.reload();
-  }
-
-  function renderLoginState() {
-    const logout = document.getElementById("logout-btn");
-    if (!getToken()) {
-      // 未登录：整个应用壳隐去（body.gate），只留穹顶星空作登录背景
-      document.body.classList.add("gate");
-      showLogin(); if (logout) logout.style.display = "none"; return;
-    }
-    document.body.classList.remove("gate");
-    hideLogin(); if (logout) logout.style.display = "";
-  }
-
-  // API 鉴权：优先带登录 token；无则退回页面 <meta> 的 API_TOKEN（兼容）。
+  // API 鉴权：带页面 <meta> 注入的 API_TOKEN（服务端未配置 API_TOKEN 时为空，等同不鉴权）。
   function authHeaders(extra) {
     const h = Object.assign({}, extra || {});
-    const tok = getToken();
-    if (tok) h.Authorization = "Bearer " + tok;
-    else { const m = document.querySelector('meta[name="api-token"]'); if (m && m.content) h.Authorization = "Bearer " + m.content; }
+    const m = document.querySelector('meta[name="api-token"]');
+    if (m && m.content) h.Authorization = "Bearer " + m.content;
     return h;
   }
 
@@ -805,16 +678,6 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   retryBtn.addEventListener("click", retry);
   document.getElementById("new-btn").addEventListener("click", newSession);
 
-  document.getElementById("logout-btn").addEventListener("click", () => {
-      setToken(""); sessionStorage.removeItem("starforge_user_id"); currentUserId = "";
-      reloadSessions();
-    });
-  bindLogin();
-  const loginEmail = document.getElementById("login-email");
-  loginEmail.addEventListener("keydown", e => { if (e.key === "Enter") document.getElementById("login-btn").click(); });
-  document.getElementById("login-password").addEventListener("keydown", e => { if (e.key === "Enter") document.getElementById("login-btn").click(); });
-
-  renderLoginState();
   curSession(); renderThreads(); renderChat(); refreshActions();
 </script>
 </body>

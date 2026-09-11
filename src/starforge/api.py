@@ -7,7 +7,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
 from starforge.config import settings
-from starforge.auth import create_db_and_tables, register_auth_routes
 from starforge.exception_handlers import register_exception_handlers
 from starforge.middleware.auth import BearerAuthMiddleware
 from starforge.routers import ask, memory
@@ -23,9 +22,6 @@ async def lifespan(app: FastAPI):
     """启动自检：核心密钥缺失直接报错（uvicorn 启动失败并给出指引），可选能力缺失打印 warning。"""
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
-    if settings.auth_secret:
-        await create_db_and_tables()  # 建 users 表（多用户认证）
-        logger.info("多用户认证已启用（用户库: %s）", settings.users_db_path)
     yield
 
 
@@ -45,7 +41,6 @@ app.add_middleware(BearerAuthMiddleware)
 register_exception_handlers(app)
 app.include_router(ask.router)
 app.include_router(memory.router)
-register_auth_routes(app)
 
 
 @app.get("/health")

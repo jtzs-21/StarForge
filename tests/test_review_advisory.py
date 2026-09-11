@@ -242,9 +242,8 @@ def test_ask_endpoint_appends_review_only_when_failed(monkeypatch):
         return _FakeGraph()
 
     monkeypatch.setattr(ask_mod, "_get_multiagent", _get)
-    user = type("U", (), {"id": "u1"})()
     call = lambda: asyncio.run(  # noqa: E731
-        ask_mod.ask(AskRequest(request="q", thread_id="t"), user=user)
+        ask_mod.ask(AskRequest(request="q", thread_id="t"))
     )
 
     review.update(review_pass=False, review_comment="建议补充来源")

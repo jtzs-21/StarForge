@@ -1,0 +1,179 @@
+import { computed, reactive } from 'vue'
+import { askStream, deleteThread } from './api'
+import type { Session } from './types'
+
+const LS_KEY = 'starforge_sessions'
+const THREAD_KEY = 'starforge_thread'
+/** 单会话消息上限：防 localStorage 无限涨、页面越用越卡 */
+const MAX_SESSION_MESSAGES = 50
+
+export function mkId(): string {
+  return crypto.randomUUID?.() ?? 'web-' + Date.now()
+}
+
+function load(): Session[] {
+  try {
+    return (JSON.parse(localStorage.getItem(LS_KEY) || '[]') as Session[]) ?? []
+  } catch {
+    return []
+  }
+}
+
+export const state = reactive({
+  sessions: load(),
+  curId: sessionStorage.getItem(THREAD_KEY) || (() => {
+    const s = mkId(); sessionStorage.setItem(THREAD_KEY, s); return s
+  })(),
+  streaming: false,
+  stopped: false,
+  /** 当前这一轮是否已经收到过正文（没收够之前显示状态行而不是空气泡） */
+  hasContent: false,
+  /** 正文到达前的进度提示 */
+  status: '',
+})
+
+let abortC: AbortController | null = null
+
+function persist(): void {
+  const capped = state.sessions.map(s => ({
+    ...s,
+    messages: s.messages.slice(-MAX_SESSION_MESSAGES),
+  }))
+  try {
+    localStorage.setItem(LS_KEY, JSON.stringify(capped))
+  } catch {
+    // 配额满（或隐私模式）就放弃这次持久化——不该因为存不下而让界面崩掉
+  }
+}
+
+export function curSession(): Session {
+  let s = state.sessions.find(x => x.id === state.curId)
+  if (!s) {
+    s = { id: state.curId, messages: [], ts: Date.now() }
+    state.sessions.unshift(s)
+  }
+  return s
+}
+
+export const sortedSessions = computed(() =>
+  state.sessions.slice().sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)))
+
+export const canRetry = computed(() =>
+  !state.streaming && curSession().messages.some(m => m.role === 'user'))
+
+export function switchTo(id: string): void {
+  state.curId = id
+  sessionStorage.setItem(THREAD_KEY, id)
+}
+
+export function newSession(): void {
+  const id = mkId()
+  sessionStorage.setItem(THREAD_KEY, id)
+  state.curId = id
+  curSession()
+}
+
+export async function removeSession(id: string): Promise<void> {
+  state.sessions = state.sessions.filter(x => x.id !== id)
+  persist()
+  try { await deleteThread(id) } catch { /* 服务端删不掉不影响本地体验 */ }
+  if (id === state.curId) {
+    const next = state.sessions[0]?.id ?? mkId()
+    sessionStorage.setItem(THREAD_KEY, next)
+    state.curId = next
+    curSession()
+  }
+}
+
+/**
+ * 发问并流式接收回答。
+ *
+ * `appendUser=false` 用于重试：那条用户消息已经在会话里了，不能再加一条。
+ */
+export async function ask(text: string, appendUser = true): Promise<void> {
+  if (state.streaming) return
+  const s = curSession()
+
+  if (appendUser) {
+    s.messages.push({ role: 'user', content: text, ts: Date.now() })
+    s.ts = Date.now()
+    persist()
+  }
+
+  state.streaming = true
+  state.stopped = false
+  state.hasContent = false
+  state.status = '正在分析你的问题…'
+
+  // 先占位再更新：占位消息也要经 reactive 代理读写，
+  // 直接改本地原始对象不会触发视图更新（reactive 是 Proxy，不追踪原对象）。
+  const idx = s.messages.length
+  s.messages.push({ role: 'assistant', content: '', ts: Date.now() })
+
+  abortC = new AbortController()
+  try {
+    for await (const f of askStream(text, s.id, abortC.signal)) {
+      if (f.delta) {
+        state.hasContent = true
+        s.messages[idx].content += f.delta
+      } else if (f.status && !state.hasContent) {
+        state.status = f.status
+      } else if (f.error) {
+        state.hasContent = true
+        s.messages[idx].content += '\n\n⚠️ ' + f.error
+      }
+    }
+    if (!state.hasContent) {
+      s.messages[idx].content = s.messages[idx].content || '（无返回内容）'
+    }
+  } catch (e) {
+    const cur = s.messages[idx].content
+    if (state.stopped) {
+      s.messages[idx].content = cur ? cur + '\n\n（已停止）' : '（已停止）'
+    } else {
+      s.messages[idx].content = cur + (cur ? '\n\n' : '') + '⚠️ ' + (e as Error).message
+    }
+  } finally {
+    state.streaming = false
+    state.stopped = false
+    state.hasContent = false
+    state.status = ''
+    abortC = null
+    s.ts = Date.now()
+    persist()
+  }
+}
+
+export function stop(): void {
+  if (state.streaming && abortC) {
+    state.stopped = true
+    abortC.abort()
+  }
+}
+
+/** 重试最后一条问题：丢掉该轮已生成的回答，重发同一条问题。 */
+export async function retry(): Promise<void> {
+  if (state.streaming) return
+  const s = curSession()
+  let ui = -1
+  for (let k = s.messages.length - 1; k >= 0; k--) {
+    if (s.messages[k].role === 'user') { ui = k; break }
+  }
+  if (ui < 0) return
+  const text = s.messages[ui].content
+  s.messages.splice(ui + 1)   // 只保留到这条问题
+  s.ts = Date.now()
+  persist()
+  await ask(text, false)
+}
+
+export function sessionTitle(s: Session): string {
+  const first = s.messages.find(m => m.role === 'user')?.content ?? '（空会话）'
+  return first.length > 26 ? first.slice(0, 26) + '…' : first
+}
+
+export function sessionTime(s: Session): string {
+  return s.ts
+    ? new Date(s.ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+    : '--:--'
+}

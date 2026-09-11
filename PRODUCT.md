@@ -32,9 +32,9 @@ StarForge 是一个太空研究 Agent 平台：用户用自然语言提问，系
 
 - 六大路由：research（研究）/ teach（科普）/ person（人物）/ observe（观测规划）/ data（航天数据）/ chat（闲聊）；另有 refuse（安全拒绝）对危险、编造、越权请求明确拒绝。
 - 回答具备真实来源链接；涉及"最新/2026"等时效问题会强制联网。
-- 长期记忆（Milvus）与用户画像（SQLite）按 user_id 隔离；会话上下文按用户 + 会话隔离。
-- 技术约束：前端是**单文件静态 HTML/CSS/JS**（无构建步骤、无框架、无外部 CDN 依赖），由 FastAPI 同源提供；答案以 Markdown 渲染（渲染在本地实现）。
-- 必须保留的现有功能（本次只改 UI，不改功能）：邮箱注册/登录、多用户隔离、会话列表（新建/切换/删除）、流式逐字回答、状态提示、停止生成、重试、Markdown 渲染（标题/列表/代码块/表格/引用/链接）、会话消息上限。
+- 单用户部署：长期记忆（Milvus）与用户画像（SQLite）归属固定身份；会话上下文按会话隔离。
+- 技术约束：前端是 **Vue 3 + TypeScript + Vite**（工程在 `web/`，构建产物 `web/dist` 由 FastAPI 同源提供）。开发时 `npm run dev`（把 /api 代理到 uvicorn），交付前 `npm run build`；`python main.py` 直接服务构建产物。答案以 Markdown 渲染（渲染器在本地实现，不引第三方 markdown 库）。
+- 必须保留的现有功能：会话列表（新建/切换/删除）、流式逐字回答、状态提示、停止生成、重试、Markdown 渲染（标题/列表/代码块/表格/引用/链接）、会话消息上限、记忆库查看与按主题删除、跨会话工作记忆。
 - Accessibility：默认按 WCAG AA 对待（正文对比度 ≥4.5:1、键盘可用、可见焦点、尊重 `prefers-reduced-motion`）。
 
 ## Brand Commitments
@@ -46,7 +46,7 @@ StarForge 是一个太空研究 Agent 平台：用户用自然语言提问，系
 
 ## Evidence on Hand
 
-- 真实可用的产品本体（FastAPI 后端 + 单文件前端）与 40 题测评集（`src/starforge/eval/`）。
+- 真实可用的产品本体（FastAPI 后端 + Vue 前端）与 40 题测评集（`src/starforge/eval/`）。
 - 真实数据来源：NASA APOD / NASA NEO / 联网检索结果，均带真实链接。
 - 项目文档：`docs/` 下的改动记录、记忆系统与测评说明。
 - **不存在**（不得编造）：用户量、客户名、合作机构、媒体报道、奖项、定价、SLA。

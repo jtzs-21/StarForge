@@ -5,14 +5,16 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
 from starforge.config import settings
 from starforge.exception_handlers import register_exception_handlers
 from starforge.middleware.auth import BearerAuthMiddleware
 from starforge.routers import ask, memory
 
-# 前端模板：每次请求读磁盘（而非启动时缓存），改前端文件即时生效、无需重启。
-# 启用 API_TOKEN 时把 token 注入 __API_TOKEN__ 占位，前端 fetch 带上它。
+# 前端是 web/ 下的 Vue 工程，构建产物在 web/dist（`npm run build`）。
+# 每次请求读磁盘（而非启动时缓存），改完重新构建即时生效、不用重启后端。
+WEB_DIST = Path(__file__).parent.parent.parent / "web" / "dist"
 
 logger = logging.getLogger("starforge")
 
@@ -42,6 +44,11 @@ register_exception_handlers(app)
 app.include_router(ask.router)
 app.include_router(memory.router)
 
+# Vite 产物的静态资源（带 hash 的文件名，可长缓存）。目录不存在时跳过，
+# 让 GET / 给出"尚未构建"的明确提示，而不是启动就报错。
+if (WEB_DIST / "assets").exists():
+    app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
+
 
 @app.get("/health")
 def health():
@@ -50,12 +57,20 @@ def health():
 
 @app.get("/", include_in_schema=False)
 def index():
-    """流式聊天前端页面（FastAPI 与 API 同源，供浏览器访问）。
+    """前端页面（web/ 的 Vue 构建产物，FastAPI 与 API 同源提供）。
 
-    api_token 开启时注入到页面 <meta>，前端 fetch 据此带 Authorization，页面不被 401 拦。
+    api_token 开启时替换页面 <meta> 里的占位，前端 fetch 据此带 Authorization。
     注意：token 会出现在页面源码里——对"防外部直接打 API"够用；面向公网生产应改用会话/OAuth，
     不应把长效密钥直接交给浏览器（这里仅是本地/演示的务实做法）。
     """
-    html = (Path(__file__).parent / "web" / "index.html").read_text(encoding="utf-8").replace("__API_TOKEN__", settings.api_token)
-    # no-store：页面动态注入 token、且前端文件常改，禁止缓存，否则改样式后浏览器还显示旧版。
+    page = WEB_DIST / "index.html"
+    if not page.exists():
+        # 明确告诉怎么修，比抛 500 好排查
+        return HTMLResponse(
+            "<h1>前端尚未构建</h1>"
+            "<p>请在 <code>web/</code> 目录执行：<code>npm install && npm run build</code></p>",
+            status_code=503,
+        )
+    html = page.read_text(encoding="utf-8").replace("__API_TOKEN__", settings.api_token)
+    # no-store：页面动态注入 token，禁止缓存，否则改了 token 浏览器还用旧的
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})

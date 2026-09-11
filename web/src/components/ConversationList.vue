@@ -1,0 +1,189 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import {
+  newSession, removeSession, sessionTime, sessionTitle,
+  sortedSessions, state, switchTo,
+} from '../store'
+
+const emit = defineEmits<{ (e: 'open-memory'): void; (e: 'picked'): void }>()
+
+const query = ref('')
+
+// 搜索按标题前缀匹配即可——会话只有几十条，不值得上模糊搜索
+const shown = computed(() => {
+  const q = query.value.trim()
+  const list = sortedSessions.value
+  return q ? list.filter(s => sessionTitle(s).includes(q)) : list
+})
+
+function onPick(id: string) {
+  switchTo(id)
+  emit('picked')
+}
+
+async function onDelete(id: string, ev: Event) {
+  ev.stopPropagation()
+  if (!confirm('删除这个会话？')) return
+  await removeSession(id)
+}
+</script>
+
+<template>
+  <aside class="sidebar">
+    <header class="side-head">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="M3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z" />
+          </svg>
+        </span>
+        <div>
+          <div class="brand-name">StarForge</div>
+          <div class="brand-sub">太空研究 Agent</div>
+        </div>
+      </div>
+    </header>
+
+    <div class="side-body">
+      <div class="list-head">
+        <span class="list-label">会话</span>
+        <button class="icon-btn" title="新建会话" @click="newSession(); emit('picked')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="search">
+        <span class="search-icon" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <circle cx="11" cy="11" r="7" /><path d="m20 20-3.2-3.2" />
+          </svg>
+        </span>
+        <input v-model="query" class="search-input" type="text" placeholder="搜索会话" />
+      </div>
+
+      <div class="items">
+        <p v-if="!shown.length" class="empty">
+          {{ query ? '没有匹配的会话' : '还没有会话' }}
+        </p>
+        <div
+          v-for="s in shown"
+          :key="s.id"
+          class="item"
+          :class="{ active: s.id === state.curId }"
+          @click="onPick(s.id)"
+        >
+          <button class="item-title">
+            <span v-if="s.id === state.curId" class="dot">●</span>
+            <span class="item-text">{{ sessionTitle(s) }}</span>
+          </button>
+          <span class="item-meta">{{ sessionTime(s) }}</span>
+          <button class="item-action danger" title="删除会话" @click="onDelete(s.id, $event)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <footer class="side-foot">
+      <button class="foot-btn" @click="emit('open-memory')">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3a7 7 0 0 0-4 12.7V19h8v-3.3A7 7 0 0 0 12 3z" />
+          <path d="M10 22h4" />
+        </svg>
+        记忆库
+      </button>
+    </footer>
+  </aside>
+</template>
+
+<style scoped>
+.side-head { padding: 20px 18px 14px; }
+.brand { display: flex; align-items: center; gap: 11px; }
+.brand-mark {
+  width: 38px; height: 38px; border-radius: var(--radius-md);
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, #E8A87C, var(--color-accent));
+  color: #fff; box-shadow: 0 2px 8px var(--color-accent-glow);
+  flex-shrink: 0;
+}
+.brand-name { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+.brand-sub { font-size: 11.5px; color: var(--color-text-muted); font-weight: 500; }
+
+.side-body { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 0 14px; }
+
+.list-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 4px 8px;
+}
+.list-label {
+  font-size: 11px; font-weight: 700; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--color-text-muted);
+}
+.icon-btn {
+  width: 26px; height: 26px; border-radius: var(--radius-sm);
+  display: flex; align-items: center; justify-content: center;
+  color: var(--color-text-dim); transition: background 0.15s, color 0.15s;
+}
+.icon-btn:hover { background: var(--color-accent-subtle); color: var(--color-accent); }
+
+.search { position: relative; margin-bottom: 8px; }
+.search-icon {
+  position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+  color: var(--color-text-muted); pointer-events: none; display: flex;
+}
+.search-input {
+  width: 100%; height: 34px; border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm); padding: 0 10px 0 30px;
+  font-size: 13px; color: var(--color-text); background: var(--color-surface);
+  outline: none; transition: border-color 0.2s;
+}
+.search-input:focus { border-color: var(--color-accent); }
+.search-input::placeholder { color: var(--color-text-muted); }
+
+.items { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; }
+.empty { text-align: center; padding: 24px 16px; font-size: 13px; color: var(--color-text-muted); }
+
+.item {
+  display: flex; align-items: center; gap: 4px;
+  padding: 3px 4px; border-radius: var(--radius-sm);
+  transition: background 0.12s; cursor: pointer;
+}
+.item:hover { background: var(--color-surface-hover); }
+.item.active { background: var(--color-accent-subtle); }
+.item-title {
+  flex: 1; display: flex; align-items: center; gap: 6px;
+  text-align: left; font-size: 13.5px; color: var(--color-text);
+  padding: 6px 4px; border-radius: var(--radius-sm);
+  overflow: hidden; white-space: nowrap;
+}
+.item.active .item-title { color: var(--color-accent); font-weight: 600; }
+.dot { font-size: 7px; color: var(--color-accent); flex-shrink: 0; }
+.item-text { overflow: hidden; text-overflow: ellipsis; }
+.item-meta { font-size: 11px; color: var(--color-text-muted); flex-shrink: 0; }
+.item-action {
+  width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0;
+  display: flex; align-items: center; justify-content: center;
+  color: var(--color-text-dim); opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+.item:hover .item-action { opacity: 1; }
+.item-action.danger:hover { color: var(--color-danger); background: var(--color-danger-bg); }
+
+.side-foot { padding: 12px 14px 16px; border-top: 1px solid var(--color-border); }
+.foot-btn {
+  width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 10px; border-radius: var(--radius-md);
+  border: 1px solid var(--color-border); background: var(--color-surface);
+  font-size: 13px; font-weight: 600; color: var(--color-text-dim);
+  transition: border-color 0.16s, color 0.16s, background 0.16s;
+}
+.foot-btn:hover {
+  border-color: var(--color-accent); color: var(--color-accent);
+  background: var(--color-accent-subtle);
+}
+</style>

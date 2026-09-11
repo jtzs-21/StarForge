@@ -42,9 +42,12 @@ from starforge.extraction import extract_memories, harvest_sources
 from starforge.memory import (
     USER_ID,
     delete_research,
+    format_working_memory,
     load_profiles,
+    load_working_memory,
     save_profile,
     save_research,
+    save_working_memory,
     search_research,
 )
 
@@ -452,13 +455,90 @@ def _memory_updater_worker(state: dict) -> None:
         logger.warning("记忆更新失败（后台）: %s", exc)
 
 
+# ========== 跨会话工作记忆 ==========
+
+_WM_PROMPT = (
+    "把【已有工作记忆】与【本轮问答】合并成新的工作记忆。\n\n"
+    "summary 的写法（重要）：\n"
+    "- 它是**当前状态的概括**，不是事件流水账\n"
+    "- 不要出现「之前聊到」「本轮」「用户问了」「助手回答」这类时序词，直接写内容本身\n"
+    "- 不要复述对话过程，只保留：用户在关注什么、已得出什么结论、还剩什么问题\n"
+    "- 不超过 120 字\n\n"
+    "open_topics：尚未解决的问题列表，最多 6 个；本轮已经答完的不要列进去。\n"
+    "只写对话里明确出现过的内容，不要推测、不要补充、不要写用户没说过的偏好。\n"
+    '只输出 JSON：{"summary": "...", "open_topics": ["话题1"]}'
+)
+
+# summary 的硬上限。提示词说了 120 字，但不信任模型一定遵守——
+# 这段文本**每轮都会注入**，失控的摘要会持续污染所有后续会话。
+_WM_SUMMARY_MAX = 200
+
+
+def _rule_working_memory(prev: dict, request: str, answer: str, topic: str) -> dict:
+    """LLM 不可用时的兜底更新。
+
+    **只由已有工作记忆 + 本轮文本拼装**，不引入任何外部知识，因此不可能编造。
+    比 LLM 版粗糙得多，但离线可用且有界。
+    """
+    answer = answer or ""
+    # 本轮回答里已出现的话题，视为已解决，移出待跟进列表
+    topics = [t for t in (prev.get("open_topics") or []) if t and t not in answer]
+    if topic and topic not in topics:
+        topics.append(topic)
+    tail = f"；最近问：{request[:30]}" if request else ""
+    summary = ((prev.get("summary") or "") + tail)[-200:]
+    return {"summary": summary, "open_topics": topics[-6:]}
+
+
+def _llm_working_memory(prev: dict, request: str, answer: str) -> dict:
+    """一次 LLM 合并。返回空结果视为失败，交给调用方走规则兜底。"""
+    llm = _build_llm()
+    prompt = (
+        f"{_WM_PROMPT}\n\n【已有工作记忆】\n{format_working_memory(prev) or '（空，这是第一次会话）'}"
+        f"\n\n【本轮问答】\n用户：{request}\n助手：{(answer or '')[:1500]}"
+    )
+    data = json.loads(_extract_json(llm.invoke(prompt).content))
+    summary = str(data.get("summary", "")).strip()[:_WM_SUMMARY_MAX]
+    topics = [str(t).strip() for t in (data.get("open_topics") or []) if str(t).strip()]
+    if not summary and not topics:
+        raise ValueError("模型返回空工作记忆")
+    return {"summary": summary, "open_topics": topics[:6]}
+
+
+def _working_memory_worker(state: dict) -> None:
+    """后台更新跨会话工作记忆（fire-and-forget）。任何失败都不影响本次回答。"""
+    if not _MEMORY_PERSIST:  # 测评等场景：不写
+        return
+    try:
+        user_id = state.get("user_id") or USER_ID
+        request = state.get("request", "") or ""
+        answer = state.get("answer", "") or ""
+        if not answer:
+            return
+        prev = load_working_memory(user_id)
+        topic = state.get("topic") or derive_topic(answer, request)
+        try:
+            new = _llm_working_memory(prev, request, answer)
+        except Exception as exc:
+            logger.warning("工作记忆 LLM 更新失败，转规则更新: %s", exc)
+            new = _rule_working_memory(prev, request, answer, topic)
+        save_working_memory(new["summary"], new["open_topics"], user_id)
+        logger.info("[memory] 工作记忆已更新（待跟进 %d 项）", len(new["open_topics"]))
+    except Exception as exc:
+        logger.warning("工作记忆更新失败（不影响本次回答）: %s", exc)
+
+
 def profile_updater_node(state: AgentState) -> dict:
-    """用户画像（L3）：把 postprocess 提取的画像写入 SQLite。"""
+    """用户画像（L3）+ 跨会话工作记忆：每轮末尾落库。"""
     if not _MEMORY_PERSIST:  # 测评等场景：不写用户画像
         return {}
     for p in state.profiles:
         if isinstance(p, dict) and p.get("key") and p.get("value"):
             save_profile(p["key"], p["value"], user_id=state.user_id)
+    # 工作记忆在这里更新，而不是放在 summarize_node（图的开头）：那时 state.answer
+    # 还是上一轮的残留，用户若答完就切会话，这一轮内容永远进不去——而"切会话后
+    # 还能接上"恰恰是工作记忆要解决的事。后台线程，不阻塞回答返回。
+    threading.Thread(target=_working_memory_worker, args=(state.model_dump(),)).start()
     return {}
 
 
@@ -550,6 +630,17 @@ def load_memory_node(state: AgentState) -> dict:
     # 时效性问题（问最新/今年/最近等）即使命中记忆也强制走搜索版——记忆可能过时，需联网
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
+
+    # ⑤ 跨会话工作记忆：无条件注入，不参与上面的任何判定。三条硬约束：
+    #   1. 不并入 memories —— old_memory/old_topic/memory_hits/high_score 都由 Milvus
+    #      命中派生，混进去可能把 memory_high 抬成 True，让专家走无搜索 agent；
+    #   2. 在 qa_set 之后注入 —— 否则工作记忆会被烤进 7 天 TTL 的 Redis 缓存，
+    #      用户会一直看到上周的上下文；
+    #   3. 绝不碰 memory_hits —— 会破坏测评的 expects_memory_high 断言。
+    wm_text = format_working_memory(load_working_memory(state.user_id))
+    if wm_text:
+        memory_text = (memory_text + "\n\n" if memory_text else "") + wm_text
+
     return {
         "memory_text": memory_text,
         "old_memory": old_memory,

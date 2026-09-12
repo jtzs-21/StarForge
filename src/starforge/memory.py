@@ -103,10 +103,12 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
             "vectors": vec,
             "metadata": {
                 "topic": topic,
-                "sources": sources or [],
                 "user_id": user_id,
                 # 记忆自身的创建时间：时间衰减与 30 天软删除都依赖它
                 "created_at": datetime.now(timezone.utc).isoformat(),
+                # ⚠️ **这里不再写 sources**。来源是主题级的，存在 topic_sources 表里
+                # （见文件上方"主题级来源"那段）。历史上在这里写，导致同一个主题下
+                # 每条记忆都挂同一份 URL —— 实测 81.6% 的挂载是重复的。
             },
         })
 
@@ -115,6 +117,18 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
     if failed:
         # 部分失败不抛异常（一块存不进去不该让整次沉淀失败），但要让人看得见
         logger.warning("本次沉淀有 %d 块因 embedding 失败未写入", failed)
+
+    # 写入顺序：Milvus → 来源 → 缓存失效。**顺序决定爆炸半径**：
+    # · 放在 Milvus 之前：来源写失败会连整次记忆沉淀一起丢掉；
+    # · 放在 invalidate 之后：记忆写进去了、缓存却没失效，旧 QA 答案会继续命中
+    #   （那条缓存 TTL 是 7 天）。
+    # 来源只是展示信息，写不进去不该影响记忆沉淀，所以单独吞异常只记日志。
+    if sources:
+        try:
+            save_topic_sources(topic, sources)
+        except Exception as exc:
+            logger.warning("主题来源写入失败（记忆已存，仅来源缺失）: %s", exc)
+
     invalidate_qa_for_topic(topic)  # 数据更新：失效依赖该主题的 qa 缓存，避免命中旧记忆
 
 
@@ -263,7 +277,12 @@ def _user_filter(user_id: str) -> str:
 
 
 def delete_research(topic: str) -> int:
-    """删除指定主题的记忆，返回删除条数。"""
+    """删除指定主题的记忆与它的来源，返回删除条数。
+
+    来源行要跟着删 —— 否则主题被删掉后，那份来源会留在表里成为孤儿，
+    而下次有同名主题写进来时会凭空"继承"上一世的出处。
+    """
+    delete_topic_sources(topic)
     client = store.get_client()
     if not client.has_collection(COLLECTION):
         return 0
@@ -398,6 +417,118 @@ def save_working_memory(summary: str, open_topics: list[str], user_id: str = USE
     conn.close()
 
 
+# ============================================================
+# 主题级来源（SQLite）
+# ============================================================
+# **为什么是主题级、而不是每条记忆一份**：
+#   来源来自 harvest_sources(answer) —— **整段回答**的 URL 列表。原先把它在
+#   save_research 的分块循环里复制给每一条记忆，于是同一主题下 5 条事实各挂同一份
+#   9 条 URL（实测 310 个挂载槽位里只有 57 个真实 URL，**81.6% 是重复**）。
+#   而回答里绝大多数行标的都是「搜索结果」「APOD」这种**名字** ——
+#   事实→URL 的对应关系本来就还原不出来，每条挂一份等于**假装知道，其实不知道**。
+#   参考 mem0 的抽取输出（`id/text/attributed_to/linked_memory_ids`，
+#   .venv/.../mem0/configs/prompts.py:918-944），它压根没有 sources 字段：
+#   来源是"这一轮查了什么"，不是"这条事实出自哪一篇"。
+#
+# **scope 列用于评测沙箱隔离**：memquality.sandbox() 只换 memory.COLLECTION，
+# 而这张表没有集合维度 —— 不隔离的话，评测 fixture 的主题（黑洞事件视界、卡尔·萨根…）
+# 会以 fixture 的 URL 留在**生产库**里，而它们恰恰是真人会问的话题。
+# （沙箱里已有一道 `assert load_profiles(uid) == []` 专门防这类污染，新表不能绕开它。）
+
+def _get_topic_db() -> sqlite3.Connection:
+    """主题来源表（与 user_profile / working_memory 同库，避免再多一个 db 文件）。"""
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS topic_sources (
+            scope      TEXT NOT NULL,
+            topic      TEXT NOT NULL,
+            sources    TEXT NOT NULL DEFAULT '[]',
+            updated_at REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (scope, topic)
+        )
+    """)
+    return conn
+
+
+def save_topic_sources(topic: str, sources: list[str], scope: str | None = None) -> None:
+    """写入主题来源。
+
+    **空列表直接返回、不写**：一次没有 URL 的回答并不构成"这个主题没有来源"的证据
+    （它只是这一轮没列），清掉反而会丢掉上一轮辛苦攒下的出处。
+    代价是这批新记忆与那份来源的对应关系变松 —— 由 list_by_topic 的
+    `sources_stale` 如实标出来，而不是假装它覆盖了全部。
+    """
+    if not sources:
+        return
+    conn = _get_topic_db()
+    try:
+        conn.execute(
+            "REPLACE INTO topic_sources (scope, topic, sources, updated_at) VALUES (?, ?, ?, ?)",
+            (scope or COLLECTION, topic, json.dumps(sources, ensure_ascii=False), time.time()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_topic_sources(topic: str, scope: str | None = None) -> tuple[list[str], float]:
+    """读主题来源，返回 `(sources, updated_at)`。没有则 `([], 0.0)`。
+
+    任何异常都返回空 —— 它只是展示信息，坏了不该让主题详情打不开
+    （对齐 load_working_memory 的风格）。
+    """
+    try:
+        conn = _get_topic_db()
+        row = conn.execute(
+            "SELECT sources, updated_at FROM topic_sources WHERE scope = ? AND topic = ?",
+            (scope or COLLECTION, topic),
+        ).fetchone()
+        conn.close()
+    except Exception as exc:
+        logger.warning("主题来源读取失败（降级为空）: %s", exc)
+        return [], 0.0
+    if not row:
+        return [], 0.0
+    try:
+        srcs = json.loads(row[0]) if row[0] else []
+    except (json.JSONDecodeError, TypeError):
+        srcs = []
+    return (srcs if isinstance(srcs, list) else []), float(row[1] or 0.0)
+
+
+def delete_topic_sources(topic: str, scope: str | None = None) -> int:
+    """删掉某主题的来源行（delete_research 调用）。"""
+    try:
+        conn = _get_topic_db()
+        cur = conn.execute("DELETE FROM topic_sources WHERE scope = ? AND topic = ?",
+                           (scope or COLLECTION, topic))
+        conn.commit()
+        n = cur.rowcount
+        conn.close()
+        return n
+    except Exception as exc:
+        logger.warning("主题来源删除失败: %s", exc)
+        return 0
+
+
+def purge_scope_sources(scope: str) -> int:
+    """删掉某作用域下的**全部**来源行。评测沙箱 teardown 调用。
+
+    不按 topic 逐个删：沙箱跑完时并不知道自己写过哪些主题，
+    而"这个作用域不是生产"这一条就足以判定了。
+    """
+    try:
+        conn = _get_topic_db()
+        cur = conn.execute("DELETE FROM topic_sources WHERE scope = ?", (scope,))
+        conn.commit()
+        n = cur.rowcount
+        conn.close()
+        return n
+    except Exception as exc:
+        logger.warning("主题来源清理失败（沙箱可能残留 %s）: %s", scope, exc)
+        return 0
+
+
 def format_working_memory(wm: dict) -> str:
     """格式化成可注入 prompt 的文本。为空返回空串（不注入）。"""
     if not wm:
@@ -451,13 +582,73 @@ def list_topics() -> list[dict]:
     ]
 
 
-def list_by_topic(topic: str, limit: int = 100) -> list[dict]:
-    """列出指定主题下的全部记忆条目。"""
+def _iso_to_epoch(s: str) -> float:
+    """ISO 时间串 → epoch 秒。解析不了返回 0（当作"很旧"）。"""
+    try:
+        return datetime.fromisoformat((s or "").replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def _legacy_sources(rows: list[dict]) -> list[str]:
+    """历史数据回退：旧记忆把来源写在了每条自己的 `metadata.sources` 里。
+
+    取 `created_at` **最新那一行**的列表，不取并集 —— 并集会把不同世代的来源
+    混成一坨（跨世代过度归因）。今天的实测数据下两者结果完全一致
+    （118 个主题里 0 个存在多版本），所以选将来不会出错的那个。
+    """
+    best: list[str] = []
+    best_at = ""
+    for r in rows:
+        md = r.get("metadata") or {}
+        srcs = md.get("sources") or []
+        if not srcs:
+            continue
+        at = md.get("created_at", "")
+        if at >= best_at:
+            best, best_at = srcs, at
+    return list(best)
+
+
+def list_by_topic(topic: str, limit: int = 100) -> dict:
+    """指定主题下的记忆条目 + **该主题的来源一份**。
+
+    返回 `{"memories", "sources", "sources_updated_at", "sources_stale"}`。
+
+    两件事和以前不同：
+    1. 条目上**不再带 sources**（来源上移到主题级，在调用点剥掉而不是改 `_row_view`
+       —— 后者是 `list_research` 与这里共用的，改它会连带改掉 `/api/memory/list`）；
+    2. 返回值从 list 变成 dict（唯一调用方是 routers/memory.py 的主题详情端点）。
+    """
     rows = store.query_rows(store.get_client(), COLLECTION,
                             expr=_topic_filter(topic), limit=limit)
-    out = []
+
+    memories: list[dict] = []
+    newest_at = ""
     for r in rows:
         v = _row_view(r)
-        v.pop("topic", None)   # 按主题查时每个条目再带一遍 topic 是冗余
-        out.append(v)
-    return out
+        v.pop("topic", None)     # 按主题查时每个条目再带一遍 topic 是冗余
+        v.pop("sources", None)   # 来源已上移，条目上不再带
+        if v.get("created_at", "") > newest_at:
+            newest_at = v["created_at"]
+        memories.append(v)
+
+    sources, updated_at = load_topic_sources(topic)
+    if sources:
+        # 来源比本主题最新的一条记忆还旧 → 之后又追加过记忆，而那一轮没列出来源。
+        # 不能假装它覆盖了全部事实，所以如实标出来。1 秒容差：两者由同一次写入产生，
+        # created_at 在前、updated_at 在后，正常情况不会倒挂。
+        stale = bool(newest_at) and _iso_to_epoch(newest_at) > updated_at + 1.0
+    else:
+        # 新表里没有（历史数据）→ 回退到**已经取到的这把 rows**。
+        # 不回退的话，现有那些主题的来源会在界面上凭空消失 ——
+        # 用户报的"来源冗余"会变成"来源没了"，那是更糟的回归。
+        sources = _legacy_sources(rows)
+        stale = False   # 回退来的就是这批事实自己那轮写的来源，不算历史
+
+    return {
+        "memories": memories,
+        "sources": sources,
+        "sources_updated_at": updated_at,
+        "sources_stale": stale,
+    }

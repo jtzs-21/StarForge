@@ -41,6 +41,17 @@ def render(summary: dict, baseline: dict | None) -> None:
     from rich.console import Console
     from rich.table import Table
 
+    # 跨版本对比必须先拦住：cap_ok 依赖每个 fixture 的 max_items，
+    # 版本一变，"同样是 0.9" 背后的判据已经不同了。不拦的话会静默打印一个
+    # 无意义的 Δ，把 fixture 预算调整的收益记到提示词改动的账上。
+    #{基线是 v1、当前是 v2 时}——
+    if baseline:
+        bver = baseline.get("criteria")
+        if bver and bver != summary["criteria"]:
+            print(f"!! 基线判据为 {bver}，当前为 {summary['criteria']} —— 两者不可比，已拒绝对比。")
+            print(f"   请用同判据的基线（或显式确认差异来源后再手工比较）。")
+            baseline = None
+
     c = Console()
     base_by_id = {r["id"]: r for r in (baseline or {}).get("by_fixture", [])}
     t = Table(title=f"记忆质量度量（{summary['criteria']}）", header_style="bold")

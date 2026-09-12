@@ -26,12 +26,6 @@ from starforge.config import settings
 
 logger = logging.getLogger("starforge")
 
-MAX_ITEMS = 5          # 单次沉淀的硬上限（宁少勿多）
-MIN_TEXT_CHARS = 8     # 短于此不值得独立成条
-MAX_TEXT_CHARS = 200   # 长于此说明没提炼，是在抄
-MIN_KEEP_CHARS = 80    # 过滤后剩余不足此长度 → 判定"没有可沉淀的内容"
-_RULE_MAX = 2          # 规则兜底最多存几条
-
 # 工具执行叙述：写的是"我做了什么"，不是"世界是什么"
 _NARRATION_RE = re.compile(
     r"我来|让我|正在|已搜索|根据搜索结果|调用工具|下一步|获取到|抓取|打开网页|搜索一下|我来查"
@@ -48,7 +42,38 @@ _SCAFFOLD_RE = re.compile(r"^\s*(#{1,6}\s|>\s|\||```|~~~|---\s*$|\*\*\*\s*$)")
 _URL_RE = re.compile(r"https?://[^\s)\]>，。；、\"']+")
 _SOURCE_HEAD_RE = re.compile(r"^\s*#{1,6}\s*📚?\s*来源")
 
+# 单条上限。**与 eval/datasets/memquality/*.yaml 的 max_items 必须同值** ——
+# 评分项 cap_ok 比的是 `len(stored) <= fixture.max_items`，两边错位会让四个 fixture
+# 无条件各扣 0.10（实测改动前 n_stored 恒等于 5，说明提取一直在顶格）。
+MAX_ITEMS = 8          # 单次沉淀的硬上限（宁少勿多）
+MIN_TEXT_CHARS = 8     # 短于此不值得独立成条
+MAX_TEXT_CHARS = 200   # 长于此说明没提炼，是在抄
+# 兜底路径**单独**的长度上限。不能复用 MAX_TEXT_CHARS：_looks_durable 是过滤层与
+# 兜底共用的，改一个会同时放宽另一个 —— 而 compression_ok 存在的唯一理由就是抓
+# "兜底存原文"这条降级路径，等于把唯一的探测器关掉。
+_RULE_MAX_CHARS = 200
+# 总量预算系数：沉淀下来的总字数不得超过原文的这个比例。
+# 与 memquality 的 compression_ok（`sum(len) <= 0.6 * len(input)`）同一个口径 ——
+# 区别是那条是**度量**，这条是**代码保证**：靠提示词自律会失手，靠闸门不会。
+_COMPRESSION_RATIO = 0.6
+MIN_KEEP_CHARS = 80    # 过滤后剩余不足此长度 → 判定"没有可沉淀的内容"
+_RULE_MAX = 2          # 规则兜底最多存几条
+
 # 保守提炼提示词。与 Giftia 的关键一致处：**允许返回空**、禁止推测、硬上限。
+#
+# 第 4–5、7 条改自 mem0 的 ADDITIVE_EXTRACTION_PROMPT
+# （.venv/Lib/site-packages/mem0/configs/prompts.py:468-944）里
+# "**一条记忆怎么写**"那一节。它是给个人助理写的（抽用户偏好/计划/关系），
+# "抽什么"不能照搬，但这几条对天文事实同样成立：
+#   · Contextually Rich, Not Atomic —— 事实连同周边语境，不打散成碎片
+#   · Concise but Complete（15-80 words）—— 1–2 句；专名/数量/枚举多时最多 3 句
+#   · When a topic has too many details, SPLIT into multiple focused memories
+#     rather than compressing details away —— **细节多就拆条，不是压掉**
+#   · Preserve Specific Details — Never Generalize —— 专名/编号/数值是最高价值的信息
+#
+# 第 6 条**不在 mem0 里**，是我们补的：`_grounded` 那道防编造闸只验证 quote 在原文里
+# 存在，**验证不了这句话说的是"是"还是"不是"** —— "暗粒子成分仍是未解之谜"被抽成
+# "暗斑由 X 构成"，quote 照样对得上。度量在极性这一维上是盲的，只能靠提示词加硬规则。
 _EXTRACT_PROMPT = """你是记忆提炼器。从下面的中文材料中提炼值得长期记住的条目。
 
 规则：
@@ -57,8 +82,18 @@ _EXTRACT_PROMPT = """你是记忆提炼器。从下面的中文材料中提炼�
    工具执行叙述（"我来搜索/正在联网/根据搜索结果"）、寒暄、与主题无关的旁支
 3. 保留：概念定义、机制原理、稳定的物理量与史实、人物生平与成就、历史结论、
    用户主动透露的长期偏好
-4. 每条一句话、自洽、脱离上下文也能读懂（不得出现"如上所述/这个/它"等指代）
-5. 最多 {max_items} 条，宁少勿多；若没有值得长期记住的内容，返回空数组
+4. 每条 1–2 句，自洽、脱离上下文也能读懂（不得出现"如上所述/这个/它"等指代）；
+   含多个专有名词、具体数量或成串枚举时，最多可写到 3 句。
+   **细节太多时拆成多条，不要把细节压掉。**
+5. **绝不泛化**：专有名词、编号、数值、年份、量词一律原样保留 ——
+   写"跨度约 13000×6600 公里"不写"尺度很大"；写"发现于 1752 年"不写"十八世纪中叶"；
+   写"风速约 432 km/h"不写"风速极快"。数值要精确，不四舍五入、不模糊化。
+6. **保留原文的确定性程度**：材料说"未解之谜 / 尚未证实 / 推测 / 可能 / 据估计"的，
+   必须原样保留这个限定词，**禁止把推测写成结论、把未知写成已知**。
+7. 抽的是**内容本身**，不是"用户做了什么"：写"大红斑是反气旋风暴"，
+   不写"材料介绍了大红斑"；写黑洞的物理结论，不写"用户整理了一份黑洞报告"。
+8. **条目里不要写来源、出处、"据…报道"** —— 出处是主题级的元信息，正文再写一遍是重复。
+9. 最多 {max_items} 条，宁少勿多；若没有值得长期记住的内容，返回空数组
 
 只输出 JSON：
 {{"items":[{{"text":"条目内容","kind":"knowledge 或 preference","quote":"材料中支撑这句话的原文片段"}}]}}
@@ -179,6 +214,32 @@ def _grounded(quote: str, cleaned: str) -> bool:
     return _containment(q or quote, c or cleaned) >= 0.9
 
 
+def _apply_budget(out: list[dict], source_chars: int) -> list[dict]:
+    """总量闸：沉淀下来的总字数不得超过**原始材料**的 `_COMPRESSION_RATIO`。
+
+    **为什么要在代码里拦**：这是 `memquality.compression_ok` 度量的同一个口径，
+    但度量只能"发现超了"，代码才能"保证不超"。而超了是**真损失**——
+    `person-carl-sagan` 那条 fixture 的预算是 480 字，实测有一次恰好 481，
+    超 1 个字符就整项归零。把总长交给提示词自律，等于把这项交给运气。
+
+    **分母必须是原始材料长度，不能是 `_prefilter` 之后的 `cleaned`**：
+    度量比的是 `0.6 * len(fixture.input)`，而 `cleaned` 永远比它短
+    （prefilter 会丢掉时效行、叙述行、Markdown 脚手架）。用 cleaned 会让闸门
+    比判据更紧，把合法条目也裁掉 —— 实测踩过：三个单测里 `cleaned` 都只有百来字，
+    预算被压到 101 字，一条正当的事实都留不下。
+
+    超预算时从**尾部**逐条丢（模型被要求按重要性排序，越靠后越次要），
+    而不是整体失败 —— 丢掉最弱的一条仍比一条都不留好。
+    """
+    budget = int(_COMPRESSION_RATIO * source_chars)
+    while out and sum(len(it["text"]) for it in out) > budget:
+        dropped = out.pop()
+        logger.info("[extraction] 总量超预算（%d 字 > %d），丢弃末条: %s",
+                    sum(len(it["text"]) for it in out) + len(dropped["text"]),
+                    budget, dropped["text"][:30])
+    return out
+
+
 def _quality_filter(items: list[dict], cleaned: str) -> list[dict]:
     """确定性质量过滤。最关键的一条：quote 必须是原文子串，否则判为编造。"""
     out: list[dict] = []
@@ -226,10 +287,21 @@ def _llm_extract(cleaned: str) -> list[dict]:
 
 
 def _rule_based_fallback(cleaned: str) -> list[dict]:
-    """LLM 不可用时的兜底：取通过过滤的首句。只由原文拼装，不可能编造。"""
+    """LLM 不可用时的兜底：取通过过滤的首句。只由原文拼装，不可能编造。
+
+    **长度上限用自己的 `_RULE_MAX_CHARS`，不复用 `MAX_TEXT_CHARS`**：
+    `_looks_durable` 是这里与 `_quality_filter` 共用的，复用一个上限会让两边一起松。
+    而 `compression_ok` 存在的**唯一理由**就是抓这条降级路径（见 memquality.py:39），
+    把它放宽等于自己把探测器关掉。
+
+    切句方式与长度上限都**刻意没动**（仍是按 `。！？\n` 取首句）：
+    上限只加了一道 `_RULE_MAX_CHARS`，改动越小越好验证。
+    """
     out: list[dict] = []
     for sent in re.split(r"[。！？\n]", cleaned):
         s = sent.strip()
+        if len(s) > _RULE_MAX_CHARS:
+            continue
         if _looks_durable(s):
             out.append({"text": s, "kind": "knowledge", "quote": s})
             if len(out) >= _RULE_MAX:
@@ -254,13 +326,17 @@ def extract_memories(content: str, topic: str = "") -> list[dict]:
                     len(cleaned), topic or "?")
         return []
 
+    # 总量闸只在这一层做：**只有这里拿得到原始 `content`**，而闸门的分母
+    # 必须是原始材料长度（与 memquality 的 compression_ok 同口径）。
+    # 放进 _quality_filter 的话它只有 `cleaned`，闸门会比判据更紧。
     try:
         items = _quality_filter(_llm_extract(cleaned), cleaned)
         if items:
-            logger.info("[extraction] LLM 提炼 %d 条（主题 %s）", len(items), topic or "?")
-            return items
+            kept = _apply_budget(items, len(content))
+            logger.info("[extraction] LLM 提炼 %d 条（主题 %s）", len(kept), topic or "?")
+            return kept
         logger.info("[extraction] LLM 返回空，转规则兜底（主题 %s）", topic or "?")
     except Exception as exc:
         logger.warning("[extraction] LLM 提炼失败，转规则兜底: %s", exc)
 
-    return _rule_based_fallback(cleaned)
+    return _apply_budget(_rule_based_fallback(cleaned), len(content))

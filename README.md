@@ -125,11 +125,20 @@ Astro_Agent / StarWhisper 用集合差集），三方都是**纯确定性匹配*
 | 工作记忆 | SQLite `working_memory` | **每轮无条件注入**（补"换会话就断片"） |
 | 用户画像 | SQLite `user_profile` | 每轮注入 |
 | 长期记忆 | Milvus `starforge_memory` | 语义 + 中文 BM25 双路 RRF 融合检索 |
+| 主题来源 | SQLite `topic_sources` | 随主题详情显示一次 |
 | 会话上下文 | Redis checkpointer | 按 thread_id |
 
-长期记忆的写入是**两段**：`extraction.py` 提炼出 ≤5 条（规则前置 → 保守 LLM → quote 支撑校验），
-`store.py` 逐字存原文进 Milvus。**不使用 Mem0**——原因见 [docs/memory-system.md](docs/memory-system.md) 第九节。
+长期记忆的写入是**两段**：`extraction.py` 提炼出 ≤8 条（规则前置 → 保守 LLM → quote 支撑校验
+→ 总量闸），`store.py` 逐字存原文进 Milvus。**不使用 Mem0** 来提炼——原因见
+[docs/memory-system.md](docs/memory-system.md) 第九节；但"**一条记忆怎么写**"那几条
+（1–2 句、专名与数值绝不泛化、细节多就拆条而不是压掉）是照它的提示词改的。
 写入还要过证据门控（见上），无外部依据的回答不进库。
+
+**来源是主题级的，不是每条记忆一份。** 原先每条都挂着整段回答的 URL 列表 ——
+实测 310 个挂载槽位只对应 57 个真实 URL，**81.6% 是重复**，而回答里绝大多数行标的是
+「搜索结果」「APOD」这种**名字**，事实与 URL 的对应关系本来就还原不出来。
+mem0 的抽取输出里压根没有 sources 字段。现在一个主题存一份（`topic_sources` 表），
+界面在主题头显示一次；来源比最新记忆旧时如实标成「历史来源」。
 
 这套改写有量化验证（`eval/mem_run.py`，4 条 fixture × 3 次取均值）：
 **0.663 → 0.915**，四个 fixture 均提升，语言漂移 4/12 → 0/12，平均 recall 0.711 → 0.875。
@@ -248,7 +257,7 @@ RGB，浏览器解码反预乘后在行星边缘留一圈暗边，而切图正�
 ```bash
 # 1. 单元测试（离线，秒级）
 python -m pytest -q
-#    292 个。Milvus 相关用例在服务不可达时自动跳过。
+#    306 个。Milvus 相关用例在服务不可达时自动跳过。
 #    其中 test_expert_prompt_assembly.py 钉的是专家节点的**提示词拼装** ——
 #    这类 bug 不报任何错，只是提示词里少几段、模型表现得"笨一点"，
 #    所以只能靠截获提示词原文来断言（见 docs/2026-09-12-fix-researcher-prompt.md）。
@@ -270,7 +279,8 @@ python -m starforge.eval.run --mock          # 离线验证判定引擎，秒级
 # 3. 记忆质量度量（跑真实写入路径，给记忆质量打分）
 python -m starforge.eval.mem_run             # 默认每条 3 次取均值
 python -m starforge.eval.mem_run --mock      # 离线验证打分框架
-#    跑在 memq_ 前缀的沙箱集合上，不会碰生产记忆库
+#    跑在 memq_ 前缀的沙箱集合上，不会碰生产记忆库（主题来源表也按 scope 隔离）
+#    判据版本写在 summary.json 的 criteria 里；跨版本对比会被 render() 直接拒绝
 
 # 4. 前端冒烟（需后端起着 + 前端已构建）
 cd web && npm run smoke

@@ -53,9 +53,19 @@ class MemoryTopicsResponse(BaseModel):
 
 
 class MemoryTopicDetailResponse(BaseModel):
-    """指定主题的记忆明细。"""
+    """指定主题的记忆明细 + 该主题的来源。
+
+    来源是**主题级**的一份（不再是每条记忆各挂一份，那会产生 81.6% 的重复）。
+
+    三个字段都**必须有默认值**：下面 except 分支用
+    `MemoryTopicDetailResponse(topic=..., memories=[], total=0, error=...)` 构造降级响应，
+    写成必填会让本该优雅返回空列表的路径抛 ValidationError 变成 500。
+    """
 
     topic: str
     memories: list[dict]
     total: int
+    sources: list[str] = Field(default_factory=list)
+    sources_updated_at: float = 0.0
+    sources_stale: bool = False
     error: str | None = None

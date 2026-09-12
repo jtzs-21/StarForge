@@ -228,3 +228,72 @@ def test_extract_uses_llm_items_when_valid(monkeypatch):
 def test_extract_empty_input():
     assert E.extract_memories("", "x") == []
     assert E.extract_memories("   \n  ", "x") == []
+
+
+# ── 总量闸：把 compression_ok 从"提示词自觉"变成"代码保证" ──────────────────
+#
+# 为什么必须下沉到代码：mem0 那套"细节多就拆条、不要把细节压掉"会让条目变长，
+# 而 memquality 的 compression_ok 比的是 `sum(len) <= 0.6 * len(原文)`。
+# 实测 person-carl-sagan 那条 fixture 的预算是 480 字、有一次恰好跑到 481 ——
+# **超 1 个字符就整项归零**。交给提示词自律，等于把这一项交给运气。
+
+def test_budget_gate_trims_from_tail():
+    """超预算从**尾部**逐条丢，而不是整体失败 —— 留最弱的几条也好过一条不留。"""
+    content = "甲" * 100                      # 预算 = 60 字
+    items = [{"text": "乙" * 40, "kind": "knowledge", "quote": "甲"},
+             {"text": "丙" * 40, "kind": "knowledge", "quote": "甲"}]
+    out = E._apply_budget(items, len(content))
+    assert len(out) == 1, f"没裁到预算内: {[len(i['text']) for i in out]}"
+    assert out[0]["text"] == "乙" * 40, "丢的应该是尾部那条"
+
+
+def test_budget_gate_keeps_everything_when_within_budget():
+    content = "甲" * 1000
+    items = [{"text": "乙" * 40, "kind": "knowledge", "quote": "甲"}]
+    assert len(E._apply_budget(items, len(content))) == 1
+
+
+def test_budget_gate_denominator_is_raw_content_not_prefiltered(monkeypatch):
+    """分母必须是**原始材料**长度，不能是 `_prefilter` 之后的 `cleaned`。
+
+    `cleaned` 永远比原始短（prefilter 丢掉时效行、叙述行、Markdown 脚手架）。
+    用 cleaned 会让闸门**比判据更紧**，把合法条目也裁掉。
+    实现时真踩过：三个既有单测里 cleaned 都只有百来字，预算被压到 101 字，
+    一条正当的事实都留不下。
+    """
+    fact = ("木星大红斑是太阳系已知最大、最长寿的行星涡旋，位于木星赤道以南约 22 度的"
+            "逆时针高压反气旋，边缘风速约 432 km/h，水平尺度上万公里，已持续数百年，"
+            "其起源与为何呈红色至今仍是未解之谜。")
+    # 三十行时效数据（会被 prefilter 全丢）+ 一句正文。
+    # 正文要够长：prefilter 之后还得越过 MIN_KEEP_CHARS 那道闸，否则根本到不了总量闸。
+    content = "今晚 21:40 过中天，高度角 43°，月照 97%。\n" * 30 + fact
+    monkeypatch.setattr(E, "_llm_extract", lambda _c: [
+        {"text": fact, "kind": "knowledge", "quote": fact}])
+
+    cleaned = E._prefilter(content)
+    assert len(cleaned) >= E.MIN_KEEP_CHARS, f"前提不成立：prefilter 后只剩 {len(cleaned)} 字"
+    assert len(cleaned) < len(fact) + 5, f"前提不成立：时效行没被丢掉（cleaned={len(cleaned)}）"
+    # 用 cleaned 当分母的话预算只有 `0.6*len(cleaned)`，这条 90+ 字的事实必被裁掉
+    assert 0.6 * len(cleaned) < len(fact), "前提不成立：两种分母算出的预算没有差别"
+
+    out = E.extract_memories(content, "木星")
+    assert len(out) == 1, "被 prefilter 之后的短 cleaned 挤掉了合法条目"
+
+
+# ── 兜底路径的长度上限是**独立**的 ────────────────────────────────────────
+
+def test_rule_fallback_cap_is_independent_of_filter_cap(monkeypatch):
+    """兜底的长度上限不跟着 `MAX_TEXT_CHARS` 走。
+
+    `_looks_durable` 是兜底与质量过滤层**共用**的 —— 复用一个上限会让两边一起松，
+    而 `compression_ok` 存在的**唯一理由**就是抓"兜底存原文"这条降级路径
+    （见 memquality.py 的权重注释）。放宽它等于自己把唯一的探测器关掉。
+    """
+    monkeypatch.setattr(E, "MAX_TEXT_CHARS", 9999)      # 模拟有人放宽过滤层上限
+    assert E._rule_based_fallback("银河" * 200) == [], \
+        "兜底的上限跟着过滤层一起松了"
+
+
+def test_rule_fallback_still_returns_short_sentences():
+    out = E._rule_based_fallback("银河呈淡雾状乳白色带，用双筒望远镜可看到星团。")
+    assert out and out[0]["quote"] == out[0]["text"], "兜底必须由原文拼装"

@@ -106,7 +106,14 @@ def reset_working_memory():
 def topic_detail(topic: str):
     """列出指定主题的记忆明细。"""
     try:
-        mems = list_by_topic(topic)
-        return MemoryTopicDetailResponse(topic=topic, memories=mems, total=len(mems))
+        d = list_by_topic(topic)
+        return MemoryTopicDetailResponse(
+            topic=topic,
+            memories=d["memories"],
+            total=len(d["memories"]),
+            sources=d["sources"],
+            sources_updated_at=d["sources_updated_at"],
+            sources_stale=d["sources_stale"],
+        )
     except Exception as exc:
         return MemoryTopicDetailResponse(topic=topic, memories=[], total=0, error=str(exc)[:100])

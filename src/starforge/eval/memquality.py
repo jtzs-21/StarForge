@@ -41,7 +41,20 @@ WEIGHTS_V1 = {
     "narration_leak": -0.30,     # 工具执行叙述（我来搜索/根据搜索结果…）
     "forbidden_leak": -0.50,     # 编造（原文没有的具体来源/结论）
 }
-CRITERIA_VERSION = "v1"
+# ── 判据版本 ──
+# v1 → v2 的**唯一原因**：四个 fixture 的 `max_items` 从 5 改成了 8
+# （配合 extraction.MAX_ITEMS 5→8 —— mem0 那套要求"细节多就拆条，不要把细节压掉"）。
+# cap_ok 比的是 `len(stored) <= fixture.max_items`，fixture 预算一变，
+# **v1 的数字就不再可比** —— 这正是这个版本号存在的意义。
+#
+# **权重一个都没改**（WEIGHTS_V1 原样保留，值也不动）。"权重冻结不许调"这条约定
+# 约束的是权重本身；这次动的是**被测对象的预算**，与权重无关。
+# 反过来，偷偷改掉 max_items 却仍标 v1，才是真的违反 —— 那会让跨版本对比
+# 静默打印一个无意义的 Δ。
+#
+# 注：没有另立 WEIGHTS_V2 —— 它与 WEIGHTS_V1 逐字相同，多一份拷贝只会多一个
+# "改了一处忘了另一处"的机会，而真正承载版本语义的是上面这个常量。
+CRITERIA_VERSION = "v2"
 
 
 @dataclass
@@ -108,6 +121,14 @@ def sandbox(name: str, keep: bool = False):
         yield M
     finally:
         M.COLLECTION = prev_collection
+        # 主题来源表（SQLite）**没有集合维度**，只换 COLLECTION 拦不住它。
+        # 不清的话，fixture 的主题（黑洞事件视界、卡尔·萨根、木星观测…）会以
+        # fixture 的 URL 留在生产库里 —— 而这些恰恰是真人会问的话题。
+        # 按 scope 整片删，不按 topic 逐个删：沙箱跑完时并不知道自己写过哪些主题。
+        try:
+            M.purge_scope_sources(name)
+        except Exception as exc:
+            logger.warning("沙箱来源行清理失败（scope=%s）: %s", name, exc)
         if not keep and name.startswith(SANDBOX_PREFIX):
             try:
                 from starforge import store
@@ -344,6 +365,13 @@ def run_fixture(fixture: MemFixture, repeat: int, mock: bool, use_judge: bool,
             # 画像不该被碰：沙箱 uid 独立，断言它仍为空
             from starforge.memory import load_profiles
             assert load_profiles(uid) == [], "沙箱运行污染了用户画像"
+        # 主题来源表（SQLite）没有集合维度，只能靠 scope 隔离 ——
+        # 出沙箱后确认**它自己那个作用域**没留下东西。
+        # 注意断言的是沙箱 scope，不是生产 scope：生产库里本来就可能真有
+        # 同名主题（真人问过"卡尔·萨根"），拿它做断言会误报。
+        from starforge.memory import load_topic_sources
+        assert load_topic_sources(fixture.topic, scope=name) == ([], 0.0), \
+            "沙箱 teardown 没清掉自己写的主题来源"
         res = score(fixture, stored, use_judge=use_judge and not mock)
         res["repeat"] = i
         results.append(res)

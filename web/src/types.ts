@@ -139,7 +139,28 @@ export interface WorkingMemory {
 export interface StoredMemory {
   id: string
   text: string
-  sources: string[]
   created_at: string
 }
-export interface TopicDetail { topic: string; memories: StoredMemory[]; total: number }
+
+/**
+ * 主题详情。
+ *
+ * `sources` 是**主题级**的一份，不是每条记忆各挂一份 —— 原先每条都带着整段回答的
+ * URL 列表（实测 310 个挂载槽位里只有 57 个真实 URL，**81.6% 是重复**），
+ * 而回答里绝大多数行标的都是「搜索结果」「APOD」这种**名字**，
+ * 事实→URL 的对应关系本来就还原不出来。所以那份"每条事实的来源"是假信息。
+ */
+export interface TopicDetail {
+  topic: string
+  memories: StoredMemory[]
+  total: number
+  /** 本主题的来源列表（一个主题一份） */
+  sources: string[]
+  /** 这份来源是哪一轮写下的 */
+  sources_updated_at?: number
+  /**
+   * 来源属于本主题**较早**的一轮问答，之后又追加了新记忆 ——
+   * 此时它对全部事实并不构成完整覆盖，界面上要如实说明而不是假装。
+   */
+  sources_stale?: boolean
+}

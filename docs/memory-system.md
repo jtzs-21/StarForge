@@ -32,9 +32,10 @@ StarForge 是一个基于 FastAPI + LangGraph 的多智能体太空研究平台�
 
 | 存储 | 放什么 | 生命周期 | 查询方式 |
 |---|---|---|---|
-| **Milvus**（`starforge_memory` collection） | L2 记忆：稠密向量 + 中文 BM25 稀疏向量 + metadata(topic/sources/created_at/user_id) | 跨会话永久 | 语义 + BM25 双路 RRF 融合 |
+| **Milvus**（`starforge_memory` collection） | L2 记忆：稠密向量 + 中文 BM25 稀疏向量 + metadata(topic/created_at/user_id) | 跨会话永久 | 语义 + BM25 双路 RRF 融合 |
 | **SQLite**（`starforge_memory.db` → `user_profile` 表） | L3 画像：key/value | 永久 | 精确查表 |
 | **SQLite**（`starforge_memory.db` → `working_memory` 表） | 跨会话工作记忆：summary + open_topics | 永久 | 按身份取一行 |
+| **SQLite**（`starforge_memory.db` → `topic_sources` 表） | **主题级来源 URL**（一个主题一份，见下节） | 永久 | 按 (scope, topic) 取一行 |
 | **Redis**（checkpointer） | L0 对话历史 `conversation` | 跨重启 | checkpointer 按 thread_id |
 
 **核心分工**：知识靠"混合检索找"（Milvus），画像与工作状态靠"精确记"（SQLite），对话靠"按会话存"（Redis）。
@@ -57,10 +58,11 @@ AI 回答（几百字的研究结论）
    ▼ ① extraction.extract_memories(answer, topic)  —— 一次提炼，出 ≤5 条
    规则前置（丢工具叙述/时效数据/Markdown 脚手架）
      → 保守 LLM（明确允许返回空、禁止推测）
-     → quote 支撑校验 → 硬上限 5 条
+     → quote 支撑校验 → 硬上限 8 条 → 总量闸（≤ 原文 60%）
    │
    ▼ ② save_research(topic, [每条正文], sources=harvest_sources(answer))
-   逐字存原文，**不再经任何 LLM 改写**
+   逐字存原文，**不再经任何 LLM 改写**；
+   来源写进 topic_sources 表（**主题级一份**），不再逐条挂（见下节）
    │
    ▼ ③ 每块取 embedding → store.insert_rows 写进 Milvus
    text 字段由服务端中文 analyzer 建索引，sparse 由 BM25 函数自动生成
@@ -71,6 +73,49 @@ AI 回答（几百字的研究结论）
 - **切分（split_text）**：只对超过 500 字的单条做硬切，控制 embedding 粒度
 - **写入是 verbatim**：没有再让任何模型改写文本，所以不存在"中文被翻成英文"
 - **没有值得记的就一条都不写**：`extract_memories` 返回空是**正常结果**（闲聊、纯时效的观测计划等），不是失败
+
+### 来源是**主题级**的，不是每条记忆一份
+
+一条记忆下面挂一串来源 URL，看起来天经地义 —— 但那份对应关系是假的。
+
+来源来自 `harvest_sources(answer)`，取的是**整段回答**的 URL 列表。原先 `save_research`
+在分块循环体内把它写进每条 `metadata`，于是同一个主题下 5 条事实各挂同一份 9 条 URL：
+实测 192 条记忆、310 个挂载槽位，去重后只有 57 个真实 URL —— **81.6% 是重复**。
+而回答里绝大多数行标的都是「搜索结果」「APOD」这种**名字**，
+事实与 URL 的对应关系本来就还原不出来。**每条挂一份等于假装知道，其实不知道。**
+
+参考 mem0 的抽取输出（`mem0/configs/prompts.py:918-944`）：
+
+```json
+{"id": "0", "text": "...", "attributed_to": "user", "linked_memory_ids": [...]}
+```
+
+**它压根没有 sources 字段** —— 来源是"这一轮查了什么"，不是"这条事实出自哪一篇"。
+所以改成主题级：
+
+| | 改前 | 改后 |
+|---|---|---|
+| 存哪 | 每条记忆的 `metadata.sources` | `topic_sources` 表（`scope`+`topic` 主键） |
+| 界面 | 每条下面重复渲染同一份 | 主题头渲染一次 |
+| 空来源 | 覆盖成 `[]` | 不写（保留上一轮的，由 `sources_stale` 标注） |
+
+**三处细节不是随手加的**：
+
+- **`scope` 列**：`memquality.sandbox()` 只换 `memory.COLLECTION`，而这张表没有集合维度
+  —— 不隔离的话，评测 fixture 的主题（黑洞事件视界、卡尔·萨根…）会以 fixture 的 URL
+  留在生产库里，而它们恰恰是真人会问的话题。沙箱 teardown 按 scope 整片删，
+  并断言自己那个作用域已经干净。
+- **`sources_stale`**：`_memory_creator_worker` 是**追加**语义（不像 updater 会先
+  `delete_research`），所以一个主题的来源可能属于上一批事实。这时如实标成「历史来源」，
+  而不是假装它覆盖了全部条目。
+- **读时回退**：新表里没有该主题时（历史数据），在**已经取到的那把 rows** 上取
+  `created_at` 最新一行的列表。不回退的话，现有 70 条有来源的记忆会在界面上凭空消失
+  —— 用户报的"来源冗余"会变成"来源没了"，那是更糟的回归。取最新一行而不是并集：
+  并集会把不同世代的来源混成一坨。
+
+写入顺序也有讲究：**Milvus → 来源 → 缓存失效**。放在 Milvus 之前，来源写失败会连
+整次记忆沉淀一起丢掉；放在失效之后，记忆写进去了缓存却没失效，旧 QA 答案会继续命中
+（那条 TTL 是 7 天）。来源只是展示信息，写失败单独吞异常。
 
 ### 为什么 quote 校验是三级判定
 
@@ -210,9 +255,9 @@ START → summarize → load_memory → supervisor → 各专家 → ...
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/count` | 记忆库记录数 |
-| GET | `/list` | 列出全部记忆（id/topic/text/sources/created_at） |
+| GET | `/list` | 列出全部记忆（id/topic/text/created_at） |
 | GET | `/topics` | 所有主题 + 条数（供下拉框） |
-| GET | `/topic/{topic}` | 指定主题的记忆明细 |
+| GET | `/topic/{topic}` | 指定主题的记忆明细 + 该主题的 sources |
 | POST | `/search` | 语义检索 |
 | GET | `/profiles` | 用户画像列表 |
 | DELETE | `/delete/topic/{topic}` | 按主题删除 |

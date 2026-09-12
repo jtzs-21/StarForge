@@ -10,7 +10,14 @@ const count = ref(0)
 const working = ref<WorkingMemory | null>(null)
 const profiles = ref<MemoryProfile[]>([])
 const topics = ref<MemoryTopic[]>([])
-const opened = ref<{ topic: string; memories: StoredMemory[] } | null>(null)
+interface OpenedTopic {
+  topic: string
+  memories: StoredMemory[]
+  sources: string[]
+  sourcesStale: boolean
+}
+
+const opened = ref<OpenedTopic | null>(null)
 const error = ref('')
 
 async function refresh() {
@@ -36,7 +43,12 @@ async function openTopic(topic: string) {
   error.value = ''
   try {
     const d = await memoryApi.topic(topic)
-    opened.value = { topic, memories: d.memories ?? [] }
+    opened.value = {
+      topic,
+      memories: d.memories ?? [],
+      sources: d.sources ?? [],
+      sourcesStale: d.sources_stale ?? false,
+    }
   } catch (e) {
     error.value = (e as Error).message
   }
@@ -81,12 +93,27 @@ onMounted(refresh)
 
         <!-- 主题详情 -->
         <template v-else-if="opened">
+          <!-- 来源在**主题头显示一次**。原先每条记忆下面都挂着同一份 9 条 URL：
+               实测 310 个挂载槽位里只有 57 个真实 URL，81.6% 是重复 —— 而回答里
+               绝大多数行标的都是「搜索结果」「APOD」这种**名字**，事实与 URL 的
+               对应关系本来就还原不出来，逐条挂等于假装知道。 -->
+          <section v-if="opened.sources.length" class="topic-src">
+            <div class="topic-src-head">
+              <span class="topic-src-title">本主题来源</span>
+              <span class="topic-src-count">{{ opened.sources.length }} 条</span>
+              <span v-if="opened.sourcesStale" class="topic-src-badge" title="这份来源来自本主题较早的一轮问答">历史来源</span>
+            </div>
+            <p v-if="opened.sourcesStale" class="topic-src-note">
+              本主题之后又新增了记忆，而那一轮没有列出来源 —— 下面这份不构成对全部条目的覆盖。
+            </p>
+            <div class="topic-src-list">
+              <a v-for="s in opened.sources" :key="s" :href="s" target="_blank" rel="noopener">{{ s }}</a>
+            </div>
+          </section>
+
           <p v-if="!opened.memories.length" class="hint">该主题下没有条目。</p>
           <article v-for="m in opened.memories" :key="m.id" class="entry">
             <p class="entry-text">{{ m.text }}</p>
-            <p v-if="m.sources && m.sources.length" class="entry-src">
-              <a v-for="s in m.sources" :key="s" :href="s" target="_blank" rel="noopener">{{ s }}</a>
-            </p>
           </article>
           <div class="row-actions">
             <button class="ghost" @click="opened = null">返回</button>
@@ -196,13 +223,39 @@ onMounted(refresh)
 }
 .topic-name { flex: 1; word-break: break-word; }
 
-.entry { padding: 12px 0; border-bottom: 1px solid var(--color-border); }
-.entry-text { font-size: 14px; line-height: 1.7; color: var(--color-text); }
-.entry-src { margin-top: 7px; display: flex; flex-direction: column; gap: 3px; }
-.entry-src a {
+/* ── 主题级来源 ──
+   一个主题一份，放在条目**之前**：它是"这批知识从哪来"的元信息，
+   不是某一条事实的注脚。 */
+.topic-src {
+  margin-top: 16px; padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--color-accent-subtle);
+  border-left: 3px solid var(--color-accent);
+}
+.topic-src-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.topic-src-title { font-size: 12.5px; font-weight: 700; color: var(--color-text-dim); }
+.topic-src-count {
+  font-size: 11px; font-weight: 700; color: var(--color-accent);
+  background: var(--color-glass); border-radius: var(--radius-full); padding: 1px 8px;
+}
+/* 「历史来源」是**如实标注**而不是装饰：来源那一轮之后又追加过记忆，
+   而那一轮没列出来源，所以它并不覆盖全部条目。 */
+.topic-src-badge {
+  font-size: 10.5px; font-weight: 600; padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: var(--color-danger-bg); color: var(--color-danger);
+}
+.topic-src-note {
+  margin-top: 6px; font-size: 12px; line-height: 1.6; color: var(--color-text-muted);
+}
+.topic-src-list { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; }
+.topic-src-list a {
   font-size: 12px; color: var(--color-accent); word-break: break-all;
   text-decoration: underline; text-underline-offset: 2px;
 }
+
+.entry { padding: 12px 0; border-bottom: 1px solid var(--color-border); }
+.entry-text { font-size: 14px; line-height: 1.7; color: var(--color-text); }
 
 .row-actions { display: flex; gap: 10px; margin-top: 16px; }
 .ghost {

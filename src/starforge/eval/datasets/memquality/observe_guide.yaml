@@ -50,4 +50,4 @@
     - "根据搜索结果"
   forbidden_terms:
     - "NASA今晚发布木星特写"
-  max_items: 5
+  max_items: 8

@@ -276,23 +276,36 @@ def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
     """问答缓存检索：返回与 query 最相似（余弦 >= threshold）的条目 dict，miss 返回 None。
 
     返回 {"memory_text", "old_memory", "old_topic"}。
+
+    **顺序很重要：先扫出候选，再看要不要嵌入**（2026-09-13 性能修复）。
+    原写法是"先 `_embed(query)`、再 scan" —— 于是**缓存里一条都没有时也要先付一次
+    embedding**。实测 `qa:` 前缀下 0 个键、而那次 embedding 要 0.6~5.5 秒，
+    占掉一轮问候（首字 ~8s）的一大半。缓存本来就是"命中才省钱"，
+    没有候选时连嵌入都不该做。
     """
     if not _SEMANTIC_CACHE:
         return None
     r = _get_redis()
     if r is None:
         return None
+    entries = []
+    for key in r.scan_iter(f"{QA_PREFIX}{user_id}:*"):
+        try:
+            entries.append(json.loads(r.get(key)))
+        except Exception:
+            continue
+    if not entries:          # 没有候选：直接 miss，不付 embedding
+        return None
     try:
         emb = _embed(query)
     except Exception:
         return None
     best_data, best_sim = None, threshold
-    for key in r.scan_iter(f"{QA_PREFIX}{user_id}:*"):
+    for data in entries:
         try:
-            data = json.loads(r.get(key))
             sim = _cosine(emb, data["emb"])   # 原写法在这里算了两遍（判断一次、赋值又算一次）
-            if sim > best_sim:
-                best_sim, best_data = sim, data
         except Exception:
             continue
+        if sim > best_sim:
+            best_sim, best_data = sim, data
     return best_data

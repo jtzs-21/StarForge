@@ -104,11 +104,19 @@ def test_get_memory_ensures_collection_before_constructing(monkeypatch):
     """
     import starforge.memory as M
 
+    class _FakeMemory:
+        """够用的假 Memory：`_get_memory` 构造完会去覆盖 `embedding_model.embed`
+        （见那里关于 embedding 缓存的说明），所以这里必须有一个真的 embedding_model。"""
+        class _Emb:
+            embed = None
+            embed_batch = None
+        embedding_model = _Emb()
+
     order: list[str] = []
     monkeypatch.setattr(M, "_ensure_collection",
                         lambda _client: order.append("ensure"))
     monkeypatch.setattr(M.Memory, "from_config",
-                        staticmethod(lambda _cfg: (order.append("mem0"), object())[1]))
+                        staticmethod(lambda _cfg: (order.append("mem0"), _FakeMemory())[1]))
 
     M.reset_memory()
     try:
@@ -116,6 +124,31 @@ def test_get_memory_ensures_collection_before_constructing(monkeypatch):
     finally:
         M.reset_memory()
     assert order == ["ensure", "mem0"], f"建表没在 mem0 构造之前发生: {order}"
+
+
+def test_mem0_embedding_routed_through_our_cache():
+    """mem0 的 embedding 必须走 `cache._embed`（同一份 lru_cache）。
+
+    为什么值得一条测试：mem0 自带的 client **完全没有缓存**，实测同一句话连嵌 5 次是
+    3.078 / 1.359 / 0.620 / 0.606 / 0.808 秒 —— 每次都真的走网络，而 DashScope 的
+    延迟方差很大（0.6~5.5s）。而一轮 `load_memory` 里**同一句提问要被嵌两次**
+    （`qa_get` 一次、`search_research` 内部一次）。
+
+    实测收益：`load_memory` 6~7.5s → 1.3~1.7s，用户侧**首字 8s → 2s**。
+    这个补丁一旦失效（mem0 换了 embedding 模型类的结构），表现是"问候又变慢"，
+    **不会报错** —— 所以要有测试钉住。
+    """
+    import starforge.memory as M
+    from starforge.cache import _embed_cached
+
+    _embed_cached.cache_clear()
+    m = M._get_memory()
+    m.embedding_model.embed("缓存探针文本", "search")
+    hits_before = _embed_cached.cache_info().hits
+    m.embedding_model.embed("缓存探针文本", "search")     # 第二次
+    assert _embed_cached.cache_info().hits > hits_before, \
+        "mem0 的 embedding 没走我们的缓存 —— 同一句话每轮要重复嵌入"
+    M.reset_memory()
 
 
 def test_reset_memory_clears_ensured_cache(monkeypatch):

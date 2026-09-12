@@ -74,7 +74,7 @@ import mem0.memory.main as _mem0_main
 _mem0_main.lemmatize_for_bm25 = lambda text: text
 
 from starforge import store
-from starforge.cache import cache_get, cache_set, invalidate_qa_for_topic
+from starforge.cache import _embed, cache_get, cache_set, invalidate_qa_for_topic
 from starforge.config import settings
 
 logger = logging.getLogger("starforge")
@@ -170,6 +170,21 @@ def _get_memory() -> Memory:
                     },
                 },
             })
+            # **让 mem0 的 embedding 走 `cache._embed`（同一份 lru_cache）**
+            # （2026-09-13 性能修复）
+            #
+            # mem0 自带的 client **完全没有缓存**：实测同一句话连嵌 5 次是
+            # 3.078 / 1.359 / 0.620 / 0.606 / 0.808 秒 —— 每次都真的走网络，
+            # 而 DashScope 的延迟方差很大（低到 0.6s、高到 5.5s）。
+            # 而一轮 `load_memory` 里**同一句提问要被嵌两次**：
+            # `qa_get` 一次、`search_research`（走 mem0）一次。
+            # 合成一份之后，第二次就是 0ms；跨轮重复问句也直接命中。
+            #
+            # 用**实例属性**覆盖，不动类 —— 别的 Memory 实例（如果有）不受影响。
+            # `embed(text, action)` 与 `embed_batch(texts, action)` 的第二个参数
+            # （"add"/"search"）对同一个文本不改变向量，所以忽略它是安全的。
+            _mem.embedding_model.embed = lambda text, *_a, **_k: _embed(text)
+            _mem.embedding_model.embed_batch = lambda texts, *_a, **_k: [_embed(t) for t in texts]
     return _mem
 
 

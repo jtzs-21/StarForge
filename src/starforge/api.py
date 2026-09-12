@@ -24,6 +24,13 @@ async def lifespan(app: FastAPI):
     """启动自检：核心密钥缺失直接报错（uvicorn 启动失败并给出指引），可选能力缺失打印 warning。"""
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
+    # **无条件打一行启动日志**。原先配置齐全时启动一条日志都没有，只有 uvicorn
+    # 自己的 `INFO: Application startup complete.` —— 那行是 uvicorn 打的，跟我们的
+    # 日志系统无关。于是"应用日志根本没配上"与"应用起来了但没话说"看起来一模一样。
+    # 2026-09-12 排查"启动怎么看不到日志"时，就是因为少了这一行而要一路查到进程列表。
+    # 局部导入：本模块的 `memory` 是 routers.memory（路由），不是记忆层，名字会撞。
+    from starforge.memory import COLLECTION
+    logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
     yield
 
 

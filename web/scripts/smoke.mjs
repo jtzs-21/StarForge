@@ -214,14 +214,19 @@ async function main() {
     await page.screenshot({ path: resolve(SHOT_DIR, '06-notice.png') })
 
     // ── 底部状态条 ──
-    // 喂进去的用量是 750/1000，所以命中率必须是 75%：这条断言同时覆盖了
-    // "usage 帧被 store 累加"和"StatsBar 把比例算对"两段接线。
+    // 喂进去的用量是 input=1000 / output=120 / gen_ms=2000，所以输入要显示成 1.0K、
+    // 速度要算成 60 tok/s。这条断言覆盖的是
+    // "usage 帧被 store 累加" → "StatsBar 按真实数字算出来" 整段接线。
     const bar = await text(page, '.stats-bar')
-    check('状态条算对缓存命中率', bar?.includes('75%') === true, bar?.replace(/\s+/g, ' '))
+    // 只取 <b> 里的数：chip 的 textContent 还含前面的分隔符和后面的单位
+    const speed = await page.$$eval('.stats-bar .chip',
+      els => els.find(e => e.querySelector('.unit')?.textContent === 'tok/s')
+        ?.querySelector('b')?.textContent?.trim() ?? '')
+    check('状态条按用量算出生成速度', speed.startsWith('60'), speed)
     check('状态条显示输入/输出用量',
           bar?.includes('1.0K') === true && bar?.includes('输出 tok') === true,
           bar?.replace(/\s+/g, ' '))
-    check('刷新后用量统计仍在（随会话持久化）', bar?.includes('缓存命中') === true)
+    check('刷新后用量统计仍在（随会话持久化）', bar?.includes('输入 tok') === true)
 
     check('无 JS 运行时报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
 

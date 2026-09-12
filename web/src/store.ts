@@ -161,7 +161,6 @@ export async function ask(text: string, appendUser = true): Promise<void> {
         st.steps++
         st.inTok += f.usage.input
         st.outTok += f.usage.output
-        st.cacheRead += f.usage.cache_read
         st.genMs += f.usage.gen_ms
         continue
       }

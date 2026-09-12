@@ -9,8 +9,6 @@ import { curSession } from '../store'
  * 没有估算、没有"约"。三类时间口径是**分开**报的 —— 首 token 等待、模型生成、
  * 工具执行加在一起并不等于会话时长（检索、路由、排队都在这之外），
  * 合成一个"总耗时"会很好看，但真出问题时定位不到是哪一段慢。
- *
- * 缓存命中率是这里最值得看的一个数：它直接决定输入的单价。
  */
 
 const stats = computed(() => curSession().stats)
@@ -57,11 +55,6 @@ const chips = computed<Chip[]>(() => {
     })
   }
   if (s.inTok) {
-    const rate = Math.round((s.cacheRead / s.inTok) * 100)
-    out.push({
-      key: 'cache', value: `${rate}%`, label: '缓存命中',
-      hint: `输入里有 ${fmtTok(s.cacheRead)} 命中了前缀缓存 —— 命中的部分单价低得多`,
-    })
     // 输入与输出分成两个 chip，不合写成 "807 / 60"：合写之后到底哪个是哪个，
     // 得靠位置去猜，而这两个数差着一个数量级、看错方向正好会误解成本
     out.push({
@@ -86,7 +79,7 @@ const chips = computed<Chip[]>(() => {
     <template v-else>
       <span v-for="(c, i) in chips" :key="c.key" class="chip" :title="c.hint">
         <span v-if="i" class="sep" aria-hidden="true">·</span>
-        <b :class="{ accent: c.key === 'cache' }">{{ c.value }}</b>
+        <b>{{ c.value }}</b>
         <span class="unit">{{ c.label }}</span>
       </span>
     </template>
@@ -112,8 +105,6 @@ const chips = computed<Chip[]>(() => {
 }
 .chip:hover { background: var(--color-accent-subtle); color: var(--color-text); }
 .chip b { font-weight: 600; color: var(--color-text); font-variant-numeric: tabular-nums; }
-/* 缓存命中是这一排里唯一直接关系到花费的数，给它唯一的强调色 */
-.chip b.accent { color: var(--color-accent); }
 .unit { font-size: 11px; }
 .sep { color: var(--color-border); margin-right: 2px; }
 </style>

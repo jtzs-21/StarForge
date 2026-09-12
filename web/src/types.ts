@@ -17,8 +17,9 @@ export interface Session {
 /**
  * 一次模型调用的用量。服务端在**带用量那一块**（内容为空）上发出。
  *
- * `cache_read` 是前缀缓存命中数 —— 它决定了输入的实际单价，
- * 也是状态条上唯一一个"不看就不知道钱花在哪"的数。
+ * `cache_read` 是前缀缓存命中数。界面目前**不展示**它（服务端的 `usage_log`
+ * 仍照常记进日志），但保留在类型里：它与线上帧的形状一一对应，
+ * 少一个字段就变成"类型和行为不一致"，下次要读的人得回去翻服务端代码。
  */
 export interface Usage {
   input: number
@@ -46,7 +47,6 @@ export interface UsageStats {
   genMs: number
   inTok: number
   outTok: number
-  cacheRead: number
   toolCalls: number
   toolMs: number
 }
@@ -54,7 +54,7 @@ export interface UsageStats {
 export function emptyStats(): UsageStats {
   return {
     turns: 0, steps: 0, ttftMs: 0, ttftN: 0,
-    genMs: 0, inTok: 0, outTok: 0, cacheRead: 0, toolCalls: 0, toolMs: 0,
+    genMs: 0, inTok: 0, outTok: 0, toolCalls: 0, toolMs: 0,
   }
 }
 

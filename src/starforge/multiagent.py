@@ -53,13 +53,13 @@ from starforge.agents import (
     science_teacher_agent_memory,
 )
 from starforge.cache import qa_get, qa_set, semantic_get
-from starforge.extraction import extract_memories, harvest_sources
+from starforge.textutil import harvest_sources
 from starforge.memory import (
     USER_ID,
-    delete_research,
     format_working_memory,
     load_profiles,
     load_working_memory,
+    replace_topic,
     save_profile,
     save_research,
     save_working_memory,
@@ -494,32 +494,27 @@ def memory_creator_node(state: AgentState) -> dict:
     return {}
 
 
-def _write_items(state: dict, topic: str, answer: str, items: list[dict]) -> int:
-    """把已提炼的条目写入记忆库，返回写入条数。
+def _write_items(state: dict, topic: str, answer: str) -> int:
+    """把整段回答交给记忆层沉淀，返回**实写条数**。
 
-    写入是逐字存原文，不再经过任何 LLM 改写：
-    - 提炼由 starforge.extraction 负责（规则前置 + 保守 LLM + quote 校验）；
-    - 落库走 starforge.store（Milvus 直连），中文分词交给服务端 analyzer。
-    这两处替换掉了原先"creator agent 压缩 + mem0 再抽一次"的双层 LLM 路径。
+    提炼在 mem0 的 `add(infer=True)` 内部完成（2026-09-12 换回），这里不再
+    自己抽条目，也不自行切分 —— 切分会让它在半个语境上提炼，更易抽出断章取义的条目。
+
+    **只打实数，不打"打算写几条"。** 历史事故（2026-09-12 太阳耀斑）：写入静默失败时
+    那条路径照打「已沉淀 5 条」，而数据库里 0 条 —— 日志在骗人，排查时完全走错方向。
     """
-    if not items:
-        logger.info("[memory] 无可沉淀内容（主题「%s」），跳过写入", topic)
-        return 0
     written = save_research(
-        topic, [it["text"] for it in items],
+        topic, answer,
         sources=harvest_sources(answer),
         user_id=state.get("user_id") or USER_ID,
     )
-    # **打实数，不打 len(items)。** 原先这里打的是 `len(items)`，而 embedding 失败时
-    # save_research 会静默跳过那一块 —— 实测（2026-09-12 太阳耀斑）5 块全部因连接失败
-    # 未写入，日志却报「已沉淀 5 条」，数据库里 0 条。纯粹的谎报会让人排查时完全走错方向。
-    if written < len(items):
-        logger.warning("[memory] 沉淀不完整：拟写 %d 条、实写 %d 条（差额=%d 为 embedding 失败）",
-                       len(items), written, len(items) - written)
     if written:
         logger.info("[memory] 已沉淀 %d 条（主题「%s」）", written, topic)
     else:
-        logger.warning("[memory] 一条都没沉淀（主题「%s」）—— 全部 embedding 失败", topic)
+        # 注意：0 条**不必然是失败**——mem0 判定这段内容不值得长期记住时也返回 0
+        # （闲聊、纯时效的观测计划等），那是正确结果。真的写入失败会有 warning 在上面。
+        logger.info("[memory] 未沉淀条目（主题「%s」）—— mem0 判定无可沉淀内容，"
+                    "或写入失败（见上方 warning）", topic)
     return written
 
 
@@ -529,7 +524,7 @@ def _memory_creator_worker(state: dict) -> None:
     try:
         answer = state.get("answer", "")
         topic = state.get("topic") or derive_topic(answer, state.get("request", ""))
-        _write_items(state, topic, answer, extract_memories(answer, topic))
+        _write_items(state, topic, answer)
     except Exception as exc:
         logger.warning("记忆创建失败（后台）: %s", exc)
 
@@ -541,10 +536,12 @@ def memory_updater_node(state: AgentState) -> dict:
 
 
 def _memory_updater_worker(state: dict) -> None:
-    """确定性覆盖更新：先提炼新内容，成功才清旧主题、写新主题。
+    """覆盖更新：新内容写进去了，才清掉旧条目。
 
-    顺序不能反：提炼可能返回空（表示这段内容不值一存），此时必须**保留旧记忆**。
-    先删后写会在提炼失败时白丢数据。
+    "先提炼、拿到条目再决定删不删"这个做法在换回 mem0 之后**做不到了** ——
+    提炼与写入是 `add(infer=True)` 内部的两个阶段，从外面拆不开。
+    所以改走 `replace_topic`：它先记下旧 id、写新的、确实写进去了才按 id 删旧的。
+    顺序反了（先删后写）会在写入失败时白丢数据，这是不可接受的。
     """
     if not _MEMORY_PERSIST:  # 测评等场景：不沉淀记忆库
         return
@@ -552,12 +549,8 @@ def _memory_updater_worker(state: dict) -> None:
         answer = state.get("answer", "")
         topic = state.get("old_topic") or state.get("topic") \
             or derive_topic(answer, state.get("request", ""))
-        items = extract_memories(answer, topic)   # 只提炼一次，别白烧一次 LLM
-        if not items:
-            logger.info("[memory] 更新时无可沉淀内容（主题「%s」），保留旧记忆", topic)
-            return
-        delete_research(topic)  # 覆盖更新：清掉旧主题下的旧条目
-        _write_items(state, topic, answer, items)
+        replace_topic(topic, answer, sources=harvest_sources(answer),
+                      user_id=state.get("user_id") or USER_ID)
     except Exception as exc:
         logger.warning("记忆更新失败（后台）: %s", exc)
 

@@ -96,12 +96,20 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 | 主题来源 | SQLite `topic_sources` | 随主题详情显示一次 |
 | 会话上下文 | Redis checkpointer | 按 thread_id |
 
-长期记忆的写入是**两段**：`extraction.py` 提炼出 ≤8 条（规则前置 → 保守 LLM → quote 支撑校验
-→ 总量闸），`store.py` 逐字存原文进 Milvus。**不使用 Mem0** 来提炼——原因见
-[docs/memory-system.md](docs/memory-system.md) 第九节；但"**一条记忆怎么写**"那几条
-（1–2 句、专名与数值绝不泛化、细节多就拆条而不是压掉）是照它的提示词改的。
-写入前由 `memory_postprocess` 的决策 LLM 判 skip/new/update —— **没有确定性闸**
+长期记忆的**写入与检索由 Mem0 负责**（2026-09-12 换回，见
+[docs/2026-09-12-stage12-back-to-mem0.md](docs/2026-09-12-stage12-back-to-mem0.md)）：
+`memory.save_research` 调 `Memory.add(infer=True)` 让它自己提炼，
+中文/时效/不泛化那几条规则作为 `custom_instructions` 传进去；
+检索走 `Memory.search()`（它内部做 dense + BM25 融合）。
+`store.py` **保留**，负责定义集合 schema（中文 analyzer + BM25）与列表/主题/计数/删除
+这类管理查询 —— mem0 直接复用我们这个集合，一条记忆都不迁移。
+写入前仍由 `memory_postprocess` 的决策 LLM 判 skip/new/update —— **没有确定性闸**
 （原先那道证据门控已于 2026-09-12 删除）。
+
+⚠️ **换回 mem0 引入了两类静默失败**，都有测试守着
+（`tests/test_mem0_compat.py`）：它的**英文**词形还原会把含数字的中文从第一个
+ASCII 边界截断、而残片会覆盖 `text` 字段（已打补丁中和）；它的
+`search()` 参数名是 `top_k`，传 `limit=` 会被 `**kwargs` **静默吞掉**、不报错。
 
 **来源是主题级的，不是每条记忆一份。** 原先每条都挂着整段回答的 URL 列表 ——
 实测 310 个挂载槽位只对应 57 个真实 URL，**81.6% 是重复**，而回答里绝大多数行标的是
@@ -287,11 +295,10 @@ src/starforge/
 ├── api.py              FastAPI 应用（含前端产物托管）
 ├── multiagent.py       LangGraph 图：18 个节点 + 路由函数 + 流式事件
 ├── agents.py           各专家 agent 的构建（模型/工具/中间件/提示词）
-├── store.py            Milvus 直连：中文 analyzer + BM25 + 混合检索
-├── extraction.py       记忆提炼：规则前置 → 保守 LLM → quote 校验
+├── store.py            Milvus 直连：集合 schema（中文 analyzer + BM25）+ 管理查询
 ├── astronomy.py        观星计算：Skyfield 定位 + 日落/月照（确定性）
-├── memory.py           记忆对外 API：保存/检索/画像/工作记忆/衰减
-├── textutil.py         生产与评测共用的文本工具（JSON 容错解析 / 字符 bigram）
+├── memory.py           记忆对外 API：Mem0 写入/检索 + 画像/工作记忆/衰减
+├── textutil.py         生产与评测共用的文本工具（JSON 容错解析 / bigram / 来源抽取）
 ├── tools/              工具定义（搜索/抓取/NASA/观测）
 │   └── contract.py     工具失败契约：失败时统一返回哨兵
 ├── middleware/         日志与安全中间件

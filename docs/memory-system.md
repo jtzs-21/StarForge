@@ -12,9 +12,9 @@ StarForge 是一个基于 FastAPI + LangGraph 的多智能体太空研究平台�
 ├──────────────────────────────────────────────────────────┤
 │  工作记忆       SQLite working_memory 表                   │  当前状态 / 待跟进话题（每轮无条件注入）
 ├──────────────────────────────────────────────────────────┤
-│  L2 场景块      Milvus 向量库（store.py 直连）              │  研究结论/知识（语义 + BM25 混合检索）
+│  L2 场景块      Milvus 向量库（Mem0 读写 / store.py 定 schema）│  研究结论/知识（语义 + BM25 混合检索）
 ├──────────────────────────────────────────────────────────┤
-│  L1 原子事实    extraction.py 提炼                         │  把长内容提炼成知识点
+│  L1 原子事实    Mem0 `add(infer=True)` 提炼                │  把长内容提炼成知识点
 ├──────────────────────────────────────────────────────────┤
 │  L0 原始对话    LangGraph conversation 字段                │  本次会话上下文
 └──────────────────────────────────────────────────────────┘
@@ -22,11 +22,14 @@ StarForge 是一个基于 FastAPI + LangGraph 的多智能体太空研究平台�
 
 每轮对话从 L0 产生，逐级沉淀：原始对话 → 事实提炼 → 向量存储 → 画像升级。
 
-> **2026-09-11 起，记忆层不再使用 Mem0**。原因与替代方案见
-> [docs/2026-09-11-changes.md](2026-09-11-changes.md) 第二节。简言之三条：
-> 它的提取提示词硬编码（导致中文被翻成英文）、它的英文词形还原会破坏写入的中文文本
-> （实测 142 条里 46 条被破坏、96 条被清空、**完好 0 条**）、它的 `limit=` 参数被静默吞掉。
-> 现在 L1 由 `extraction.py` 做、L2 由 `store.py` 直连 Milvus。
+> **2026-09-12 起，写入与检索换回 Mem0**。
+> 见 [docs/2026-09-12-stage12-back-to-mem0.md](2026-09-12-stage12-back-to-mem0.md)。
+>
+> 中间有一段"自建提炼 + 直连 Milvus"的时期（2026-09-11 → 09-12），那是为了修当时
+> 三条实测到的坑。换回来时逐条复核：**词形还原那条仍成立且复现了**
+> （见第五节），所以打了补丁中和；另外两条各有用 `prompt=` 与 `top_k=` 的对策。
+> `store.py` **保留**：集合 schema 与列表/主题/删除仍归它，mem0 复用同一个集合。
+> 原先那套 `extraction.py`（规则前置 + quote 校验 + 三道闸）已删除。
 
 ## 二、存储分工
 
@@ -55,24 +58,28 @@ StarForge 是一个基于 FastAPI + LangGraph 的多智能体太空研究平台�
 ```
 AI 回答（几百字的研究结论）
    │
-   ▼ ① extraction.extract_memories(answer, topic)  —— 一次提炼，出 ≤5 条
-   规则前置（丢工具叙述/时效数据/Markdown 脚手架）
-     → 保守 LLM（明确允许返回空、禁止推测）
-     → quote 支撑校验 → 硬上限 8 条 → 总量闸（≤ 原文 60%）
+   ▼ ① Mem0 `add(answer, infer=True)` —— 它自己提炼
+   它内部：取该用户已有记忆（向量检索 top_k=10，喂给模型做去重参考）
+     → 一次 LLM 提炼（system = ADDITIVE_EXTRACTION_PROMPT）
+     → md5 去重 → 批量 embedding → 写入
+   我们额外传 `prompt=_EXTRACT_INSTRUCTIONS`（中文 / 丢时效与叙述 /
+     绝不泛化 / 保留限定词 / 不写来源）—— 它是**唯一的规则入口**，
+     因为没有代码闸了（原先那三道正则/quote/总量闸随 extraction.py 一起删除）
    │
-   ▼ ② save_research(topic, [每条正文], sources=harvest_sources(answer))
-   逐字存原文，**不再经任何 LLM 改写**；
+   ▼ ② save_research 收尾
    来源写进 topic_sources 表（**主题级一份**），不再逐条挂（见下节）
-   │
-   ▼ ③ 每块取 embedding → store.insert_rows 写进 Milvus
-   text 字段由服务端中文 analyzer 建索引，sparse 由 BM25 函数自动生成
+   → invalidate_qa_for_topic 失效该主题的问答缓存
 ```
 
 **关键点**：
-- **提炼（extraction.py）**：把"什么值得长期记住"这一步显式做出来，而不是交给第三方库的隐藏提示词
-- **切分（split_text）**：只对超过 500 字的单条做硬切，控制 embedding 粒度
-- **写入是 verbatim**：没有再让任何模型改写文本，所以不存在"中文被翻成英文"
-- **没有值得记的就一条都不写**：`extract_memories` 返回空是**正常结果**（闲聊、纯时效的观测计划等），不是失败
+- **提炼交给 mem0**：好处是它有"已有记忆去重"这一相（我们自建的那套没有，
+  所以同一主题每轮重问一次就多存一份）
+- **没有代码闸了**：时效拦截、防编造（quote 支撑）、总量上限全靠提示词。
+  **冒烟实测（n=1）时效泄漏 0 条、中文占比 86%**，但这不是代码保证
+- **没有值得记的就一条都不写**：`add()` 返回 0 条是**正常结果**（闲聊、纯时效的观测计划等），不是失败
+- **写入必须是 mem0 写的**：它从 `metadata["data"]` 读正文，绕过它的写入路径
+  会让那条记忆对 mem0 **完全隐形且不报错**（见
+  [阶段 12 文档](2026-09-12-stage12-back-to-mem0.md) 第一节）
 
 ### 来源是**主题级**的，不是每条记忆一份
 
@@ -117,15 +124,19 @@ AI 回答（几百字的研究结论）
 整次记忆沉淀一起丢掉；放在失效之后，记忆写进去了缓存却没失效，旧 QA 答案会继续命中
 （那条 TTL 是 7 天）。来源只是展示信息，写失败单独吞异常。
 
-### 为什么 quote 校验是三级判定
+### ~~为什么 quote 校验是三级判定~~（2026-09-12 已随 extraction.py 删除）
 
-提炼时要求模型给出「支撑这句话的原文片段」，**片段在原文里找不到依据就丢弃该条**——这是最便宜的防编造闸，不需要额外 LLM 调用。
-
-判定分三级，从严到宽：`精确子串 → 归一化（去空白标点）后子串 → bigram 包含度 ≥0.9`。
+自建提炼器曾要求模型给出「支撑这句话的原文片段」，片段在原文里找不到依据就丢弃该条 ——
+这是一道**代码级**的防编造闸，不需要额外 LLM 调用。判定分三级：
+`精确子串 → 归一化（去空白标点）后子串 → bigram 包含度 ≥0.9`。
 
 只用第一级会出问题：原文「观测前让眼睛适应黑暗约 **20** 分钟」（有空格）与模型写的「约20分钟」
-会让精确子串失败，**几乎所有好条目被误判成编造**——实测因此丢掉 0.128 分。第三级的 0.9 阈值
-仍能拦住凭空生成的句子。
+会让精确子串失败，**几乎所有好条目被误判成编造**——实测因此丢掉 0.128 分。
+
+> **这道闸现在没有了。** 换回 mem0 后防编造只剩它提示词里的 `No Fabrication` 那一句
+> （`configs/prompts.py:679`），没有代码验证。
+> 这段保留下来是为了说明"为什么当初那样做"，也是**换回 mem0 所付出的代价之一** ——
+> 阶段 12 文档第五节记了实测的数字。
 
 ### 记忆后处理节点
 
@@ -138,8 +149,8 @@ memory_postprocess（判断 skip/new/update，并产出 topic）
 profile_updater（画像写 SQLite；**并触发跨会话工作记忆的后台更新**）
    │
    ▼ route_after_memory_postprocess
-   new → memory_creator（后台线程：extract_memories → save_research）
-   update → memory_updater（后台线程：先提炼，成功才删旧主题再写新的）
+   new → memory_creator（后台线程：save_research，提炼在 mem0 内部）
+   update → memory_updater（后台线程：replace_topic —— 写进去了才按 id 删旧的）
    skip → 结束
 ```
 
@@ -295,10 +306,9 @@ FallbackProvider([
 
 ```
 src/starforge/
-├── store.py           # Milvus 直连：建表/中文 analyzer/混合检索/CRUD（取代 mem0）
-├── extraction.py      # L1 提炼：规则前置 → 保守 LLM → quote 校验 → 上限 8
-├── memory.py          # 记忆对外 API：save/search/list/delete + 画像 + 工作记忆 + 衰减
-├── textutil.py        # 生产与评测共用的文本工具（JSON 容错解析 / 字符 bigram）★
+├── store.py           # Milvus 直连：集合 schema（中文 analyzer/BM25）+ 管理查询
+├── memory.py          # 记忆对外 API：Mem0 写入/检索 + 画像 + 工作记忆 + 衰减
+├── textutil.py        # 生产与评测共用的文本工具（JSON 容错解析 / bigram / 来源抽取）★
 ├── agents.py          # 工具 + 专家 Agent 创建
 ├── multiagent.py      # LangGraph 节点编排 + stream_answer
 ├── tools/
@@ -312,8 +322,9 @@ src/starforge/
     └── datasets/memquality/*.yaml   # 4 条度量 fixture
 ```
 
-分层职责：`store.py` 只管"怎么跟 Milvus 打交道"，`extraction.py` 只管"什么值得记"，
-`memory.py` 是领域逻辑（衰减、软删除、缓存、画像、工作记忆）。
+分层职责：`store.py` 只管"怎么跟 Milvus 打交道"（集合 schema + 管理查询），
+`memory.py` 是领域逻辑（Mem0 的**写入与检索**、衰减、软删除、缓存、画像、工作记忆）。
+提炼本身不归我们了 —— 在 mem0 的 `add(infer=True)` 内部。
 
 ## 九、设计权衡
 

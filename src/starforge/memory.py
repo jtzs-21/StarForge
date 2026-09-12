@@ -1,29 +1,77 @@
 """
-长期记忆模块 —— 直连 Milvus 的分层记忆系统（已剥离 Mem0）
+长期记忆模块 —— Mem0 负责写入与检索，直连 Milvus 负责管理查询
 
 设计思路（ L0-L3 语义金字塔）：
   L0 原始对话   → LangGraph conversation 字段（短期）
-  L1 原子事实   → starforge.extraction 提炼（规则前置 + 保守 LLM + quote 校验）
-  L2 场景块     → Milvus 向量库（长期，跨会话），中文 BM25 + 语义双路 RRF 检索
+  L1 原子事实   → **Mem0 `add(infer=True)`** 内部 LLM 自动提取（2026-09-12 换回）
+  L2 场景块     → Milvus 向量库（长期，跨会话），中文 analyzer + BM25 + 稠密向量
   L3 用户画像   → SQLite user_profile 表（家乡/兴趣/偏好）
 
-存储结构：
-  - Milvus collection "starforge_memory"：由 starforge.store 管理
-    （中文 analyzer + BM25 稀疏向量 + 1024 维稠密向量）
-  - SQLite starforge_memory.db：user_profile 表存用户画像
+**职责怎么分的**（这是本模块最容易看错的地方）：
 
-**为什么不再用 Mem0**：见 starforge/store.py 顶部。简言之——它的提取提示词硬编码
-"每条都要捕获"（导致中文被翻成英文）、它的英文词形还原会破坏写入的中文文本
-（实测 142 条里 46 条被破坏），它的 `limit=` 参数被静默吞掉。
+| 操作 | 走谁 | 为什么 |
+|---|---|---|
+| 写入（`save_research`） | **mem0 `add()`** | 提炼交给它，我们的 `extraction.py` 已删 |
+| 检索（`search_research`） | **mem0 `search()`** | 它内部做 dense+BM25 融合 |
+| 列表/主题/计数/按主题删 | **直连 Milvus**（`store.py`） | 纯管理查询，前端与响应模型依赖其精确形状 |
+
+`store.py` 因此**保留**，没有被删除 —— 它仍是上面那一列管理查询的底座。
+
+**为什么换回 mem0**（2026-09-12）：用户要求「直接用 mem0，不搞这么麻烦了」。
+自建的 `extraction.py` 是一整套提示词 + 规则 + 三道闸，维护成本高。
+换回的可行性建立在一条实测事实上：**mem0 2.0.18 的 Milvus schema 与我们的集合
+字段名完全一致**（`id`/`vectors`/`metadata`/`text`/`sparse`），所以它直接复用
+现有集合，196 条记忆不迁移、不重算 embedding；而且我们集合的 `text` 字段带
+**中文 analyzer**，比 mem0 自建集合（不带）分词更好。
+
+**必须知道的两个坑**（都会静默失败，不会报错）：
+1. mem0 从 `metadata["data"]` 读正文（`milvus.py:141,305`）。我们自建的记忆
+   原本没有这个键，2026-09-12 已用 `backfill_memory_metadata.py` 回填完毕。
+   将来若有别的写入路径绕过 mem0，记得同步补 `data`，否则那些记忆对 mem0 隐形。
+2. `Memory.add()` 没接线 `use_input_language`（`main.py:948` 调用时没传），
+   所以"不要翻译成英文"只能靠 `add(prompt=...)` 进 `## Custom Instructions`。
+   实测带 prompt 时保持中文，但这**不是强保证**。
 """
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+# 必须在 import mem0 之前禁用遥测：mem0.telemetry 在模块导入时读取这个变量
+os.environ["MEM0_TELEMETRY"] = "false"
+
+from mem0 import Memory
+import mem0.memory.main as _mem0_main
+
+# ── 打掉 mem0 的英文词形还原（必须在这里，早于任何写入） ────────────────────
+#
+# mem0 用英式 spaCy 给 BM25 做词形还原，把结果写进 `text_lemmatized`；
+# 而写入时它用 `text_lemmatized or data` 填 `text` 字段（`milvus.py:141`）。
+# 问题在于 **spaCy 的英文模型会把中文从第一个 ASCII 边界截断**，返回一个
+# 非空残片 —— 非空就不会回退到 data，于是残片覆盖掉正确正文：
+#
+#   '观测木星前需让眼睛适应黑暗约 20 分钟，要用也请用红光手电'
+#     → '观测木星前需让眼睛适应黑暗约 20'        ← 后半句没了
+#
+# 而 `text` 正是 Milvus BM25 的索引字段，也是 `list_research` 给界面看的字段。
+# 纯中文的句子会返回空串（被 `or` 兜回原文，安全），**只有含数字或英文的才会
+# 被截断** —— 所以它看起来像"偶发"，很容易被误判成已修复（2026-09-12 实测：
+# 只抽样纯中文会得出"不复现"的错结论）。
+#
+# 我们集合的 BM25 本来就靠 Milvus 服务端的**中文 analyzer**，不需要这层英文还原，
+# 所以把它换成恒等函数。**用 import 打补丁而不是改 site-packages**：
+# 依赖装在哪台机器上不由我们决定，补丁必须跟着代码走。
+#
+# `main.py:68` 是 `from ... import lemmatize_for_bm25`，绑在它自己的模块命名空间里，
+# 所以必须打 `mem0.memory.main` 这个名字，打 `mem0.utils.lemmatization` 没用。
+# 这个补丁有回归测试守着（`tests/test_mem0_compat.py`）：一旦 mem0 改了导入方式，
+# 补丁会静默失效，而失效的表现是"中文记忆在界面上被截断"，**不会报错**。
+_mem0_main.lemmatize_for_bm25 = lambda text: text
 
 from starforge import store
 from starforge.cache import cache_get, cache_set, invalidate_qa_for_topic
@@ -39,91 +87,134 @@ COLLECTION = store.COLLECTION_DEFAULT
 # 单用户身份：从配置读（settings.user_id，默认 starforge），改 .env USER_ID 即可换身份
 USER_ID = settings.user_id
 
-# 关键词救援开关：**默认关闭，且需要实测才能打开**。
-#
-# 打开后，BM25 前 3 命中的记忆即使余弦低于 min_score 也会被放行——目的是捞回
-# 那些"字面命中但语义距离远"的专有名词查询。但实测有反例：
-#   「今晚能看到什么」把一条黑洞记忆捞了进来（BM25 命中的是"看到"这个常用词），
-#   而这条查询的正确答案其实是"没有相关记忆"——救援凭空造出了相关性。
-#
-# 所以它不是"免费的召回提升"，而是一个有明确假阳性的权衡。要打开必须先做
-# 量化对比（见 src/starforge/eval/mem_run.py），不能凭感觉。
-RESCUE_BY_KEYWORD = False
-
-# 已确认存在的集合名。每次写入都调 has_collection 要多一次网络往返，
-# 缓存下来；沙箱换了集合名会走新的 key，不会误判。
-_ensured: set[str] = set()
-_ensure_lock = threading.Lock()
+_mem: Memory | None = None
+# 懒加载需加锁：LangGraph 的同步节点跑在工作线程，后台记忆线程又是另一个线程。
+# 无锁时两个线程可同时通过 `_mem is None`，各建一个 Memory 实例。
+_mem_lock = threading.Lock()
 
 
-def _ensure_collection(client) -> None:
-    """首次写入前按需建集合（线程安全）。"""
-    if COLLECTION in _ensured:
-        return
-    with _ensure_lock:
-        if COLLECTION not in _ensured:
-            store.create_collection(client, COLLECTION)
-            _ensured.add(COLLECTION)
+def _get_memory() -> Memory:
+    """懒加载 Mem0（连接 Milvus + 阿里云 embedding + DeepSeek 提取）。线程安全。"""
+    global _mem
+    if _mem is not None:      # 快路径：已初始化则不加锁
+        return _mem
+    with _mem_lock:
+        if _mem is None:      # 双检：等锁期间可能已被其他线程建好
+            _mem = Memory.from_config({
+                "llm": {
+                    "provider": "openai",
+                    "config": {
+                        "model": settings.deepseek_model,
+                        "api_key": settings.deepseek_api_key,
+                        "openai_base_url": settings.deepseek_base_url,
+                    },
+                },
+                "embedder": {
+                    "provider": "openai",
+                    "config": {
+                        "model": settings.embedding_model,
+                        "api_key": settings.embedding_api_key,
+                        "openai_base_url": settings.embedding_base_url,
+                    },
+                },
+                "vector_store": {
+                    "provider": "milvus",
+                    "config": {
+                        "url": settings.milvus_uri,
+                        "token": "",
+                        "collection_name": COLLECTION,
+                        "embedding_model_dims": 1024,
+                        "metric_type": "COSINE",
+                    },
+                },
+            })
+    return _mem
 
 
+def reset_memory() -> None:
+    """丢弃缓存的 Memory 实例，下次调用按当前 `COLLECTION` 重建。
+
+    **测评沙箱必须调它**：`Memory` 在构造时就把 `collection_name` 固定下来了，
+    沙箱只改 `COLLECTION` 全局变量是**不生效**的 —— 不重置的话沙箱会一直写生产集合。
+    这是最高危的失败模式（污染真实记忆库），所以 `memquality.sandbox` 进出都调。
+    """
+    global _mem
+    with _mem_lock:
+        _mem = None
+
+# 关键词救援开关（RESCUE_BY_KEYWORD）与 _ensure_collection 已随换 mem0 一并删除：
+# · 救援的判据是"该条进了我们自己 BM25 前 3"，而融合现在发生在 mem0 内部，
+#   拿不到那份排名（详见 search_research 的 docstring）；
+# · 建集合现在由 mem0 的 `create_col` 负责。
+# 注意：mem0 建集合时用的是**默认 analyzer**，而我们的集合带中文 analyzer。
+# 复用现有集合（而不是让它新建）正是为了保住中文分词 —— 见文件顶部说明。
 
 
 # ============================================================
 # L2 长期记忆（Mem0 + Milvus）
 # ============================================================
 
+_EXTRACT_INSTRUCTIONS = """请遵守以下规则（与上面的抽取要求冲突时，以本节为准）：
+1. **必须用中文输出**，不得把内容翻译成英文。
+2. 必须丢弃：时效数据（日期、某点几分、今晚可见、月相、照明度、观测角度）、
+   工具执行叙述（"我来搜索/正在联网/根据搜索结果"）、寒暄、与主题无关的旁支。
+3. **绝不泛化**：专有名词、编号、数值、年份、量词一律原样保留 ——
+   写"跨度约 13000 公里"不写"尺度很大"；写"发现于 1752 年"不写"十八世纪中叶"；
+   数值要精确，"416 页"不写"约 400 页"。
+4. **保持原文的确定性程度**：材料说"未解之谜/尚未证实/推测/可能/据估计"的，
+   必须原样保留限定词，禁止把推测写成结论、把未知写成已知。
+5. 抽的是**知识内容本身**，不是"材料介绍了什么"：写"大红斑是反气旋风暴"，
+   不写"用户整理了一份大红斑报告"。
+6. **条目里不要写来源、出处、"据…报道"** —— 出处是主题级的元信息，正文再写一遍是重复。
+7. 同一主题下的条目宁少勿多：只保留有长期价值的结论与事实。"""
+
+
 def save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
-                  user_id: str = USER_ID) -> int:
+                  infer: bool = True, user_id: str = USER_ID) -> int:
     """存研究结论（L2 场景块）。**返回实际写入条数。**
 
-    为什么必须返回条数：embedding 失败时这里只记 warning 后跳过该块，**调用方无从得知
-    丢了几条**。实测（2026-09-12 太阳耀斑那次）5 块全部因连接失败未写入，而调用方
-    照打「已沉淀 5 条」—— 日志在骗人，数据库里 0 条。返回实数是让调用方能说实话。
+    2026-09-12 起改走 mem0 的 `add()`：
+    - `infer=True`（默认）：mem0 用它自己的 LLM 从 `content` 里提炼条目，
+      并把 `_EXTRACT_INSTRUCTIONS` 作为 custom_instructions 传下去
+      （语言、时效、不泛化这几条靠它）；
+    - `infer=False`：逐字存原文，不做任何 LLM 改写。**测评的 mock 分支要用它**
+      —— 那条路径专门用来验证 compression_ok 抓得住"兜底存原文"。
 
-    content 为长字符串时先切分，每块一条记忆（RAG 定位更准）。
+    `content` 整段交给 mem0，**不再自行切分**：切分会让 mem0 在半个语境上提炼，
+    反而更容易抽出断章取义的条目。
 
-    写入是**逐字存原文**：提炼已在 starforge.extraction 里做过，这里不再做任何
-    LLM 改写。文本原样进 `text` 字段，由 Milvus 服务端的中文 analyzer 建索引——
-    不再经过任何一层英文词形还原（那正是旧实现把中文存坏的环节）。
+    为什么必须返回条数：调用方（`multiagent._write_items`）要打**实数**。
+    历史事故：embedding 失败时那条路径静默跳过，调用方照打「已沉淀 5 条」，
+    而数据库里 0 条 —— 日志在骗人，排查时完全走错方向。所以这里返回 mem0
+    真正写成功的条数，而不是我们"打算写"的条数。
     """
-    texts = content if isinstance(content, list) else split_text(content)
-    client = store.get_client()
-    _ensure_collection(client)
-
-    rows, failed = [], 0
+    texts = content if isinstance(content, list) else [content]
+    mem = _get_memory()
+    written, failed = 0, 0
     for raw in texts:
         text = (raw or "").strip()
         if not text:
             continue
         try:
-            vec = store.embed(text)
+            res = mem.add(
+                text,
+                user_id=user_id,
+                metadata={"topic": topic},
+                infer=infer,
+                prompt=_EXTRACT_INSTRUCTIONS,
+            )
         except Exception as exc:
             failed += 1
-            logger.warning("记忆片段 embedding 失败，跳过: %s", exc)
+            logger.warning("记忆写入失败，跳过该段: %s", exc)
             continue
-        rows.append({
-            "id": store.new_id(),
-            "text": text,
-            "vectors": vec,
-            "metadata": {
-                "topic": topic,
-                "user_id": user_id,
-                # 记忆自身的创建时间：时间衰减与 30 天软删除都依赖它
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                # ⚠️ **这里不再写 sources**。来源是主题级的，存在 topic_sources 表里
-                # （见文件上方"主题级来源"那段）。历史上在这里写，导致同一个主题下
-                # 每条记忆都挂同一份 URL —— 实测 81.6% 的挂载是重复的。
-            },
-        })
-
-    if rows:
-        store.insert_rows(client, COLLECTION, rows)
+        results = res.get("results", []) if isinstance(res, dict) else []
+        written += len(results)
     if failed:
-        # 部分失败不抛异常（一块存不进去不该让整次沉淀失败），但要让人看得见
-        logger.warning("本次沉淀有 %d 块因 embedding 失败未写入", failed)
+        # 部分失败不抛异常（一段存不进去不该让整次沉淀失败），但要让人看得见
+        logger.warning("本次沉淀有 %d 段写入失败", failed)
 
-    # 写入顺序：Milvus → 来源 → 缓存失效。**顺序决定爆炸半径**：
-    # · 放在 Milvus 之前：来源写失败会连整次记忆沉淀一起丢掉；
+    # 写入顺序：记忆 → 来源 → 缓存失效。**顺序决定爆炸半径**：
+    # · 放在记忆之前：来源写失败会连整次记忆沉淀一起丢掉；
     # · 放在 invalidate 之后：记忆写进去了、缓存却没失效，旧 QA 答案会继续命中
     #   （那条缓存 TTL 是 7 天）。
     # 来源只是展示信息，写不进去不该影响记忆沉淀，所以单独吞异常只记日志。
@@ -134,7 +225,39 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
             logger.warning("主题来源写入失败（记忆已存，仅来源缺失）: %s", exc)
 
     invalidate_qa_for_topic(topic)  # 数据更新：失效依赖该主题的 qa 缓存，避免命中旧记忆
-    return len(rows)
+    return written
+
+
+def replace_topic(topic: str, content: str, sources: list[str] | None = None,
+                  user_id: str = USER_ID) -> int:
+    """覆盖更新一个主题：写进新内容，成功后才清掉旧条目。返回实写条数。
+
+    **顺序不能反。** 先 `delete_research` 再写，会在提炼或写入失败时白丢数据；
+    而"先提炼拿到条目、再决定删不删"也不行 —— 换回 mem0 之后，提炼与写入是
+    同一次 `add()` 调用内的两个阶段，从外面拆不开（这正是 `infer=True` 的语义）。
+
+    所以改成：**先记下旧的 id → 写新的 → 确实写进去了才按 id 删旧的**。
+    一条都没写进去（mem0 判定无可沉淀内容，或全段写入失败）时，旧记忆原样保留
+    —— 与换 mem0 之前的行为一致。
+
+    用 `delete_by_ids` 而不是按主题表达式删：此时新条目已经在库里，
+    按主题删会把刚写进去的一起删掉。按 id 删天然免疫这个问题，也免疫引号注入。
+    """
+    old_ids = [m["id"] for m in list_by_topic(topic).get("memories", []) if m.get("id")]
+    written = save_research(topic, content, sources=sources, user_id=user_id)
+    if not written:
+        logger.info("[memory] 覆盖更新未写入新内容（主题「%s」），旧记忆原样保留", topic)
+        return 0
+    if old_ids:
+        try:
+            deleted = store.delete_by_ids(store.get_client(), COLLECTION, old_ids)
+            logger.info("[memory] 覆盖更新：新写 %d 条，清掉 %d 条旧条目（主题「%s」）",
+                        written, deleted, topic)
+        except Exception as exc:
+            # 旧条目没删掉不致命（新内容已经在库里，最坏是多留了几条旧的），
+            # 但要留痕：它是"越积越多"这个老问题的复发信号。
+            logger.warning("覆盖更新时清理旧条目失败（新内容已写入，可能残留旧条目）: %s", exc)
+    return written
 
 
 # 时间衰减配置
@@ -160,23 +283,30 @@ def search_research(
     min_score: float = 0.75,
     user_id: str = USER_ID,
 ) -> list[dict]:
-    """语义 + 中文 BM25 双路召回，RRF 按排名融合。
+    """语义 + 中文 BM25 检索（mem0 `search()` 内部做融合）。
 
     返回：[{"entity": {"topic","text","sources","semantic_score"}, "score": RRF}, ...]
 
     **两个分数是不同语义，不能混用**：
     - `entity.semantic_score` 是**原始余弦相似度**（0~1）。`load_memory_node` 用
       `semantic_score >= 0.7` 判断 memory_high，那是余弦语义的阈值；
-    - `score` 是 RRF 融合值（约 1/61 起），只用于排序。
+    - `score` 是 mem0 的融合分，只用于排序。
 
-    为什么用 RRF 而不是加权求和：两路分数量纲完全不同（余弦 0~1，中文 BM25 可达 10+），
-    加权必须先归一化，而归一化正是旧实现翻车的地方。RRF 只看**排名**，绕开这个问题。
+    **`min_score=0.75` 这个阈值不需要重标定**：mem0 的 Milvus store 在 COSINE
+    度量下直接用 `distance` 当 score（`milvus.py:195-198`，只有 L2 才做
+    `1/(1+d)` 转换），所以 `score_details.semantic_score` 与我们原先算的
+    `entity.semantic_score` 是**同一个量**。传 `threshold=0.0` 让 mem0
+    不做预过滤，阈值判断完全由下面这段接手，避免两套阈值互相干扰。
 
     规则（与原实现一致，未放宽）：
-    1. 相关度阈值：semantic_score < min_score 丢弃，**除非**该条进了 BM25 前 3
-       （关键词精确命中前 3 说明查询词确实出现在这条记忆里，属于强相关信号）
+    1. 相关度阈值：semantic_score < min_score 丢弃
     2. 时间衰减：超过 30 天，分数乘 0.98^(超出天数)
     3. 软删除：超过 30 天默认不返回（include_old=True 时返回，用于用户显式问历史）
+
+    **`RESCUE_BY_KEYWORD` 已随之删除**：它靠"该条进了我们自己的 BM25 前 3"做判据，
+    而融合现在发生在 mem0 内部、拿不到那份排名。它本来就是默认关闭且**从未通过
+    实测**的（见原注释：实测有把"今晚能看到什么"误捞黑洞记忆的假阳性）。
+    要用这个想法得改从 `score_details` 里的 BM25 分量重建，属另一件事。
     """
     # 缓存键必须带 user_id：同一句话在不同身份下结果不同，共键会互相命中对方的记忆
     key = f"mem:{user_id}:{query}:{limit}:{include_old}:{min_score}"
@@ -184,67 +314,47 @@ def search_research(
     if cached is not None:
         return cached
 
-    client = store.get_client()
-    if not client.has_collection(COLLECTION):
-        return []
-    try:
-        vec = store.embed(query)
-    except Exception as exc:  # embedding 挂了不该让问答中断（agent 会走联网兜底）
-        logger.warning("记忆检索 embedding 失败，降级为无记忆: %s", exc)
-        return []
-
+    mem = _get_memory()
     wide = max(limit * 4, 20)
-    expr = _user_filter(user_id)
     try:
-        dense = store.search_dense(client, COLLECTION, vec, wide, expr)
-    except Exception as exc:
+        # top_k 是 v2 的参数名（不是 limit —— `limit=` 会落进 **kwargs 被静默吞掉）；
+        # threshold=0.0 表示不做预过滤，见上面 docstring。
+        hits = mem.search(
+            query,
+            top_k=wide,
+            filters={"user_id": user_id},
+            threshold=0.0,
+            explain=True,
+        )
+    except Exception as exc:  # 检索挂了不该让问答中断（agent 会走联网兜底）
         logger.warning("记忆检索失败，降级为无记忆: %s", exc)
         return []
-    try:
-        sparse = store.search_sparse(client, COLLECTION, query, wide, expr)
-    except Exception as exc:
-        # BM25 不可用（分词器异常/版本差异）时退化为纯语义——绝不退化为零召回
-        logger.warning("BM25 检索不可用，本次退化为纯语义: %s", exc)
-        sparse = []
 
-    # RRF 融合：score = Σ 1/(k + rank + 1)
-    rrf_k, rrf, cosine, entity = 60, {}, {}, {}
-    for rank, h in enumerate(dense):
-        mid = h["id"]
-        rrf[mid] = rrf.get(mid, 0.0) + 1.0 / (rrf_k + rank + 1)
-        cosine[mid] = float(h.get("distance") or 0.0)
-        entity[mid] = h.get("entity") or {}
-    for rank, h in enumerate(sparse):
-        mid = h["id"]
-        rrf[mid] = rrf.get(mid, 0.0) + 1.0 / (rrf_k + rank + 1)
-        cosine.setdefault(mid, 0.0)          # 纯关键词命中：没有余弦，记 0
-        entity.setdefault(mid, h.get("entity") or {})
-    kw_top3 = {h["id"] for h in sparse[:3]}
-
+    results = hits.get("results", []) if isinstance(hits, dict) else (hits or [])
     out = []
-    for mid, rrf_score in rrf.items():
-        ent = entity.get(mid) or {}
-        meta = ent.get("metadata") or {}
-        semantic = cosine.get(mid, 0.0)
-        rescued = RESCUE_BY_KEYWORD and mid in kw_top3 and semantic < min_score
-        if semantic < min_score and not rescued:
+    for h in results:
+        if not isinstance(h, dict):
             continue
-        if rescued:
-            # 可见性：这条是靠关键词捞回来的，不是靠语义。留痕以便评估收益
-            logger.info("[memory] 关键词命中救回低语义分记忆（cos=%.3f）: %s",
-                        semantic, (ent.get("text") or "")[:30])
-        age = _age_days(meta.get("created_at"))
+        meta = h.get("metadata") or {}
+        # score_details 里的语义分优先；没有就退回 mem0 的融合分（量纲不同，
+        # 但至少不至于让整条消失——降级路径，不是常态）
+        semantic = (h.get("score_details") or {}).get("semantic_score")
+        if semantic is None:
+            semantic = float(h.get("score") or 0.0)
+        if semantic < min_score:
+            continue
+        age = _age_days(h.get("created_at") or meta.get("created_at"))
         if age > DECAY_DAYS and not include_old:  # 软删除：旧记忆默认不返回
             continue
         decay = (1 - DECAY_RATE) ** (age - DECAY_DAYS) if age > DECAY_DAYS else 1.0
         out.append({
             "entity": {
                 "topic": meta.get("topic", ""),
-                "text": ent.get("text", ""),
+                "text": h.get("memory", ""),
                 "sources": meta.get("sources", []),
                 "semantic_score": semantic * decay,
             },
-            "score": rrf_score * decay,       # 排序用 RRF；衰减对两者同时生效保持一致
+            "score": float(h.get("score") or 0.0) * decay,
         })
     out.sort(key=lambda x: x["score"], reverse=True)
     result = out[:limit]
@@ -276,11 +386,6 @@ def _topic_filter(topic: str) -> str:
     return f'metadata["topic"] == "{_esc(topic)}"'
 
 
-def _user_filter(user_id: str) -> str:
-    """按身份过滤的 Milvus 表达式。"""
-    return f'metadata["user_id"] == "{_esc(user_id)}"'
-
-
 def delete_research(topic: str) -> int:
     """删除指定主题的记忆与它的来源，返回删除条数。
 
@@ -292,27 +397,6 @@ def delete_research(topic: str) -> int:
     if not client.has_collection(COLLECTION):
         return 0
     return store.delete_by_expr(client, COLLECTION, _topic_filter(topic))
-
-
-# ============================================================
-# RAG 切分（长文档分块）
-# ============================================================
-
-def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> list[str]:
-    """
-    把长文本切成适合向量化的块（标准 RAG 切分）。
-
-    为什么切分？
-    - 长文档压成一个向量会"语义模糊"（什么都像，什么都不突出）
-    - 切成小块后，每块有自己的向量，检索精度更高
-    """
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        length_function=len,
-    )
-    return splitter.split_text(text)
 
 
 # ============================================================

@@ -44,19 +44,19 @@ WEIGHTS_V1 = {
     "forbidden_leak": -0.50,     # 编造（原文没有的具体来源/结论）
 }
 # ── 判据版本 ──
-# v1 → v2 的**唯一原因**：四个 fixture 的 `max_items` 从 5 改成了 8
-# （配合 extraction.MAX_ITEMS 5→8 —— mem0 那套要求"细节多就拆条，不要把细节压掉"）。
-# cap_ok 比的是 `len(stored) <= fixture.max_items`，fixture 预算一变，
-# **v1 的数字就不再可比** —— 这正是这个版本号存在的意义。
+# v1 → v2：四个 fixture 的 `max_items` 从 5 改成 8。
+# v2 → v3（2026-09-12）：**提炼器整个换掉了** —— 从自建的 `extraction.py`
+#   （规则前置 + 保守 LLM + quote 校验 + 三道闸）换回 mem0 的
+#   `add(infer=True)`。被测对象变了，v2 的数字就不再可比。
 #
-# **权重一个都没改**（WEIGHTS_V1 原样保留，值也不动）。"权重冻结不许调"这条约定
-# 约束的是权重本身；这次动的是**被测对象的预算**，与权重无关。
-# 反过来，偷偷改掉 max_items 却仍标 v1，才是真的违反 —— 那会让跨版本对比
+# **权重一路都没改**（WEIGHTS_V1 原样保留，值也不动）。"权重冻结不许调"这条约定
+# 约束的是权重本身；改的是**被测对象**，与权重无关。
+# 反过来，换了提炼器却仍标 v2，才是真的违反 —— 那会让跨版本对比
 # 静默打印一个无意义的 Δ。
 #
-# 注：没有另立 WEIGHTS_V2 —— 它与 WEIGHTS_V1 逐字相同，多一份拷贝只会多一个
+# 注：没有另立 WEIGHTS_V2/V3 —— 它们与 WEIGHTS_V1 逐字相同，多一份拷贝只会多一个
 # "改了一处忘了另一处"的机会，而真正承载版本语义的是上面这个常量。
-CRITERIA_VERSION = "v2"
+CRITERIA_VERSION = "v3"
 
 
 @dataclass
@@ -106,9 +106,16 @@ def _safe_name(s: str) -> str:
 def sandbox(name: str, keep: bool = False):
     """把 starforge.memory 临时指向沙箱集合，退出时还原并 drop。
 
-    只需改 `memory.COLLECTION` 这一个模块级变量：直连 Milvus 后集合名是在每次
-    调用时读取并传下去的，不存在"实例构造时把集合名定死"的问题。
-    （旧实现还要重置 `_mem` 强制重建 Mem0 实例——mem0 已移除，那步随之消失。）
+    **进和出都必须 `M.reset_memory()`**（2026-09-12 换回 mem0 后新增）：
+    mem0 的 `Memory` 实例在**构造时**就把 `collection_name` 固定下来了，
+    只改 `M.COLLECTION` 这个模块级变量**对它无效** —— 不重置的话，沙箱里
+    每一次写入都会落到**生产集合**上。
+    （直连 Milvus 的时代没这个问题：那时集合名是每次调用现读现传的，
+    所以旧注释写着"只需改 COLLECTION 即可"。换回 mem0 后那句话不再成立。）
+
+    这个失败模式是**最危险的一种**：它不报错，只是把 fixture 写进真实记忆库，
+    而 fixture 的主题（黑洞事件视界、卡尔·萨根…）恰恰是真人会问的话题。
+    下面的 `assert M.COLLECTION != PROD_COLLECTION` 拦不住它（那个变量确实变了）。
 
     安全闸：只 drop 名字带 `memq_` 前缀的集合——即使逻辑出错也不会碰到生产库。
     """
@@ -119,10 +126,14 @@ def sandbox(name: str, keep: bool = False):
 
     prev_collection = M.COLLECTION
     M.COLLECTION = name
+    M.reset_memory()          # 让下次写入按新集合名重建 mem0 实例
     try:
         yield M
     finally:
         M.COLLECTION = prev_collection
+        # 还原同样要重置：否则退出后实例还指着已被 drop 的沙箱集合，
+        # 之后所有生产写入都会失败（而不是写错地方——但那同样是坏的）。
+        M.reset_memory()
         # 主题来源表（SQLite）**没有集合维度**，只换 COLLECTION 拦不住它。
         # 不清的话，fixture 的主题（黑洞事件视界、卡尔·萨根、木星观测…）会以
         # fixture 的 URL 留在生产库里 —— 而这些恰恰是真人会问的话题。
@@ -134,7 +145,12 @@ def sandbox(name: str, keep: bool = False):
         if not keep and name.startswith(SANDBOX_PREFIX):
             try:
                 from starforge import store
-                store.get_client().drop_collection(name)
+                client = store.get_client()
+                client.drop_collection(name)
+                # mem0 会在首次写入时懒建一张 `<集合名>_entities` 的实体表
+                # （服务端实体抽取，用于它的 entity boost）。不一起 drop 的话，
+                # 每跑一轮测评就在库里留一张空表 —— 实测跑一次就多一个。
+                client.drop_collection(f"{name}_entities")
             except Exception as exc:
                 logger.warning("沙箱集合 %s 清理失败（可手动 drop）：%s", name, exc)
 
@@ -152,8 +168,9 @@ def write_fixture(fixture: MemFixture, uid: str, mock: bool = False) -> list[str
 
     接缝选 `multiagent._memory_creator_worker`（生产里"沉淀一次回答"的真实入口，
     `memory_creator_node` 只是把它丢进后台线程）。选它而不是 `save_research`，
-    是为了让改造前后同口径——它内部的实现换过两轮（creator agent 压缩 + mem0 抽取
-    → extract_memories 提炼 + Milvus 直连），但入口没变，数字才可比。
+    是为了让改造前后同口径——它内部的实现换过三轮（creator agent 压缩 + mem0 抽取
+    → extract_memories 自建提炼 + Milvus 直连 → **mem0 `add(infer=True)`，2026-09-12**），
+    但入口没变，数字才可比。
 
     mock：跳过 LLM，直接把原文当记忆写入。它必然过不了 compression_ok——
     正好用来验证打分代码抓得住"不提炼、原样存"这条降级路径。
@@ -162,7 +179,8 @@ def write_fixture(fixture: MemFixture, uid: str, mock: bool = False) -> list[str
     from starforge.memory import list_research, save_research
 
     if mock:
-        save_research(fixture.topic, fixture.input, sources=fixture.sources)
+        # infer=False：逐字存原文，不做任何提炼。这条路径要的正是"不提炼"的结果。
+        save_research(fixture.topic, fixture.input, sources=fixture.sources, infer=False)
     else:
         MA._MEMORY_PERSIST = True
         MA._memory_creator_worker({

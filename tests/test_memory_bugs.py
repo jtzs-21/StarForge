@@ -93,82 +93,109 @@ def test_llm_working_memory_raises_so_caller_falls_back(monkeypatch):
 # see `tests/test_memory_persist.py::test_creator_worker_forwards_harvested_sources`。
 
 
-# ── 缺陷 4：旧 mem0 的 `limit=` 被 kwargs 吞掉 ─────────────────────────────
-# 该缺陷随 mem0 一起消失了（2026-09-11 改为直连 Milvus），原测试删除。
-# 取而代之的是下面这条：检索必须**同时走语义与中文 BM25 两路**——
-# 只走语义就退回了修复前的状态（中文关键词命中为零）。
+# ── 缺陷 4 又回来了（2026-09-12 换回 mem0 之后） ───────────────────────────
+# `Memory.search()` 的参数名是 `top_k`，而它**仍有 `**kwargs`** ——
+# 传 `limit=` 不会报错，只会被静默吞掉，"超量召回"那行代码从未生效。
+# 当年（mem0 时代）实测撞到过一次，2026-09-11 剥离 mem0 后消失，
+# 2026-09-12 换回来**它就复活了**，所以下面这条重新锁上。
+# BM25 融合现在发生在 mem0 内部（它自己调 `keyword_search` 做稀疏路），
+# 所以不再有"两路各调一次"可供断言 —— 改锁参数正确性与降级行为。
 
-def test_search_uses_both_dense_and_sparse(monkeypatch):
+class _FakeMem:
+    """假 mem0 `Memory`：记录 `search()` 收到的参数，返回预设结果。"""
+
+    def __init__(self, results=None, raises=None):
+        self.calls = []
+        self._results, self._raises = results or [], raises
+
+    def search(self, query, **kw):
+        self.calls.append({"query": query, **kw})
+        if self._raises:
+            raise self._raises
+        return {"results": self._results}
+
+
+def _search_patch(monkeypatch, fake):
+    """把这个假 Memory 接到 search_research 上，并绕过缓存。"""
     import starforge.memory as M
-    import starforge.store as S
-    calls = []
-
-    class _Client:
-        def has_collection(self, _):
-            return True
-
-    monkeypatch.setattr(M.store, "get_client", lambda: _Client())
+    monkeypatch.setattr(M, "_get_memory", lambda: fake)
     monkeypatch.setattr(M, "cache_get", lambda k: None)
     monkeypatch.setattr(M, "cache_set", lambda *a, **k: None)
-    monkeypatch.setattr(M.store, "embed", lambda q: [0.1] * 1024)
-    monkeypatch.setattr(M.store, "search_dense",
-                        lambda *a, **k: calls.append("dense") or [])
-    monkeypatch.setattr(M.store, "search_sparse",
-                        lambda *a, **k: calls.append("sparse") or [])
-    M.search_research("木星大红斑", user_id="u1")
-    assert "dense" in calls and "sparse" in calls, f"只走了一路: {calls}"
+    return M
 
 
-def test_search_degrades_to_dense_when_bm25_fails(monkeypatch):
-    """BM25 不可用时退化为纯语义，**绝不退化为零召回**。"""
-    import starforge.memory as M
+def test_search_uses_top_k_not_limit(monkeypatch):
+    """必须用 `top_k=` 而不是 `limit=` —— 后者会被 kwargs 静默吞掉。
 
-    class _Client:
-        def has_collection(self, _):
-            return True
-
-    monkeypatch.setattr(M.store, "get_client", lambda: _Client())
-    monkeypatch.setattr(M, "cache_get", lambda k: None)
-    monkeypatch.setattr(M, "cache_set", lambda *a, **k: None)
-    monkeypatch.setattr(M.store, "embed", lambda q: [0.1] * 1024)
-    monkeypatch.setattr(M.store, "search_dense", lambda *a, **k: [
-        {"id": "x", "distance": 0.9,
-         "entity": {"text": "木星大红斑是反气旋风暴", "metadata": {"topic": "木星"}}}])
-
-    def boom(*a, **k):
-        raise RuntimeError("analyzer 挂了")
-    monkeypatch.setattr(M.store, "search_sparse", boom)
-
-    out = M.search_research("木星大红斑", user_id="u1")
-    assert out and out[0]["entity"]["text"].startswith("木星大红斑"), "BM25 挂了就一条不返回了"
-
-
-def test_keyword_rescue_is_off_by_default():
-    """关键词救援默认关闭，且这是**有意的**，不是忘了开。
-
-    实测反例：「今晚能看到什么」把一条黑洞记忆捞了进来（BM25 命中"看到"这个
-    常用词），而这条查询的正确答案是"没有相关记忆"——救援凭空造出相关性。
-    打开它必须先做量化对比（eval/mem_run.py），所以这里锁住默认值。
+    同时锁住 filters 必须带 user_id（否则跨身份串记忆）。
     """
-    import starforge.memory as M
-    assert M.RESCUE_BY_KEYWORD is False, "关键词救援被打开了——必须先有量化对比数据"
+    fake = _FakeMem()
+    M = _search_patch(monkeypatch, fake)
+    M.search_research("木星大红斑", limit=5, user_id="u1")
+
+    assert len(fake.calls) == 1, f"应当只查一次: {fake.calls}"
+    call = fake.calls[0]
+    assert "top_k" in call, f"没用 top_k（limit= 会被静默吞掉）: {call}"
+    assert call["top_k"] >= 5, f"top_k 没把超量召回的余量带上: {call}"
+    assert call.get("filters") == {"user_id": "u1"}, f"没带用户隔离: {call}"
+    assert call.get("explain") is True, "explain=True 才拿得到 score_details.semantic_score"
+
+
+def test_search_does_not_let_mem0_apply_its_own_threshold(monkeypatch):
+    """`threshold=0.0`：让 mem0 别按它自己的默认阈值（0.1）抢先过滤。
+
+    阈值判断必须只有一处（下面那段 min_score 后处理）。两处阈值叠加会让人
+    在调 min_score 时发现"改了没反应"，而原因在另一个组件里。
+    """
+    fake = _FakeMem()
+    M = _search_patch(monkeypatch, fake)
+    M.search_research("木星大红斑", user_id="u1")
+    assert fake.calls[0].get("threshold") == 0.0, f"mem0 会抢先按默认 0.1 过滤: {fake.calls[0]}"
+
+
+def test_search_degrades_to_empty_when_mem0_raises(monkeypatch):
+    """检索层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。
+
+    agent 检索不到记忆会走联网兜底，所以空结果是安全的；
+    抛异常会让整次问答失败 —— 记忆只是增强，不该有这种权力。
+    """
+    fake = _FakeMem(raises=RuntimeError("Milvus 挂了"))
+    M = _search_patch(monkeypatch, fake)
+    assert M.search_research("木星大红斑", user_id="u1") == []
+
+
+def test_search_drops_hits_below_min_score(monkeypatch):
+    """低于 min_score 的命中必须丢掉 —— 它是"记忆已覆盖→不联网"那道闸的输入。
+
+    阈值松掉的后果不是"多召回一点"，而是**弱相关记忆被当成已覆盖，
+    agent 从此不联网、一直答旧数据**。mem0 给的 score 在 COSINE 度量下
+    就是原始余弦（`milvus.py:195-198`），所以沿用 0.75 这个口径不用重标定。
+    """
+    fake = _FakeMem(results=[
+        {"id": "a", "memory": "相关的", "score": 0.9, "metadata": {"topic": "木星"},
+         "score_details": {"semantic_score": 0.9}},
+        {"id": "b", "memory": "不相关的", "score": 0.4, "metadata": {"topic": "木星"},
+         "score_details": {"semantic_score": 0.4}},
+    ])
+    M = _search_patch(monkeypatch, fake)
+    out = M.search_research("木星大红斑", min_score=0.75, user_id="u1")
+    assert [o["entity"]["text"] for o in out] == ["相关的"], out
+    assert out[0]["entity"]["semantic_score"] == 0.9
 
 
 # ── 缺陷 5：检索缓存键不含 user_id ─────────────────────────────────────────
 
 def test_search_cache_key_includes_user_id(monkeypatch):
-    """缓存键必须含 user_id —— 同一个 query 在不同身份下结果不同，不该共用缓存。"""
+    """缓存键必须含 user_id —— 同一个 query 在不同身份下结果不同，不该共用缓存。
+
+    注意这条**必须把 `_get_memory` 也换掉**：不换的话 `search_research` 会去
+    构造真的 mem0、连真的 Milvus，然后在异常降级里"通过" —— 一条靠失败路径
+    变绿的测试，看起来是绿的，其实什么都没测。
+    """
     import starforge.memory as M
     keys = []
 
-    class _Client:
-        def has_collection(self, _):
-            return True
-
-    monkeypatch.setattr(M.store, "get_client", lambda: _Client())
-    monkeypatch.setattr(M.store, "embed", lambda q: [0.1] * 1024)
-    monkeypatch.setattr(M.store, "search_dense", lambda *a, **k: [])
-    monkeypatch.setattr(M.store, "search_sparse", lambda *a, **k: [])
+    monkeypatch.setattr(M, "_get_memory", lambda: _FakeMem())
     monkeypatch.setattr(M, "cache_get", lambda k: keys.append(k) or None)
     monkeypatch.setattr(M, "cache_set", lambda k, *a, **kw: keys.append(k))
 

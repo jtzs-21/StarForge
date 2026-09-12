@@ -1,15 +1,56 @@
 """生产与评测**共用**的文本小工具。
 
-**为什么单独成一个模块**：下面这三段逻辑同时被「生产侧」（`starforge.extraction`
-提炼记忆、`starforge.multiagent` 各决策节点）与「评测侧」（`starforge.eval.*` 打分）
+**为什么单独成一个模块**：下面这几段逻辑同时被「生产侧」（`starforge.multiagent`
+各决策节点、`starforge.memory` 写记忆）与「评测侧」（`starforge.eval.*` 打分）
 依赖。放在任意一侧都逼对方跨层 import；而两边各写一份（2026-09-12 盘点时的实况：
 `extract_json` 有 3 处、字符 bigram 有 2 对）会**静默分叉** ——
 最要命的一处是评分器与被测对象用的不是同一套相似度，
 指标就不再测它声称测的东西，而且**不会红**。
+
+`harvest_sources` 是 2026-09-12 从 `starforge.extraction` 搬进来的：那个模块
+（自建提炼）已随换回 mem0 一并删除，但来源抽取与提炼无关，两处消费方
+（`multiagent._write_items` 写主题来源、`eval/judge.py` 判回答有无出处）都还在。
 """
 
 import json
 import re
+
+# 从「## 📚 来源」小节抓 URL。`_SOURCE_HEAD_RE` 认那段小节的标题行。
+_URL_RE = re.compile(r"https?://[^\s)\]>，。；、\"']+")
+_SOURCE_HEAD_RE = re.compile(r"^\s*#{1,6}\s*📚?\s*来源")
+
+
+def harvest_sources(content: str) -> list[str]:
+    """从「## 📚 来源」小节抓 URL。没有该小节时退化为全文抓。
+
+    确定性、无 LLM。修的是"metadata.sources 永远是 []"——实测 142 条记忆里 130 条
+    的 sources 为空，因为 memory_save 工具从不传这个参数。
+
+    注意它抓的是**整段回答**的 URL 列表：回答里绝大多数行标的都是「搜索结果」
+    「APOD」这种名字，事实→URL 的对应关系本来就不可还原。所以来源是**主题级**的
+    （存在 SQLite `topic_sources` 表），不是每条记忆各挂一份——历史上逐条挂，
+    实测 81.6% 的挂载是重复的。
+    """
+    lines = content.splitlines()
+    start = next((i for i, l in enumerate(lines) if _SOURCE_HEAD_RE.match(l)), None)
+    # 来源小节到下一个同级/更高级标题为止
+    if start is not None:
+        block, level = [], len(lines[start]) - len(lines[start].lstrip("#"))
+        for l in lines[start + 1:]:
+            if l.lstrip().startswith("#"):
+                if len(l) - len(l.lstrip("#")) <= level:
+                    break
+            block.append(l)
+        scope = "\n".join(block)
+    else:
+        scope = content
+    seen, out = set(), []
+    for url in _URL_RE.findall(scope):
+        u = url.rstrip(".,;:）)】》")
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out[:10]
 
 
 def extract_json(text: str) -> dict | None:

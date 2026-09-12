@@ -298,7 +298,22 @@ seeded 题依赖预置记忆才能命中 `memory_high`。`SEEDS` 在 `runner.py`
 
 **两个关键设计（踩坑后修正，若未来重建 seeded 场景仍适用）：**
 
-1. **`save_research` 必须传 `infer=False`**。`infer=True`（默认）会让 Mem0 用 LLM 提取事实时把中文**改写成英文**——这是**稳定行为，不是偶发**，已实测确认：3 条独特中文输入经 infer=True 全部输出英文。根因在 Mem0 V3 的提取 prompt：system 用 `ADDITIVE_EXTRACTION_PROMPT`（全英文模板、几十个英文示例），且拼接 user prompt 时 `generate_additive_extraction_prompt(..., use_input_language=False)`——**默认值就是 False，语言保持指令根本未注入**。中文问句对英文记忆的 semantic_score 偏低（曾 0.730，卡在生产 `min_score=0.75` 阈值下），永远命中不了 `memory_high`。`infer=False` 跳过提取、原样存中文原文解决。`save_research` 已加 `infer` 参数（默认 True，向后兼容）。
+1. **`infer=True` 有把中文改写成英文的风险 —— 这是真实现象，且至今没有根治。**
+   记录于 2026-09-11：3 条独特中文输入经 `infer=True` **全部输出英文**。
+   根因在 Mem0 的提取 prompt：system 用 `ADDITIVE_EXTRACTION_PROMPT`（全英文模板、
+   几十个英文示例），而拼接 user prompt 时
+   `generate_additive_extraction_prompt(..., use_input_language=False)` ——
+   **默认 False，语言保持指令根本没注入**；`Memory.add()` 也没暴露这个参数
+   （`main.py:948` 调用时没传）。
+   中文问句对英文记忆的 semantic_score 偏低（曾 0.730，卡在 `min_score=0.75` 阈值下），
+   永远命中不了 `memory_high`。
+   *2026-09-12 现状*：`save_research` 改为默认 `infer=True`，同时用
+   `add(prompt=...)` 把"必须用中文输出"塞进 `## Custom Instructions`。
+   实测带 prompt 时是中文（探针 4/4、冒烟中文占比 86%），不带 prompt 时**出过 5/5 全英文**。
+   **所以这是缓解，不是解决** —— 换提炼器的收益与这个风险要一起看，
+   见 [阶段 12 文档](2026-09-12-stage12-back-to-mem0.md) 第六节。
+   （`save_research` 仍保留 `infer` 参数：`infer=False` 用于评测的 mock 分支，
+   那条路径要的是"逐字存原文、不提炼"。）
 
 2. **seed 回验用真实问句，不用 topic 短标签**。短标签（如「火星水冰」）中文 embedding 相似度仅 0.58，与用户完整问句（0.855）差距大。`seed_memories` 回验从 CASES 里找 `seed_topic` 对应的真实 question 来判断是否命中。
 

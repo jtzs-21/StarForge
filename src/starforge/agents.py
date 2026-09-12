@@ -165,10 +165,12 @@ def build_data_researcher():
     )
 
 
-# 注：记忆沉淀不再走 LLM agent。原先 build_memory_creator / build_memory_updater
+# 注：记忆沉淀不走 LLM agent。原先 build_memory_creator / build_memory_updater
 # 各起一个 create_agent 做"压缩/合并"，产出的内容再交给 mem0 的 infer=True 做第二次
 # 抽取——两层都不可控（实测把中文翻成英文、把"今晚21:40"当知识存）。
-# 现在由 starforge.extraction 一次提炼 + save_research(infer=False) 直接落库，
+# 中间有一段时间改成了自建提炼（starforge.extraction），**该模块已于 2026-09-12
+# 随"换回 mem0"删除**。现在是一次调用：save_research → mem0 的 add(infer=True)，
+# 中文/时效规则作为 custom_instructions 传下去。
 # 见 multiagent._memory_creator_worker / _memory_updater_worker。
 
 

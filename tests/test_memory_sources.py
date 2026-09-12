@@ -28,16 +28,32 @@ class _Client:
         return True
 
 
+class _FakeMem:
+    """假 mem0 `Memory`：把每次 `add()` 记进 sink，供断言"写了什么"。
+
+    真 mem0 会从一次 add 里抽出若干条记忆；这里简化成"一次 add 记一行" ——
+    本文件测的是**来源写在哪**（主题表 vs 每条 metadata），不是 mem0 抽几条。
+    真磁的抽取行为由 `eval/memquality` 的端到端测评去测。
+    """
+
+    def __init__(self, sink: list[dict]):
+        self._sink = sink
+
+    def add(self, text, user_id=None, metadata=None, infer=True, prompt=None):
+        self._sink.append({"text": text, "metadata": dict(metadata or {}), "infer": infer})
+        return {"results": [{"id": f"id{len(self._sink)}", "memory": text}]}
+
+
 def _patch(monkeypatch, tmp_path, *, rows=None):
-    """把 Milvus/Redis/DB 都换掉。返回一个会收集写入行的列表。"""
+    """把 mem0 / Milvus / DB 都换掉。返回一个会收集写入的列表。
+
+    2026-09-12 换回 mem0 后，`save_research` 不再自己算 embedding、生成 id、
+    插行 —— 那些都进了 `Memory.add()`。所以这里改成拦 `_get_memory`。
+    """
     sink: list[dict] = []
     monkeypatch.setattr(M, "DB_PATH", tmp_path / "mem.db")
     monkeypatch.setattr(M.store, "get_client", lambda: _Client())
-    monkeypatch.setattr(M, "_ensure_collection", lambda _c: None)
-    monkeypatch.setattr(M.store, "embed", lambda _t: [0.1] * 8)
-    monkeypatch.setattr(M.store, "new_id", lambda: f"id{len(sink)}")
-    monkeypatch.setattr(M.store, "insert_rows",
-                        lambda _c, _n, rs: (sink.extend(rs), len(rs))[1])
+    monkeypatch.setattr(M, "_get_memory", lambda: _FakeMem(sink))
     monkeypatch.setattr(M, "invalidate_qa_for_topic", lambda _t: None)
     monkeypatch.setattr(M.store, "query_rows",
                         lambda _c, _n, **kw: list(rows or []))
@@ -195,3 +211,31 @@ def test_sandbox_cleans_its_own_scope(monkeypatch, tmp_path):
     assert M.COLLECTION == M.store.COLLECTION_DEFAULT, "沙箱没还原集合名"
     assert M.load_topic_sources("卡尔·萨根", scope="memq_test_scope") == ([], 0.0), \
         "沙箱 teardown 没清掉自己写的来源行"
+
+
+def test_sandbox_resets_mem0_instance_both_ways(monkeypatch, tmp_path):
+    """沙箱**进和出**都必须重置 mem0 实例 —— 这是最高危的失败模式。
+
+    `Memory` 在构造时就把 `collection_name` 固定下来了，只改 `M.COLLECTION`
+    这个模块级变量**对它无效**。不重置的后果不是报错，而是沙箱里每一次写入
+    都落到**生产集合**上 —— 而 fixture 的主题（黑洞事件视界、卡尔·萨根、
+    木星观测…）恰恰是真人会问的话题，等于往真实记忆库灌脏数据。
+
+    换 mem0 之前不存在这个问题（那时集合名是每次调用现读现传的），所以这条
+    测试是随这次替换**新增**的回归闸。
+    """
+    from starforge.eval.memquality import sandbox
+
+    _patch(monkeypatch, tmp_path)
+    calls = {"n": 0}
+    real = M.reset_memory
+
+    def counting_reset():
+        calls["n"] += 1
+        real()
+
+    monkeypatch.setattr(M, "reset_memory", counting_reset)
+
+    with sandbox("memq_reset_probe"):
+        assert calls["n"] >= 1, "进沙箱没重置 mem0 实例 —— 写入会落到生产集合"
+    assert calls["n"] >= 2, "出沙箱没重置 mem0 实例 —— 之后所有写入仍指着沙箱集合"

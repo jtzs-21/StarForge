@@ -1,18 +1,39 @@
-"""Milvus 直连存储层 —— 取代 mem0。
+"""Milvus 直连存储层 —— 集合 schema 的定义者，管理查询的底座。
 
-**为什么剥离 mem0**（三次实打实的坑，都记在案）：
-1. 提取提示词硬编码在 `_add_to_vector_store` 里（"Every piece of memorable
-   information must be captured"），调用方传的 `prompt=` 只进 user prompt 压不过它
-   —— 结果中文被翻成英文（度量里 4/12 次）、"今晚21:40"这类时效数据被当知识存。
-2. `lemmatize_for_bm25` 把中文丢给英文 spaCy 模型，且在**写入和查询两侧**都跑
-   —— 实测 142 条记忆里 46 条的 `text` 字段被破坏（"卡尔·萨根"41 字传记 → "day"），
-     96 条被还原成空串。BM25 对我们的数据 100% 失效。
-3. `Memory.search()` 的签名是 `top_k`，我们传的 `limit=` 被 `**kwargs` 静默吞掉
-   —— 那行"超量召回"代码从未生效过。
+**它现在的角色**（2026-09-12 起）：mem0 负责记忆的**写入与检索**
+（`starforge.memory._get_memory()`），本模块负责
+**定义集合 schema**（中文 analyzer + BM25 + 稠密向量）与**管理类查询**
+（列表 / 主题 / 计数 / 按主题或 id 删除）。两者读写的是**同一个集合**。
 
-直连 pymilvus 之后：
+当年（2026-09-11）这个模块是"取代 mem0"而生的。2026-09-12 用户要求换回 mem0，
+之所以能换回来而不再翻车，靠的是三件事 —— **每一条都对应一个曾经踩过的坑**，
+而且它们至今仍然活着，只是被按住了：
+
+1. **提取提示词硬编码**：`_add_to_vector_store` 里的 `ADDITIVE_EXTRACTION_PROMPT`
+   写死"Every piece of memorable information must be captured…"（穷举偏向），
+   当年把一条观星回答抽成 14 条、混进"月照97%"。
+   *现状*：靠 `add(prompt=...)` 传 `starforge.memory._EXTRACT_INSTRUCTIONS`
+   （中文/时效/不泛化）。它进的是 `## Custom Instructions` 段，mem0 自称
+   "highest priority"，但**压不过 system prompt 里的穷举倾向**，只是缓解。
+   最大的不确定项 —— 实测过偶发全英文输出。
+2. **`lemmatize_for_bm25` 破坏中文**：它把中文丢给**英文** spaCy 模型，
+   结果写进 `text_lemmatized`，而写入时用 `text_lemmatized or data` 填 `text`
+   —— 非空残片会覆盖正确正文。实测：
+     '观测木星前需让眼睛适应黑暗约 20 分钟，要用也请用红光手电'
+       → '观测木星前需让眼睛适应黑暗约 20'      （后半句没了）
+   **注意它看起来像"偶发"**：纯中文句子会返回空串、被 `or` 兜回原文（安全），
+   **只有含数字或英文的才被截断** —— 抽查时只抽纯中文就会得出"没问题"的错结论
+   （2026-09-12 就犯过这个错）。
+   *现状*：`starforge.memory` 在 import 时把 `mem0.memory.main.lemmatize_for_bm25`
+   换成恒等函数，由 `tests/test_mem0_compat.py` 守着。
+3. **`Memory.search()` 的条数参数是 `top_k`**，传 `limit=` 会被 `**kwargs`
+   **静默吞掉**（不报错、不生效）。当年"超量召回"那行代码从未执行过。
+   *现状*：用 `top_k=`，同样由 `tests/test_mem0_compat.py` 守着。
+
+直连 pymilvus 的这部分仍然有价值，别删：
 - 中文分词交给 **Milvus 服务端 analyzer**（`{"type": "chinese"}`），不需要 Python
-  jieba，也不再有任何一层英文词形还原；
+  jieba。**mem0 自建集合时反而不带 analyzer_params** —— 复用我们这个集合，
+  BM25 的分词质量比它自己建的更好；
 - 混合检索用 Milvus **原生 `hybrid_search` + 内置 `RRFRanker(60)`**，不必手写融合。
 
 以下调用细节全部在本机 Milvus **2.6.21 服务端 / pymilvus 2.5.18 客户端上实测过**，

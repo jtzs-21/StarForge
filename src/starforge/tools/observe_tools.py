@@ -7,6 +7,7 @@ from langchain_core.tools import tool
 
 from starforge.astronomy import plan_observation
 from starforge.cache import cache_get, cache_set
+from starforge.tools.contract import tool_failure
 
 
 @tool
@@ -21,4 +22,4 @@ def observe_sky(target: str, location: str = "北京") -> str:
         cache_set(key, text, ttl=3600)
         return text
     except Exception as exc:
-        return f"观测规划失败：{exc}。请确认天体名和地点是否正确。"
+        return tool_failure("观测规划", exc, "请确认天体名和地点是否正确。")

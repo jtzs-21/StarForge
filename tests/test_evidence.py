@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from starforge.evidence import assess, tool_names_from_messages  # noqa: E402
+from starforge.tools.contract import FAILURE_PREFIX  # noqa: E402
 
 
 class _Msg:
@@ -169,3 +170,39 @@ def test_ai_tool_calls_are_not_evidence():
 def test_tool_names_from_messages_is_empty_safe():
     assert tool_names_from_messages([]) == []
     assert tool_names_from_messages(None) == []
+
+
+# ── 失败的调用不算证据 ─────────────────────────────────────────────────────
+
+def test_failed_tool_is_not_evidence():
+    """搜索失败的任务也是"调用过搜索"，但它没取到任何数据。
+
+    不算证据的理由：搜索全挂 + 模型编造 URL 时，若失败仍算证据，门控会放行、
+    假来源落库 —— 这恰是门控最该拦住的一种。
+    """
+    msgs = [_Msg("tool", "search_web", f"{FAILURE_PREFIX}搜索失败：所有搜索 provider 均失败")]
+    assert tool_names_from_messages(msgs) == []
+
+
+def test_successful_tool_still_counts_alongside_failure():
+    """一次成功一次失败 → 成功那次仍算证据（不能因为有过失败就全盘否定）。"""
+    msgs = [
+        _Msg("tool", "search_web", f"{FAILURE_PREFIX}搜索失败：限流"),
+        _Msg("tool", "fetch_web_page", "网页正文…（真实内容）"),
+    ]
+    assert tool_names_from_messages(msgs) == ["fetch_web_page"]
+
+
+def test_failure_marker_only_matches_at_start():
+    """哨兵只在开头算失败 —— 检索结果正文里出现「工具失败」这四个字不算。"""
+    assert tool_names_from_messages(
+        [_Msg("tool", "search_web", "结果里提到了【工具失败】这个词")]) == ["search_web"]
+
+
+def test_all_searches_failed_and_no_sources_is_rejected():
+    """端到端：搜索全挂、报告也没列出任何来源 → 门控判否。"""
+    msgs = [_Msg("tool", "search_web", f"{FAILURE_PREFIX}搜索失败：超时")]
+    ok, _ = assess(route="research", memory_high=False,
+                   tool_names=tool_names_from_messages(msgs),
+                   answer=REPORT_NO_SOURCES)
+    assert ok is False

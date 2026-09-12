@@ -23,6 +23,7 @@
 import logging
 
 from starforge.extraction import harvest_sources
+from starforge.tools.contract import is_failure
 
 logger = logging.getLogger(__name__)
 
@@ -40,17 +41,25 @@ EVIDENCE_ROUTES = frozenset({"research", "observe", "data"})
 
 
 def tool_names_from_messages(messages) -> list[str]:
-    """从 agent.invoke 返回的 messages 里取工具名（去重、保序）。
+    """从 agent.invoke 返回的 messages 里取**成功**的工具名（去重、保序）。
 
-    LangChain 的 ToolMessage 带 .name；这里只认 type=="tool"，不碰 AIMessage 的
-    tool_calls（那是"想调用"，可能被中间件拦下，不算证据）。
+    两条过滤，各挡一种"假的证据"：
+    - 只认 type=="tool"，不碰 AIMessage 的 tool_calls —— 那是"想调用"，
+      可能被 ToolCallLimitMiddleware 拦下，压根没取到数据；
+    - 跳过失败的调用（见 tools/contract）—— 搜索全挂也是"调用过搜索"，
+      把它算作证据，模型编造的来源就会落库，正是门控最该拦的一种。
     """
     out: list[str] = []
     for m in messages or []:
-        if getattr(m, "type", "") == "tool":
-            name = getattr(m, "name", "") or ""
-            if name and name not in out:
-                out.append(name)
+        if getattr(m, "type", "") != "tool":
+            continue
+        name = getattr(m, "name", "") or ""
+        if not name or name in out:
+            continue
+        if is_failure(getattr(m, "content", "") or ""):
+            logger.info("[evidence] 工具 %s 本轮失败，不计入证据", name)
+            continue
+        out.append(name)
     return out
 
 

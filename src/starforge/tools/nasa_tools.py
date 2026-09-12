@@ -7,6 +7,7 @@ from langchain_core.tools import tool
 
 from starforge.cache import cache_get, cache_set
 from starforge.nasa import apod, neo_browse
+from starforge.tools.contract import tool_failure
 
 
 @tool
@@ -16,7 +17,12 @@ def nasa_apod(date: str = "") -> str:
     cached = cache_get(key)
     if cached is not None:
         return cached
-    text = apod(date)
+    # 原先没有 try/except：nasa.py 的 raise_for_status 直接冒到 LangChain，
+    # 失败被框架转成它自己版本的错误文本（格式随版本变），证据门控无法可靠识别。
+    try:
+        text = apod(date)
+    except Exception as exc:
+        return tool_failure("NASA APOD 获取", exc, "请稍后重试或改用搜索。")
     cache_set(key, text, ttl=86400)
     return text
 
@@ -28,6 +34,9 @@ def nasa_neo(limit: int = 5) -> str:
     cached = cache_get(key)
     if cached is not None:
         return cached
-    text = neo_browse(limit)
+    try:
+        text = neo_browse(limit)
+    except Exception as exc:
+        return tool_failure("NASA 近地天体获取", exc, "请稍后重试或改用搜索。")
     cache_set(key, text, ttl=86400)
     return text

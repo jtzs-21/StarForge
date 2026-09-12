@@ -7,6 +7,7 @@ from langchain_core.tools import tool
 
 from starforge.cache import semantic_get, semantic_set
 from starforge.config import settings
+from starforge.tools.contract import tool_failure
 from starforge.tools.fetch import fetch_text
 from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
 
@@ -31,7 +32,7 @@ def search_web(query: str) -> str:
         semantic_set(query, text, ttl=3600)
         return text
     except Exception as exc:
-        return f"搜索失败：{exc}。请基于已知知识回答，不要编造。"
+        return tool_failure("搜索", exc, "请基于已知知识回答，不要编造。")
 
 
 @tool
@@ -40,4 +41,4 @@ def fetch_web_page(url: str) -> str:
     try:
         return fetch_text(url)
     except Exception as exc:
-        return f"抓取失败：{exc}"
+        return tool_failure("抓取", exc, "可改用搜索摘要回答。")

@@ -53,7 +53,9 @@ from starforge.agents import (
     science_teacher_agent_memory,
 )
 from starforge.cache import qa_get, qa_set, semantic_get
-from starforge.evidence import assess as assess_evidence, tool_names_from_messages
+from starforge.evidence import (
+    assess as assess_evidence, tool_names_from_messages, tool_urls_from_messages,
+)
 from starforge.extraction import extract_memories, harvest_sources
 from starforge.tools.contract import is_failure
 from starforge.memory import (
@@ -93,6 +95,9 @@ class AgentState(BaseModel):
     # 用 Annotated[list, operator.add] 反而会跨轮累积（thread 级 checkpoint 持久化），
     # 第二轮的 evidence 判定会看到第一轮的工具调用，等于门控失效。
     tool_names: list[str] = Field(default_factory=list)
+    # 本轮从**成功**的工具输出里抽到的 URL —— "到底抓到了什么"。引用核对拿它当依据。
+    # 与 tool_names 一样是**非累计**字段（不加 reducer），理由同上。
+    tool_urls: list[str] = Field(default_factory=list)
     # 证据门控结果：回答是否有外部依据（详见 starforge.evidence 的模块说明）
     evidence_ok: bool = True
     evidence_reason: str = ""
@@ -124,10 +129,12 @@ def _expert_result(result: dict, answer: str) -> dict:
     工具轨迹必须由节点自己从 agent 返回的 messages 里取——它只活在这个局部变量里，
     图状态中不留痕。证据门控靠它判断"这一轮到底有没有去取过数据"。
     """
+    msgs = result.get("messages", [])
     return {
         "answer": answer,
         "conversation": [f"助手：{answer}"],
-        "tool_names": tool_names_from_messages(result.get("messages", [])),
+        "tool_names": tool_names_from_messages(msgs),
+        "tool_urls": tool_urls_from_messages(msgs),
     }
 
 
@@ -312,7 +319,7 @@ def chatbot_node(state: AgentState) -> dict:
     # 不清会把上一轮专家的工具轨迹带进本轮的证据判定。
     return {"answer": resp.content.strip(),
             "conversation": [f"助手：{resp.content.strip()}"],
-            "tool_names": []}
+            "tool_names": [], "tool_urls": []}
 
 
 # ========== 评审专家 ==========
@@ -396,7 +403,8 @@ def evidence_gate_node(state: AgentState) -> dict:
     """
     ok, reason = assess_evidence(
         route=state.next, memory_high=state.memory_high,
-        tool_names=state.tool_names, answer=state.answer,
+        tool_names=state.tool_names, tool_urls=state.tool_urls,
+        answer=state.answer,
     )
     if not ok:
         logger.warning("[evidence] 路由 %s 判定无外部依据：%s", state.next, reason)
@@ -973,7 +981,8 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         # 重置评审与证据字段：状态按 thread 持久化，不清则上一轮的 review_comment /
         # tool_names 会残留并被拼进本轮（refuse 等提前结束的路径不会重写这些字段）
         {"request": request, "user_id": user_id, "review_pass": False, "review_comment": "",
-         "evidence_ok": True, "evidence_reason": "", "tool_names": []},
+         "evidence_ok": True, "evidence_reason": "",
+         "tool_names": [], "tool_urls": []},
         config=config,
         stream_mode="messages",
         subgraphs=True,

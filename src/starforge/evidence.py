@@ -22,6 +22,7 @@
 
 import logging
 
+from starforge.citations import extract_urls, verify as verify_citations
 from starforge.extraction import harvest_sources
 from starforge.tools.contract import is_failure
 
@@ -63,30 +64,78 @@ def tool_names_from_messages(messages) -> list[str]:
     return out
 
 
-def assess(*, route: str, memory_high: bool, tool_names, answer: str) -> tuple[bool, str]:
+def tool_urls_from_messages(messages) -> list[str]:
+    """从**成功**的工具输出里抽出本轮检索到的 URL —— "到底抓到了什么"的清单。
+
+    这是引用核对的底料。**宁多勿少**：搜索结果的标题行、抓取的正文里出现的链接
+    全都收进来，甚至包括模型自己在搜索词里写的 URL。宽一点只会少判几条"编造"，
+    而误判一条"编造"会把正确答案拦下来。
+    """
+    chunks = []
+    for m in messages or []:
+        if getattr(m, "type", "") != "tool":
+            continue
+        content = getattr(m, "content", "") or ""
+        if is_failure(content):     # 失败的工具没抓到任何东西，不能当出处
+            continue
+        chunks.append(content)
+    return extract_urls("\n".join(chunks))
+
+
+def assess(*, route: str, memory_high: bool, tool_names, answer: str,
+           tool_urls=None) -> tuple[bool, str]:
     """判定证据是否充分。返回 (ok, 理由)，理由会进日志和前端提示，故写成中文人话。
 
     判定优先级（宽松优先，宁可放过也不误判"无证据"）：
       1. 不需证据的路由 / 记忆版回答 → 直接通过；
-      2. 调过数据工具 → 通过（这是最强的信号：真去取过数据）；
-      3. 只列了来源没调工具 → 也通过（少见；RAG 兜底场景）；
-      4. 两者皆无 → 不通过。
+      2. **引用了查不到出处的来源 → 不通过**（这一条能压过"调过工具"）；
+      3. 调过数据工具 → 通过（真去取过数据是最强信号）；
+      4. 只列了来源没调工具 → 也通过（少见；RAG 兜底场景）；
+      5. 两者皆无 → 不通过。
+
+    第 2 条的位置是关键：它是**唯一能推翻第 3 条的判定**。"调过工具"只说明去过，
+    "引用对得上出处"才说明报告里写的东西真的来自那些检索结果 —— 否则模型可以
+    搜到 A 却在报告里写 B，而门控只看见"有 URL、工具也调过"就放行。
     """
     if route not in EVIDENCE_ROUTES:
         return True, f"路由 {route or '?'} 不要求外部来源"
 
     if memory_high:
         # 记忆版 agent 没有搜索工具，按定义不可能有工具调用；它的来源就是长期记忆
-        # （提示词要求标注"长期记忆"，那种标注本来就不是 URL，抓不到）
+        # （提示词要求标注"长期记忆"，那种标注本来就不是 URL，抓不到）。
+        # 这里不做引用核对：记忆正文里可能带着上一轮沉淀下来的 URL，
+        # 那些 URL 在本轮确实"检索不到"，但它们是**真的**（来自记忆库）。
         return True, "高置信命中长期记忆，来源为记忆库"
+
+    traceable = list(tool_urls or [])
+    verdict = verify_citations(answer, traceable)
+
+    # 硬拦：主张有来源、列出了 URL，而**本轮一个检索结果都没有** —— 无从追溯，
+    # 而且这正是那个自我强化环的入口（没联网的回答带着"看起来有来源"的样子落库）。
+    if verdict.fabricated_claim and not traceable:
+        return False, (
+            f"报告列出 {len(verdict.cited)} 条来源 URL，但本轮没有检索到任何内容可供对账"
+            f"—— 来源无从追溯"
+        )
 
     used = [t for t in (tool_names or []) if t in EVIDENCE_TOOLS]
     sources = harvest_sources(answer)
 
+    # 软提示：检索到了，只是有几条来源不在本轮检索结果里。
+    # **不据此拦截** —— 实测（2026-09-12）发现这些 URL 是**真实存在**的
+    # （抓取返回 200，只是模型凭既有知识写的，而不是本轮搜到的）。
+    # 确定性代码无法区分"凭知识写的真来源"与"编造的假来源"：
+    # 若按"查不到出处"就定罪，会把正确答案判成编造来源 —— 那比漏判更糟。
+    # 所以只在理由里如实报数，让读者知道哪些没被核到（措辞纪律：定性的强词留给硬门）。
+    untraced = (f"（其中 {len(verdict.unverified)} 条未能追溯到本轮检索）"
+                if verdict.unverified else "")
+
     if used and sources:
-        return True, f"调用 {'/'.join(used)}，报告列出 {len(sources)} 条来源"
+        detail = (f"，来源核对通过 {len(verdict.resolved)} 条{untraced}"
+                  if verdict.resolved or verdict.unverified else "")
+        return True, f"调用 {'/'.join(used)}，报告列出 {len(sources)} 条来源{detail}"
     if used:
-        return True, f"调用 {'/'.join(used)}（报告未单列来源清单）"
+        return True, f"调用 {'/'.join(used)}（报告未单列来源清单）{untraced}"
     if sources:
-        return True, f"报告列出 {len(sources)} 条来源（无工具调用记录）"
+        return True, f"报告列出 {len(sources)} 条来源（无工具调用记录）{untraced}"
     return False, "未调用任何数据工具，报告也未列出任何来源——内容没有外部依据"

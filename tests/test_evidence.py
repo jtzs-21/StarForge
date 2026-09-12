@@ -34,6 +34,11 @@ REPORT_WITH_SOURCES = """# 木星大红斑研究
 - ESA 木星任务 - https://www.esa.int/juice
 """
 
+# REPORT_WITH_SOURCES 里引用的两个 URL。带引用的用例要把它们作为"本轮检索到的"
+# 传进 tool_urls —— 否则会被引用核对判成"查不到出处"（见 test_citation_gate.py）。
+URL_A = "https://science.nasa.gov/jupiter/great-red-spot/"
+URL_B = "https://www.esa.int/juice"
+
 REPORT_NO_SOURCES = """# 木星大红斑研究
 
 ## 🔍 主要发现
@@ -73,18 +78,29 @@ def test_tool_call_passes_even_without_source_list():
     assert ok is True
 
 
-def test_tool_call_plus_sources_passes():
+def test_tool_call_plus_matching_sources_passes():
+    """调过工具 + 引用能在**本轮检索结果**里对上出处 → 通过。"""
     ok, reason = assess(route="research", memory_high=False,
                         tool_names=["search_web", "fetch_web_page"],
+                        tool_urls=[URL_A, URL_B],
                         answer=REPORT_WITH_SOURCES)
     assert ok is True and "来源" in reason
 
 
-def test_sources_without_tool_call_passes():
-    """只列了来源、没有工具调用记录 → 也放过（少见，但列表里有真 URL）。"""
-    ok, _ = assess(route="research", memory_high=False,
-                   tool_names=[], answer=REPORT_WITH_SOURCES)
-    assert ok is True
+def test_sources_without_tool_call_is_now_blocked():
+    """**行为变化（2026-09-12）**：只列来源、没有工具调用记录 → 拦。
+
+    原先这条是放过的，理由是"少见，但列表里有真 URL"。加了引用核对之后
+    这个理由不成立：没有工具调用就**没有检索记录可对账**，那些 URL 从哪来无从验证
+    —— 而"看起来像真 URL、其实查不到出处"正是要拦的那一种。
+
+    代价是可能误拦一条"其实真去过、只是没记录"的回答。这个代价方向是对的：
+    误拦只影响记忆沉淀（用户看到的回答照样输出），误放则会把编造来源写进长期记忆。
+    """
+    ok, reason = assess(route="research", memory_high=False,
+                        tool_names=[], answer=REPORT_WITH_SOURCES)
+    assert ok is False
+    assert "无从追溯" in reason
 
 
 def test_non_evidence_tools_do_not_count():

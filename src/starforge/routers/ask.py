@@ -27,7 +27,8 @@ async def ask(req: AskRequest):
         # 会残留到本轮（refuse 等提前结束的路径不会重写这些字段）
         {"request": req.request, "user_id": settings.user_id,
          "review_pass": False, "review_comment": "",
-         "evidence_ok": True, "evidence_reason": "", "tool_names": []},
+         "evidence_ok": True, "evidence_reason": "",
+         "tool_names": [], "tool_urls": []},
         config={
             "configurable": {"thread_id": req.thread_id},
             "metadata": {

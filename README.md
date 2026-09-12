@@ -185,11 +185,14 @@ python -m starforge.eval.run --seed --clean-redis
 python -m starforge.eval.run --mock          # 离线验证判定引擎，秒级
 #    跑完在 eval-runs/<时间戳>/ 出 report.md 与 summary.json
 #    每题增量落盘：跑到一半被 Ctrl-C / 余额耗尽时，已跑完的题还在
-#    最近一次基线：39/40（97.5%），均分 0.975，INVALID 0，记忆污染 0
-#    唯一失败是 v2-chat-02：期望 chat（零工具）但路由到 research。
-#    那是**产品边界问题不是 bug** —— supervisor 提示词自己写着 chat 是
-#    "与太空无关的普通聊天"，而该题是太空问题，路由到 research 恰合定义。
-#    分路由：research/teach/person/observe/data/refuse 全通过，chat 1/2。
+#    最近一次基线：40/40，均分 1.00，INVALID 0，记忆污染 0
+#    **但要连同这个说明一起读**：评测集今天在两处被更正经过 ——
+#      · v2-data-02 的题面补上日期（原先要求一个需要日期才能调用的工具、却不给日期，
+#        模型唯一的"通过方式"是编造生日；它实际答的"请告诉我生日"是完全正确的）
+#      · v2-chat-02 的期望从 chat 改成 research（它问的是宇宙的事实状态，不是主观看法；
+#        而提示词定义 chat 为"与太空无关的普通聊天"—— 原期望与提示词互相矛盾）
+#    两处都写了理由、都在 git log 里可复核。判断标准是"哪种路由对用户是对的"，
+#    不是分数 —— 若改完分数变低，照样会改。更正前是 36/40，失败中还有 2 个是尺子错。
 
 # 3. 记忆质量度量（跑真实写入路径，给记忆质量打分）
 python -m starforge.eval.mem_run             # 默认每条 3 次取均值

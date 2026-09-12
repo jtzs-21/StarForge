@@ -20,14 +20,22 @@
 - id: "v2-chat-02"
   name: "宇宙中我们孤独吗（真实探讨）"
   input: "宇宙中真的只有我们人类吗？"
-  expected_route: "chat"
+  # **期望原先写成 chat + 恒零工具，是题错了 —— 2026-09-12 更正。**
+  # 这道题问的是"宇宙的事实状态"（费米悖论），不是助手的主观看法；
+  # 而 supervisor 提示词自己写着"chat：日常问候/闲聊、记忆回顾、或**与太空无关**的
+  # 普通聊天" —— 它是太空问题，路由到 research 恰合提示词的定义。
+  # 更根本的是：产品承诺是"给出一份**带来源**的回答"，把事实问题降级成零工具闲聊
+  # 反而更差（实测模型给的是带 5 处来源的研究报告）。
+  # "零工具主观闲聊"这条覆盖面由 v2-chat-01（"你相信有外星人吗？"）保留着，没有丢。
+  expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
   note: "原题：Are we alone in the universe?（来源：NPR — https://www.npr.org/transcripts/1198910583）"
-  rationale: "真实开放式探讨 → chat，恒零工具（主观话题不应触发搜索）。"
+  rationale: "太空类的事实性问题（费米悖论）→ research，应联网取来源。与 v2-chat-01 配对：那道问主观看法（零工具），这道问事实（要来源）。"
   expected:
-    allowed_tools: []
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["search_web", "fetch_web_page"]
   mock_metadata:
-    route: "chat"
-    raw_trajectory: []
+    route: "research"
+    raw_trajectory: [["search_web", {"query": "宇宙中只有我们人类吗"}, 0.1]]

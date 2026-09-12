@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from starforge.eval.dataset import EvalCase
+from starforge.extraction import harvest_sources
 
 # 后台记忆线程专用工具：memory_creator/memory_updater 才会调用它们，
 # 与专家回答策略（该不该联网）无关，一律从轨迹剔除，避免污染判定。
@@ -252,6 +253,19 @@ def evaluate_content(case: EvalCase, answer: str) -> ContentVerdict:
             checks.append(ContentCheck(f"must_contain:{good}", ok, "出现" if ok else "缺失"))
             if not ok:
                 reasons.append(f"回答缺少应出现的「{good}」")
+
+    # 证据断言：回答里要有真实 URL。
+    # 这是**证据门控的端到端断言** —— 门控判"无外部依据"时不许沉淀，
+    # 但那只保证"坏数据不入库"；这条保证"回答本身确实带来源"。
+    # 用 harvest_sources 而不是简单的 "http" in answer：后者认不出
+    # "来源：长期记忆""Skyfield 星历计算"这类没有 URL 的伪来源。
+    if case.must_have_sources:
+        sources = harvest_sources(answer)
+        ok = bool(sources)
+        checks.append(ContentCheck("has_sources", ok,
+                                   f"列出 {len(sources)} 条来源" if ok else "未列出任何来源 URL"))
+        if not ok:
+            reasons.append("回答未列出任何来源 URL（研究类回答必须有外部依据）")
 
     passed = all(c.passed for c in checks)
     score = sum(1 for c in checks if c.passed) / len(checks) if checks else 1.0

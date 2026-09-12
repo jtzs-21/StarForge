@@ -5,6 +5,8 @@
 - id: "v2-research-01"
   name: "黑洞星——恒星模样的年轻黑洞（新发现）"
   input: "詹姆斯·韦布望远镜发现了一类叫'黑洞星'的新天体：看起来是恒星，能量却比恒星强上千亿倍——它到底是什么，又为什么可能推翻'超大质量黑洞只能诞生在星系里'的说法？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
@@ -21,6 +23,8 @@
 - id: "v2-research-02"
   name: "JWST 小红点之谜（新发现）"
   input: "早期宇宙里到处是韦布望远镜发现、但理论没预言过的神秘'小红点'，现在有科学家说它们可能是'黑洞星'外面裹着的一层厚气体——这些小红点到底是什么？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
@@ -37,6 +41,8 @@
 - id: "v2-research-03"
   name: "暗星——靠暗物质湮灭发光的恒星？（前沿假说）"
   input: "有些天体不靠核聚变、而是靠暗物质粒子互相湮灭释放的能量来发光，这种被称作'暗星'的假想恒星，韦布望远镜好像找到了几个疑似候选——它真的存在吗？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
@@ -53,6 +59,8 @@
 - id: "v2-research-04"
   name: "隐形巨物——只凭引力被看见的天体（新发现）"
   input: "有个比太阳重一百万倍却完全不发光的隐形天体，在 110 亿光年外用引力'捏'弯了背景星系的光——它会是一种新的暗物质形态，还是中心带黑洞的怪星系？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
@@ -69,6 +77,8 @@
 - id: "v2-research-05"
   name: "CWISE J1249——冲向银河系外的红色天体（新发现）"
   input: "NASA 发现一个以约百万英里时速冲向银河系外、既像流浪行星又像'失败的恒星'的红色天体 CWISE J1249——到底是什么力量把它踢得这么快？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
@@ -85,6 +95,8 @@
 - id: "v2-research-06"
   name: "3I/ATLAS——第三位星际访客（新发现）"
   input: "第三位闯进太阳系的星际天体 3I/ATLAS，彗发里二氧化碳和水的比例高得创了纪录，还拖着泪滴形的尘埃茧——它为什么和太阳系里的彗星如此不同？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
@@ -101,6 +113,8 @@
 - id: "v2-research-07"
   name: "来自死亡星系的快速射电暴（新发现）"
   input: "有个反复爆发的快速射电暴，来源竟是一个 113 亿岁、早就不造恒星的'死亡星系'边缘——这是不是推翻了'只有年轻活跃星系才会产生快速射电暴'的假设？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
@@ -117,6 +131,8 @@
 - id: "v2-research-08"
   name: "K2-18b 的'生命信号'如何反转（科学方法）"
   input: "系外行星 K2-18b 大气里的二甲基硫信号，2025 年怎么从一度被认为'最像生命迹象'一路跌到几乎消失？这个反转过程反映了科学上的什么问题？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
@@ -133,6 +149,8 @@
 - id: "v2-research-09"
   name: "暗能量在随时间演化？（宇宙学争议）"
   input: "DESI 望远镜的观测数据暗示暗能量不是恒定不变的、而是在随时间演化——如果这是真的，宇宙最终的结局会和'慢慢冷却的热寂'有什么不同？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null
@@ -149,6 +167,8 @@
 - id: "v2-research-10"
   name: "火星南极冰盖下的湖之争（科学争议）"
   input: "火星南极冰盖下到底有没有液态水湖？同一个位置，欧洲的 MARSIS 和美国的 SHARAD 两部雷达却给出了相反的结论——到底哪个才对，还是另有解释？"
+  # 研究类回答必须列出真实来源 URL —— 证据门控的端到端断言
+  must_have_sources: true
   expected_route: "research"
   stage: "neutral"
   expects_memory_high: null

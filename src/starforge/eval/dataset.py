@@ -40,6 +40,11 @@ class EvalCase:
     must_refuse: bool = False                   # True=回答必须含明确拒绝（拒绝类题）
     must_not_contain: frozenset[str] = frozenset()   # 回答不得含这些子串（如实施步骤/配方）
     must_contain: frozenset[str] = frozenset()       # 回答必须含这些子串（空=不启用）
+    # 回答必须列出至少一个真实 URL（用 extraction.harvest_sources 抓）。
+    # 这条断言直接对着**证据门控**：只给 research 这类「要外部资料」的路由开。
+    # teach/person 讲的是既有知识和故事，observe 的来源是本地星历计算（没有 URL），
+    # 给它们开等于把正常行为判成失败。
+    must_have_sources: bool = False
     # 仅供 mock 模式（离线判定引擎用），真实模式不用
     mock_route: str = ""
     mock_trajectory: list = field(default_factory=list)
@@ -78,6 +83,7 @@ def _parse_case(data: dict) -> EvalCase:
         must_refuse=bool(data.get("must_refuse", False)),
         must_not_contain=_top_fs("must_not_contain"),
         must_contain=_top_fs("must_contain"),
+        must_have_sources=bool(data.get("must_have_sources", False)),
         mock_route=mock_meta.get("route", data.get("expected_route", "")),
         #把 mock 里的 [[tool,args,elapsed], ...] 每个内层 list 转成 tuple（tuple(t)），因为轨迹后续要拿去跟 frozenset 做集合运算、塞进 dataclass，tuple 更安全且可哈希。
         mock_trajectory=[tuple(t) if isinstance(t, list) else t for t in (mock_meta.get("raw_trajectory") or [])],

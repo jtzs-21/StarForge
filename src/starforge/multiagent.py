@@ -101,7 +101,121 @@ class AgentState(BaseModel):
     # 证据门控结果：回答是否有外部依据（详见 starforge.evidence 的模块说明）
     evidence_ok: bool = True
     evidence_reason: str = ""
+    # ── 有界重规划（照 Astro_Agent 的 reflexion 设计）──
+    # 计数在 state、比较在**节点体内**，条件边只读 decision —— LangGraph 不会可靠地
+    # 持久化路由函数里的状态改动，所以"要不要重试"的判定与自增必须在节点里做完。
+    replan_count: int = 0
+    replan_decision: str = ""   # "replan" | "" —— 条件边的**纯读**输入
+    replan_instruction: str = ""  # 给专家的结构化修复项（不是一段笼统的评语）
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
+
+
+def override_reducer(current, new):
+    """允许**整体覆盖**的累计 reducer（照搬 open_deep_research 的做法）。
+
+    传 `{"type": "override", "value": [...]}` 就整体替换，否则按追加合并。
+    同一个通道既能追加、又能一次性清空，于是"本轮上下文"和"跨轮历史"可以拆成
+    两个通道，不需要在外面写任何清理逻辑。
+
+    本项目的实际用法见 `begin_turn_node`：每轮要归零的通道都走 override。
+    """
+    if isinstance(new, dict) and new.get("type") == "override":
+        return new.get("value", new)
+    return operator.add(current or [], new)
+
+
+# 有界重规划的次数上限。取 2 的理由（照 Astro_Agent）：重试一次即可覆盖
+# "模型没搜就写了"这类问题；再多只会让用户等待翻倍而收益递减。
+MAX_REPLAN = 2
+
+
+def _replan_instruction(state: AgentState) -> str:
+    """把失败信号变成**结构化、可执行**的修复项；没有可执行的修法就返回空串。
+
+    返回空串 = **主动放弃重试**。这是本设计里最要紧的一条（Astro_Agent 的
+    `pipeline_implemented` 准入检查）：如果失败原因是基础设施（搜索 key 没配、
+    三个 provider 全挂、网络不通），重试一万次也是同样的结果，只会空转到上限、
+    把用户等待拖长。那种情况应该走降级路径（如实告知），而不是重试。
+
+    反之，若失败原因是"模型没去取资料就写了"，那是有明确修法的：
+    要求它先调用搜索工具，再重写。
+    """
+    if state.evidence_ok:
+        return ""
+    if state.memory_high:
+        return ""   # 记忆版按定义不搜，重试没有意义
+    if state.next not in ("research", "observe", "data"):
+        return ""   # 只有这三条路由要求外部依据（与 evidence.EVIDENCE_ROUTES 一致）
+
+    # 注意：**区分不了"模型压根没试"与"试了但全挂"** —— tool_names 只记成功的调用。
+    # 两者在 state 里同形。这里选择允许重试一次：前者是更常见的情形，
+    # 而重试一次的代价（多一次搜索 + 一次生成）可接受；
+    # 若确实是基础设施故障，第二次仍然会判否，届时按上限放弃、走降级告知。
+    return (
+        "上一版回答**没有被采用**，原因：本轮没有取得任何外部依据"
+        "（未成功调用数据工具、或报告列出的来源无从追溯）。\n"
+        "请**先调用搜索/数据工具取得真实资料**，再依据资料重写。"
+        "不要凭自己的知识直接作答；报告里的每一条来源都必须来自本次检索结果。"
+    )
+
+
+def replan_node(state: AgentState) -> dict:
+    """有界重规划：判定要不要重跑，并把计数与决策都写在这里。
+
+    条件边 `route_after_evidence_gate` 只读 `replan_decision` —— 见 AgentState 里的说明。
+    """
+    instruction = _replan_instruction(state)
+    if not instruction:
+        # 没有可执行的修法（或已超次数）→ 放弃，走正常后续
+        return {"replan_decision": ""}
+    if state.replan_count >= MAX_REPLAN:
+        logger.info("[replan] 已达上限 %d 次，放弃重试", MAX_REPLAN)
+        return {"replan_decision": ""}
+    logger.info("[replan] 第 %d 次重规划：%s", state.replan_count + 1, state.evidence_reason[:80])
+    return {
+        "replan_decision": "replan",
+        "replan_count": state.replan_count + 1,
+        "replan_instruction": instruction,
+        # 重跑前清掉上一版的证据判定与轨迹，否则第二轮的门控会拿旧值判断
+        "evidence_ok": True,
+        "evidence_reason": "",
+        "tool_names": [],
+        "tool_urls": [],
+    }
+
+
+def begin_turn_node(state: AgentState) -> dict:
+    """**每轮开始时集中重置"按轮"的通道。**
+
+    为什么值得单独一个节点：这些字段每轮都必须归零，而原先的做法是
+    **每个入口各手写一遍**（`/api/ask` 与 `stream_answer` 的初始输入里那一串
+    `review_pass/review_comment/evidence_ok/...`）。今天已经两次因为漏加字段而踩到
+    跨轮残留 —— 评审语串到下一轮、工具轨迹串到下一轮（证据门控因此失效）。
+
+    集中到图里之后：加一个字段只用改这一处，入口不需要知道有哪些字段。
+    这是 open_deep_research 把"本轮上下文"与"跨轮历史"分成两个通道的同一思路
+    （它用 `{"type": "override", ...}` 哨兵，见 `override_reducer`）。
+
+    **必须在 state 里清，不能在路由函数里清** —— LangGraph 不会可靠地持久化
+    路由函数里的状态改动（Astro_Agent 踩过并写进注释），所以重置放在节点体内。
+    """
+    return {
+        "next": "",
+        "answer": "",
+        "review_pass": False,
+        "review_comment": "",
+        "save_type": "skip",
+        "topic": "",
+        "profiles": [],
+        "evidence_ok": True,
+        "evidence_reason": "",
+        "tool_names": [],
+        "tool_urls": [],
+        "replan_count": 0,
+        "replan_decision": "",
+        "replan_instruction": "",
+        # conversation 是跨轮历史（summarize 会压缩它），**不能**在这里清
+    }
 
 
 def _extract_json(text: str) -> str:
@@ -167,7 +281,7 @@ def researcher_node(state: AgentState) -> dict:
                 f"{memory_text}\n"
                 "注意：如果用户问的是最新动态（含'最新/2026/最近'等时效词），"
                 "必须用搜索工具获取最新信息，不能只依赖记忆。\n"
-                "另外参考之前的研究对话：\n" + history
+                "另外参考之前的研究对话：\n" + history + _replan_note(state)
             )},
             {"role": "user", "content": state.request},
         ]}
@@ -381,6 +495,17 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
 
 
 def route_after_evidence_gate(state: AgentState) -> str:
+    """证据门控之后的去向。**纯读** —— 要不要重规划已在 replan 节点里判定完。
+
+    Astro_Agent 的注释记着这个坑：LangGraph 不会可靠地持久化路由函数里的状态改动，
+    所以"重试与否"的判定与计数必须写在节点体内，条件边只读一个决策 token。
+    """
+    if state.replan_decision == "replan":
+        return "replan"
+    return route_after_review_decision(state)
+
+
+def route_after_review_decision(state: AgentState) -> str:
     """记忆高置信命中（记忆版回答，来源为长期记忆）→ 直接走记忆沉淀，跳过 review。
 
     review 要求真实来源，记忆版报告会被打回重试导致超时；记忆可靠故跳过。
@@ -391,6 +516,22 @@ def route_after_evidence_gate(state: AgentState) -> str:
     if state.next in ("research", "teach", "person"):
         return "memory_postprocess" if state.memory_high else "reviewer"
     return "memory_postprocess"
+
+
+def route_after_replan(state: AgentState) -> str:
+    """重跑哪条路由的专家。纯读 `state.next`（判定与计数已在 replan 节点体内做完）。"""
+    return {
+        "research": "researcher",
+        "observe": "observer",
+        "data": "data_researcher",
+    }.get(state.next, "researcher")
+
+
+def _replan_note(state: AgentState) -> str:
+    """重规划时注入专家提示词的修复项。首轮为空串，不影响原行为。"""
+    if not state.replan_instruction:
+        return ""
+    return f"\n\n【上一版被否决，必须修正】\n{state.replan_instruction}"
 
 
 # ========== 证据门控 ==========
@@ -826,6 +967,7 @@ async def delete_thread(thread_id: str) -> bool:
 def _build_graph() -> StateGraph:
     """构建图（不含 compile），供同步/异步两种 compile 复用同一张图结构。"""
     graph = StateGraph(AgentState)
+    graph.add_node("begin_turn", begin_turn_node)
     graph.add_node("summarize", summarize_node)
     graph.add_node("load_memory", load_memory_node)
     graph.add_node("supervisor", supervisor_node)
@@ -837,12 +979,14 @@ def _build_graph() -> StateGraph:
     graph.add_node("data_researcher", data_researcher_node)
     graph.add_node("refuse", refuse_node)
     graph.add_node("evidence_gate", evidence_gate_node)
+    graph.add_node("replan", replan_node)
     graph.add_node("reviewer", reviewer_node)
     graph.add_node("memory_postprocess", memory_postprocess_node)
     graph.add_node("profile_updater", profile_updater_node)
     graph.add_node("memory_creator", memory_creator_node)
     graph.add_node("memory_updater", memory_updater_node)
-    graph.add_edge(START, "summarize")
+    graph.add_edge(START, "begin_turn")
+    graph.add_edge("begin_turn", "summarize")
     graph.add_edge("summarize", "load_memory")
     graph.add_edge("load_memory", "supervisor")
     graph.add_conditional_edges(
@@ -861,7 +1005,16 @@ def _build_graph() -> StateGraph:
     graph.add_conditional_edges(
         "evidence_gate",
         route_after_evidence_gate,
-        {"reviewer": "reviewer", "memory_postprocess": "memory_postprocess"},
+        {"reviewer": "reviewer", "memory_postprocess": "memory_postprocess",
+         "replan": "replan"},
+    )
+    # 有界重规划的回边：重跑对应专家。**不会无限循环** —— 次数上限在 replan 节点体内
+    # 把关（MAX_REPLAN），达到上限后 replan_decision 置空、走正常后续。
+    graph.add_conditional_edges(
+        "replan",
+        route_after_replan,
+        {"researcher": "researcher", "observer": "observer",
+         "data_researcher": "data_researcher"},
     )
     graph.add_edge("reviewer", "memory_postprocess")  # 评审只出建议，不再打回
     graph.add_edge("memory_postprocess", "profile_updater")
@@ -974,15 +1127,15 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 若逐块套用 _is_process_text，正文中间的常用词会被当成过程文字删掉且没有任何提示
     # ——"大红斑正在缩小"里的 "正在" 会凭空消失。
     _lead_done: set[str] = set()
+    # 重规划检测：每个专家节点当前执行到第几"版"，以及这一版有没有发过正文
+    _cur_run: dict[str, str] = {}
+    _emitted_runs: dict[str, bool] = {}
     # 先推一个初态：确认 SSE 已连上，覆盖 supervisor/记忆检索/专家首 token 前那段"无输出空白期"，
     # 让前端不至于以为卡住。后续由工具调用/正文事件细化。
     yield {"status": "正在分析你的问题…"}
     async for event in graph.astream(
-        # 重置评审与证据字段：状态按 thread 持久化，不清则上一轮的 review_comment /
-        # tool_names 会残留并被拼进本轮（refuse 等提前结束的路径不会重写这些字段）
-        {"request": request, "user_id": user_id, "review_pass": False, "review_comment": "",
-         "evidence_ok": True, "evidence_reason": "",
-         "tool_names": [], "tool_urls": []},
+        # 按轮字段的重置交给图里的 begin_turn 节点（一处集中，入口不用各记一遍）
+        {"request": request, "user_id": user_id},
         config=config,
         stream_mode="messages",
         subgraphs=True,
@@ -995,6 +1148,17 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
 
             if path:  # 子图消息
                 path_str = str(path)
+                # 有界重规划会让同一个专家节点**再执行一次**，两版的 token 会串进
+                # 同一个气泡。子图路径里的 run 标识每次执行都不同（实测：
+                # `('researcher:51fa…',)` vs `('researcher:4d54…',)`），所以
+                # "同一节点换了标识"就是"重跑了"的可靠信号 → 先让前端丢弃上一版。
+                _seg = str(path[0]) if path else ""
+                _node = _seg.split(":")[0]
+                if _cur_run.get(_node) not in (None, _seg):
+                    if _emitted_runs.get(_node):
+                        yield {"reset": "上一版回答未取得依据，已重新生成"}
+                    _emitted_runs[_node] = False
+                _cur_run[_node] = _seg
                 # 记忆子Agent 永远排除
                 if "memory_creator" in path_str or "memory_updater" in path_str:
                     continue
@@ -1035,6 +1199,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     _lead_done.add(path_str)   # 只检查一次，见上方 _lead_done 的说明
                     if _is_process_text(c):
                         continue
+                _emitted_runs[_node] = True
                 yield {"delta": c}
             else:  # 主图消息（闲聊等直接 LLM 的专家）
                 node = meta.get("langgraph_node", "")
@@ -1059,7 +1224,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 正文一开始就不再接受 —— 而这条警告恰恰总是发生在正文之后，用 status 会被静默丢掉。
     # 如实告知而非静默：用户看到的是"没有来源"这件事本身，不是一句安慰。
     if _final.get("evidence_ok") is False:
-        yield {"notice": "本轮回答未取得外部来源（未调用数据工具、也未列出任何来源），已跳过记忆沉淀"}
+        tries = int(_final.get("replan_count") or 0)
+        extra = f"（已重试 {tries} 次仍未取得）" if tries else ""
+        yield {"notice": f"本轮回答未取得外部来源{extra}，已跳过记忆沉淀"}
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:
         yield {"delta": _tail}

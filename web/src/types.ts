@@ -29,6 +29,11 @@ export interface Session {
 export interface StreamFrame {
   status?: string
   delta?: string
+  /**
+   * 丢弃已显示的正文，重新开始（有界重规划触发了重写）。
+   * 不是"撤回"而是"作废重来"：服务端已经发出的 token 收不回，所以由前端负责清掉。
+   */
+  reset?: string
   notice?: string
   tool_result?: ToolResult
   error?: string

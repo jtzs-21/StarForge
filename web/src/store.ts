@@ -140,7 +140,13 @@ export async function ask(text: string, appendUser = true): Promise<void> {
   abortC = new AbortController()
   try {
     for await (const f of askStream(text, s.id, abortC.signal)) {
-      if (f.delta) {
+      if (f.reset) {
+        // 重规划：上一版作废。清空已显示的内容与工具行，从零重来。
+        s.messages[idx].content = ''
+        state.toolLines = []
+        state.hasContent = false
+        state.status = f.reset
+      } else if (f.delta) {
         state.hasContent = true
         s.messages[idx].content += f.delta
       } else if (f.notice) {

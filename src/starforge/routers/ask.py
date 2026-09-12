@@ -23,12 +23,8 @@ async def _get_multiagent():
 async def ask(req: AskRequest):
     """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
     result = await (await _get_multiagent()).ainvoke(
-        # 重置评审与证据字段：状态按 thread 持久化，不清则上一轮的评语/工具轨迹
-        # 会残留到本轮（refuse 等提前结束的路径不会重写这些字段）
-        {"request": req.request, "user_id": settings.user_id,
-         "review_pass": False, "review_comment": "",
-         "evidence_ok": True, "evidence_reason": "",
-         "tool_names": [], "tool_urls": []},
+        # 按轮字段的重置交给图里的 begin_turn 节点（一处集中，入口不用各记一遍）
+        {"request": req.request, "user_id": settings.user_id},
         config={
             "configurable": {"thread_id": req.thread_id},
             "metadata": {

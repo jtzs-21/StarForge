@@ -213,9 +213,12 @@ async def _assert_edges():
     edges = [(e.source, e.target) for e in g.get_graph().edges]
     for node in ("researcher", "science_teacher", "celebrity"):
         assert (node, "evidence_gate") in edges, f"{node} 未接入证据门控"
-    # 条件边的两个目标：reviewer 与 memory_postprocess 都要在（否则会丢一条分支）
+    # 条件边的三个目标：reviewer / memory_postprocess / replan 都要在（否则会丢一条分支）
     targets = {t for s, t in edges if s == "evidence_gate"}
-    assert targets == {"reviewer", "memory_postprocess"}, f"evidence_gate 分支不对: {targets}"
+    assert targets == {"reviewer", "memory_postprocess", "replan"}, \
+        f"evidence_gate 分支不对: {targets}"
+    # 重规划的回边：按路由回到对应专家（research/observe/data 三条）
+    assert {t for s, t in edges if s == "replan"} == {"researcher", "observer", "data_researcher"}
     # 不经评审的路由改由路由函数决定（见 route_after_evidence_gate），用行为断言它
     from starforge.multiagent import AgentState, route_after_evidence_gate
     for route in ("observe", "data", "chat"):

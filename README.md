@@ -248,7 +248,10 @@ RGB，浏览器解码反预乘后在行星边缘留一圈暗边，而切图正�
 ```bash
 # 1. 单元测试（离线，秒级）
 python -m pytest -q
-#    285 个。Milvus 相关用例在服务不可达时自动跳过。
+#    292 个。Milvus 相关用例在服务不可达时自动跳过。
+#    其中 test_expert_prompt_assembly.py 钉的是专家节点的**提示词拼装** ——
+#    这类 bug 不报任何错，只是提示词里少几段、模型表现得"笨一点"，
+#    所以只能靠截获提示词原文来断言（见 docs/2026-09-12-fix-researcher-prompt.md）。
 
 # 2. 端到端测评（40 题，真实调用 agent + 搜索 + judge，约 1 小时）
 python -m starforge.eval.run --seed --clean-redis

@@ -272,24 +272,42 @@ def _history_text(state: AgentState) -> str:
 
 def researcher_node(state: AgentState) -> dict:
     """研究员专家：引用 load_memory 注入的记忆，再研究。"""
-    history = "\n".join(state.conversation)
     profiles = load_profiles(state.user_id)
     profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
     memory_text = state.memory_text or "（无相关记忆）"
+
+    # ⚠️ 这里**必须**显式拼列表。原先写的是
+    #     ("画像：\n" + profile_text + "\n") if profile_text else "" "以下是…" f"{memory_text}" …
+    # 而 `A if 条件 else B` 的 else 分支会把**后面整串相邻字符串字面量**都吞进去：
+    # 于是 profile 非空时（**有画像的用户，也就是绝大多数真实用户**）系统提示词
+    # 只剩下一行画像 —— 长期记忆、"必须联网"的指令、**对话历史**、重规划说明
+    # 全部被静默丢掉，而且不报任何错。
+    #
+    # 症状：用户看完一屏天文图后追问"补充一下"，研究员拿到的只有这四个字，
+    # 于是回"我这边没有看到你想补充的上文内容"。实测确认过 —— Redis 里的
+    # checkpoint 显示这一轮 route=research、conversation 里历史齐全，
+    # 而模型确实什么都没看到，问题就出在这行拼接上。
+    #
+    # 拼列表之后，条件分支在结构上就不可能影响别的内容。
+    sys_parts = []
+    if profile_text:
+        sys_parts.append(f"以下是与用户相关的画像（L3），回答时结合：\n{profile_text}\n")
+    sys_parts.append(
+        "以下是长期记忆中的研究结论（历史背景）：\n"
+        f"{memory_text}\n"
+        "注意：如果用户问的是最新动态（含'最新/2026/最近'等时效词），"
+        "必须用搜索工具获取最新信息，不能只依赖记忆。"
+    )
+    # 历史统一走 _history_text：它带 state.summary（对话被压缩后的那段摘要），
+    # 而原先这里拼的是裸 conversation，会漏掉摘要 —— 另外四个专家都用这个 helper。
+    sys_parts.append(_history_text(state))
+    sys_parts.append(_replan_note(state))
 
     # 高置信命中记忆（memory_high）→ 用记忆回答版 agent（无搜索工具，强制不联网）
     agent = researcher_agent_memory if state.memory_high else researcher_agent
     result = agent.invoke(
         {"messages": [
-            {"role": "system", "content": (
-                ("以下是与用户相关的画像（L3），回答时结合：\n" + profile_text + "\n")
-                if profile_text else ""
-                "以下是长期记忆中的研究结论（历史背景）：\n"
-                f"{memory_text}\n"
-                "注意：如果用户问的是最新动态（含'最新/2026/最近'等时效词），"
-                "必须用搜索工具获取最新信息，不能只依赖记忆。\n"
-                "另外参考之前的研究对话：\n" + history + _replan_note(state)
-            )},
+            {"role": "system", "content": "".join(sys_parts)},
             {"role": "user", "content": state.request},
         ]}
     )

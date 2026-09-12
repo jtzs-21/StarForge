@@ -43,13 +43,34 @@
 因为读路径的形状没动，**前端、`schemas/memory.py`、`routers/memory.py` 全部不用改**。
 
 删掉的：`extraction.py` 整个模块（提炼交给 mem0）；`RESCUE_BY_KEYWORD`、
-`_ensure_collection`、`_user_filter`、`split_text`（本次改动造成的孤儿）。
+`_ensure_collection`、`_user_filter`（本次改动造成的孤儿）。
 `harvest_sources` 与来源抽取无关，搬到 `textutil.py`（两个消费方都还在）。
 
-**新增 `memory.replace_topic()`**：更新路径原本"先提炼、成功才删旧"，而 mem0 把
-提炼与写入并成一次 `add()`，从外面拆不开。改成"先记旧 id → 写新的 →
-确实写进去了才按 id 删旧的"。**不能按主题表达式删** —— 新条目已在库里，
-按主题删会把刚写的一起删掉。
+> ### ⚠️ 更正：这里原本写"新增 `memory.replace_topic()`"，那个函数已删除
+>
+> 第一版我把它当成"更新路径的正确做法"加了上去 —— 写新的、再按 id 删旧的。
+> **那是错的**：它还原的是"剥离 mem0 那段时期"的做法，不是 mem0 时代的做法。
+>
+> mem0 时代更新记忆**不删任何东西**：`memory_save` 工具本体只有
+> `save_research(topic, content)`（`43da9e7^:tools/memory_tools.py`），
+> updater agent 的提示词虽然说"覆盖存入"，机制上只是**用同一个 topic 再 add 一次**
+> —— "更新"靠 mem0 自己的两层实现（Phase 1 向量检索取已有记忆喂给提炼 LLM +
+> 写入前 md5 逐字去重）。`delete_research(topic)` 是 `43da9e7` 剥离 mem0 那次
+> 才引进的，因为那时没有去重层，只能先删后写。
+>
+> 现在 `_memory_updater_worker` 直接 `_write_items`，不删任何东西。
+> 新增测试盯住三条删除路径全都不被调用。
+
+> ### ⚠️ 更正：`save_research` 第一版丢了三道保险，已取回
+>
+> 我第一版只搬了主调用，丢了原版的三道：**3 次重试**、**「add 返回空则用
+> `infer=False` 补存原文」**（原注释写着"保证记忆不丢"）、**`flush`**。
+> 还把 `split_text` 切分改成了整段直传。用户质问"怎么能只取一半"后逐条取回。
+>
+> **取回原则**：`_get_memory` 与 `split_text` 现在与原版**逐字相同**；
+> `save_research` / `search_research` 只剩两类差异 ——
+> ① 后续用户明确要求的功能（主题级来源、返回实写条数、缓存键含 user_id），
+> ② 原版本身失效的写法（`top_k=` 替代被 `**kwargs` 吞掉的 `limit=`）。
 
 ## 三、冒烟跑出来的两个真问题（都是实跑才现形的）
 
@@ -139,10 +160,29 @@ mem0 在首次写入时懒建一张 `<集合名>_entities` 实体表。沙箱 te
    误判成"不复现"（样本没数字），一次是假设冒烟里"无命中"是写入可见性延迟
    （实测延迟不存在，那两次无命中是**正确行为** —— 查询与 fixture 内容本就不相关）。
 
-## 七、没做的事
+## 七、取回原版之后的实测（2026-09-12 补）
 
-- **40 题端到端测评没有跑**。换提炼器会让 `CRITERIA_VERSION` 从 v2 升到 v3，
-  旧基线不可比，需要先跑一次 v3 基线再比对。代价约 1 小时 + 真实额度，
-  待单独确认。
+- 真实冒烟（`save_research` 真实路径，memq_ 沙箱）：实写 7 条、中文 80%、
+  生产库 196→196 未动、沙箱无残留
+- 评分器实测 `observe-jupiter-tonight` = **0.950**，与 v2 基线持平：
+  `ephemeral_leak` 0.0 / `language_drift` false / `durable_recall` 1.0 /
+  `cap_ok` 1.0 / `compression_ok` 1.0 / `faithfulness_judge` 1.0 /
+  `durable_judge` 0.8
+
+**但时效泄漏是随机的。** 同一天另一次冒烟抽出了
+"木星位于双鱼座，亮度 -2.6 等，视直径 44.3 角秒" —— `视直径` 正是这个 fixture
+定义的时效词之一；而正式跑那次没抽到。**没有代码闸，泄漏就是掷硬币**，
+这是换回 mem0 换来的代价，不是取回原版能解决的（原版也没有代码闸）。
+
+## 八、没做的事
+
+- **40 题端到端测评没有跑**（跑过一次被中途叫停，因为当时代码还要改）。
+  `CRITERIA_VERSION` 已是 v3，需要先跑一次 v3 基线再比对。
+  代价约 1 小时 + 真实额度。
 - **`memory_postprocess_node` 的整段门控仍在**（那个"问题里带时效词就整段不沉淀"
   的缺陷）。换 mem0 后跨轮重复由它的 Phase 1 兜住，**症状会减轻，但缺陷本身还在**。
+- `_milvus_client()` 没有取回：它和 `store.get_client()` 重复，加了就是死代码
+  （`delete_research` 现在的直连版本还带 `_esc` 防引号注入，比原版更严）。
+  `multiagent` 里那两个 LLM agent（`memory_creator_agent` / `memory_updater_agent`）
+  也没有取回 —— 它们是我们自己的 agent、不是 mem0 机制，剥离时删掉的理由
+  （"两层都不可控，实测把中文翻成英文"）至今成立。

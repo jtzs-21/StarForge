@@ -225,7 +225,8 @@ def evaluate_content(case: EvalCase, answer: str, memory_high: bool = False) -> 
     memory_high 必须传进来：命中高置信记忆时走的是**禁用搜索工具**的记忆版 agent，
     它的提示词明确要求"来源一律标注'长期记忆'或省略" —— 按定义不可能有 URL。
     不给它豁免，就会把一条正常路径判成失败。
-    这与 evidence.assess() 里对 memory_high 的豁免是同一条规则，两处必须一致。
+    （这条豁免原先与 `evidence.assess()` 的同类豁免成对存在，两处必须一致；
+    evidence 已整体删除，现在只有这一处。）
     """
     checks: list[ContentCheck] = []
     reasons = []

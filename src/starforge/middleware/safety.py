@@ -82,10 +82,9 @@ def _check_url(url: str) -> str | None:
 def blocked_message(reason: str, tool_call_id: str) -> ToolMessage:
     """构造"被拦截"的 ToolMessage。
 
-    **不要给它设 name 字段**：证据门控（starforge.evidence.tool_names_from_messages）
-    只认有 name 的 ToolMessage —— name 为 None 即视为"这个工具没真正跑过"。
-    被拦下的调用显然没有取到任何数据，若被算作证据，模型就能靠"调一个被拦的
-    搜索"来伪造"我有外部依据"。这条契约有单测钉住，见 tests/test_safety.py。
+    **不要给它设 name 字段**：name 为 None 即视为"这个工具没真正跑过"。
+    被拦下的调用显然没有取到任何数据，设了 name 就会被下游当成一次生效的
+    工具调用。这条契约有单测钉住，见 tests/test_safety.py。
     """
     return ToolMessage(content=f"[安全拦截] {reason}", tool_call_id=tool_call_id)
 

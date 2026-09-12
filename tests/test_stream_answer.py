@@ -157,41 +157,12 @@ def test_same_tool_call_status_only_once():
     assert sum(1 for ev in events if "搜索" in (ev.get("status") or "")) == 1, f"{events}"
 
 
-# ── 末尾说明：必须是 notice，不能是 status ─────────────────────────────────
-
-def test_evidence_caveat_is_a_notice_not_a_status():
-    """证据不足的说明必须用 notice 帧 —— 用 status 会被前端静默丢掉。
-
-    前端的 status 只在"尚无正文"时展示（见 web/src/store.ts），因为 status 说的是
-    "还在等什么"，正文一出现它就没意义了。而这条警告**总是发生在正文之后**
-    （要等图跑完才知道 evidence_ok），所以用 status 等于用户永远看不到。
-    """
-    events = asyncio.run(_collect([_sub("正文")], final={"evidence_ok": False}))
-    notices = [ev["notice"] for ev in events if ev.get("notice")]
-    assert notices, f"没有 notice 帧: {events}"
-    assert "来源" in notices[0]
-    assert not any("来源" in (ev.get("status") or "") for ev in events), \
-        "混进了 status 帧（前端会丢弃）"
-
-
-def test_no_caveat_when_evidence_ok():
-    """证据充分时不该多一句话 —— 常态路径上不能平白多出警告。"""
-    events = asyncio.run(_collect([_sub("正文")], final={"evidence_ok": True}))
-    assert not [ev for ev in events if ev.get("notice")]
-
-
-def test_caveat_comes_after_all_deltas():
-    """说明必须排在正文之后，否则会被后续 delta 挤到中间。"""
-    events = asyncio.run(_collect([_sub("正"), _sub("文")], final={"evidence_ok": False}))
-    kinds = ["delta" if ev.get("delta") else "notice" for ev in events
-             if ev.get("delta") or ev.get("notice")]
-    assert kinds == ["delta", "delta", "notice"], f"帧顺序不对: {kinds}"
-
-
-def test_caveat_does_not_break_missing_state():
-    """读不到图状态（异常）时不该冒出警告 —— 宁可不提示，不能误报。"""
-    events = asyncio.run(_collect([_sub("正文")], final={}))
-    assert not [ev for ev in events if ev.get("notice")]
+# ── 末尾说明 ───────────────────────────────────────────────────────────────
+# 原先这里有一组「证据不足 → notice 帧」的测试（notice 不能是 status、要排在
+# 所有 delta 之后、读不到状态时不许误报）。证据门控与 citations 已整体删除
+# （2026-09-12），流的末尾不再产出 notice，这组测试随之删掉。
+# 保留的只有评审建议那条尾巴 —— 见下方 test_review_suffix_* 与
+# tests/test_review_advisory.py。
 
 
 # ── 工具结果帧 ─────────────────────────────────────────────────────────────

@@ -10,7 +10,7 @@
     "以下是长期记忆中的研究结论（历史背景）：\\n"
     f"{memory_text}\\n"
     ...
-    "另外参考之前的研究对话：\\n" + history + _replan_note(state)
+    "另外参考之前的研究对话：\\n" + history
 
 Python 把它解析成 `A if 条件 else (后面整串相邻字符串字面量)` ——
 **else 分支吞掉了它后面所有的拼接**。于是 profile 非空时（有画像的用户，
@@ -111,19 +111,6 @@ def test_summary_is_included(monkeypatch):
     content, _ = _run(monkeypatch, conversation=CONV, profiles=PROFILE,
                       summary="用户在追踪木星大红斑的观测历史")
     assert "用户在追踪木星大红斑的观测历史" in content, "摘要没进提示词"
-
-
-def test_replan_note_is_included(monkeypatch):
-    """重规划时的修复项也要在 —— 它同样挂在被吞掉的那串拼接末尾。"""
-    fake = _FakeAgent()
-    monkeypatch.setattr(multiagent, "researcher_agent", fake)
-    monkeypatch.setattr(multiagent, "researcher_agent_memory", fake)
-    monkeypatch.setattr(multiagent, "load_profiles", lambda _uid: PROFILE)
-    state = AgentState(request="补充一下", user_id="u", conversation=CONV,
-                       replan_instruction="这一版没有来源，必须调用 search_web")
-    researcher_node(state)
-    content = fake.messages[0]["content"]
-    assert "search_web" in content, "重规划的修复项没进提示词"
 
 
 def test_the_question_goes_in_the_user_message(monkeypatch):

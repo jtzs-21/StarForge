@@ -4,7 +4,7 @@
 - @wrap_tool_call：拦截每次工具调用（记录参数、耗时、结果摘要）
 - @before_model：每次模型调用前记录（消息数、时间）
 
-通过 create_agent(..., middleware=[tool_monitor, log_model_call]) 挂载。
+通过 create_agent(..., middleware=[safety_middleware, tool_monitor, make_model_log(route)]) 挂载。
 """
 
 import logging
@@ -143,7 +143,3 @@ def make_model_log(route: str):
         return None
 
     return _model_log
-
-
-# 兼容别名：无路由信息时的默认标签（保持旧签名可 import）
-log_model_call = make_model_log("agent")

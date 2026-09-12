@@ -38,20 +38,59 @@ def test_agent_state_has_topic_field():
     assert "topic" in MA.AgentState.model_fields
 
 
-# ── 缺陷 2：memory_save 从不传 sources ─────────────────────────────────────
+# ── 缺陷 7：决策节点解析失败时**静默消失或直接抛错** ────────────────────────
+# 2026-09-12 盘点：四处"决策 LLM 返回什么就 json.loads 什么"的调用点里，
+# 生产侧用的是脆弱实现（只剥围栏），而**同一个名字**在评分器里是健壮实现。
+# 模型在 JSON 后多写一句话 → NameError/JSONDecodeError/KeyError 三种死法。
+# 现在统一走 starforge.textutil.extract_json（返回 dict | None），调用方各自兜底。
+# 下面锁的是**兜底行为本身**：解析不出来时该怎么办，是每个节点的语义决定，不是解析器的。
 
-def test_memory_save_forwards_sources(monkeypatch):
-    """实测 142 条记忆里 130 条的 sources 为空 —— 因为工具签名里根本没这个参数。
+def test_supervisor_falls_back_to_chat_on_unparseable(monkeypatch):
+    """路由判定解析不出来 → chat，不是 KeyError 中断整轮问答。"""
+    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("我觉得这个问题应该走研究。"))
+    out = MA.supervisor_node(MA.AgentState(request="木星大红斑是什么"))
+    assert out["next"] == "chat", f"未兜底: {out}"
 
-    后果：回答里明明有「## 📚 来源」，记忆库却永远查不到出处。
+
+def test_supervisor_rejects_route_outside_map(monkeypatch):
+    """模型编出一个不存在的路由 → 回落 chat，而不是让图上取不到节点名。"""
+    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM('{"next": "astrology"}'))
+    out = MA.supervisor_node(MA.AgentState(request="帮我算命"))
+    assert out["next"] == "chat", f"非法路由未被拦: {out}"
+    assert out["next"] in MA._SUPERVISOR_ROUTES
+
+
+def test_memory_postprocess_skips_on_unparseable(monkeypatch):
+    """记忆决策解析不出来 → skip。
+
+    **保守方向不能反过来**：写错（把寒暄/时效内容存进长期记忆）比漏写难发现得多，
+    漏写至少还能在日志里看见（这正是本次新加的 [memory] 决策不沉淀 日志）。
     """
-    import starforge.tools.memory_tools as MT
-    seen = {}
-    monkeypatch.setattr(MT, "save_research",
-                        lambda topic, content, **kw: seen.update(topic=topic, **kw))
-    MT.memory_save.invoke({"content": "正文", "topic": "黑洞",
-                           "sources": ["https://a.com/x"]})
-    assert seen.get("sources") == ["https://a.com/x"], f"sources 没传下去: {seen}"
+    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("我不确定该不该存。"))
+    out = MA.memory_postprocess_node(MA.AgentState(request="今晚天气怎么样"))
+    assert out["save_type"] == "skip", f"未兜底: {out}"
+    assert MA.route_after_memory_postprocess(
+        MA.AgentState(save_type=out["save_type"])) == "__end__"
+
+
+def test_llm_working_memory_raises_so_caller_falls_back(monkeypatch):
+    """工作记忆解析不出来 → 抛 ValueError，由 _working_memory_worker 转规则更新。
+
+    这里**不能**自己吞掉返回空 dict：空 summary 会被当成"这轮没有可记的"存进去，
+    把已有的工作记忆清空。抛出去才能走到 _rule_working_memory。
+    """
+    import pytest
+    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("没有 JSON。"))
+    with pytest.raises(ValueError):
+        MA._llm_working_memory({"summary": "之前", "open_topics": []}, "问", "答")
+
+
+# ── 缺陷 2（已随模块删除）：memory_save 从不传 sources ─────────────────────
+# `starforge/tools/memory_tools.py` 是 mem0 时代的工具封装，**没有任何代码注册它**
+# （agents.py 只挂 nasa/observe/web 三组工具），只有本文件为它写了这条测试——
+# 一个测试养着一段够不着的生产代码。2026-09-12 一并删除。
+# 它守的那个回归（sources 没传下去）在**活路径**上另有测试：
+# see `tests/test_memory_persist.py::test_creator_worker_forwards_harvested_sources`。
 
 
 # ── 缺陷 4：旧 mem0 的 `limit=` 被 kwargs 吞掉 ─────────────────────────────

@@ -22,6 +22,8 @@ from pathlib import Path
 
 import yaml
 
+from starforge.textutil import bigram_overlap, extract_json
+
 logger = logging.getLogger("starforge.eval.memory")
 
 PROD_COLLECTION = "starforge_memory"
@@ -171,13 +173,8 @@ def write_fixture(fixture: MemFixture, uid: str, mock: bool = False) -> list[str
 
 
 # ── 中文近似匹配（无分词器） ───────────────────────────────────────────────
-
-def _bigrams(s: str) -> set[str]:
-    """字符 bigram 集合。中文没空格，用字符级 n-gram 做相似度——不需要 jieba。"""
-    s = re.sub(r"\s+", "", s)
-    if len(s) < 2:
-        return {s} if s else set()
-    return {s[i:i + 2] for i in range(len(s) - 1)}
+# bigram 与包含度**从 starforge.textutil 共用**，不在这里另写一份：
+# 这里算的是「判据」，extraction 那边算的是「被测对象」，两边各写一份会静默分叉。
 
 
 def _contains(hay: str, needle: str, min_overlap: float = 0.5) -> bool:
@@ -186,10 +183,7 @@ def _contains(hay: str, needle: str, min_overlap: float = 0.5) -> bool:
         return False
     if needle in hay:
         return True
-    a, b = _bigrams(needle), _bigrams(hay)
-    if not a:
-        return False
-    return len(a & b) / len(a) >= min_overlap
+    return bigram_overlap(needle, hay) >= min_overlap
 
 
 def _leak_rate(stored: list[str], terms: list[str]) -> float:
@@ -250,7 +244,6 @@ def _judge(rubric: str, material: str, stored: list[str]) -> dict | None:
     if not settings.judge_api_key:
         return None
     from openai import OpenAI
-    from starforge.eval.judgemodel import _extract_json
 
     body = "【原始材料】\n" + material + "\n\n【记忆条目】\n" + "\n".join(f"- {s}" for s in stored)
     try:
@@ -264,7 +257,7 @@ def _judge(rubric: str, material: str, stored: list[str]) -> dict | None:
             extra_body={"thinking": {"type": "disabled"}},
             response_format={"type": "json_object"},
         )
-        data = _extract_json((resp.choices[0].message.content or "").strip())
+        data = extract_json((resp.choices[0].message.content or "").strip())
         if isinstance(data, dict) and "score" in data:
             return {"score": max(0, min(10, int(data["score"]))),
                     "reason": str(data.get("reason", ""))[:120]}

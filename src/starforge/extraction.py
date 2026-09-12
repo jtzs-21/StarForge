@@ -18,11 +18,11 @@ cause you to miss secondary information"；而调用方传的 `prompt=` **只进
 配合 `save_research(..., infer=False)` 使用：走 mem0 的 verbatim 分支，
 那份不可控的提示词再也不会被调用。
 """
-import json
 import logging
 import re
 
 from starforge.config import settings
+from starforge.textutil import bigram_overlap, bigrams, extract_json
 
 logger = logging.getLogger("starforge")
 
@@ -160,14 +160,9 @@ def _looks_durable(text: str) -> bool:
     return not re.match(r"^(它|他|她|这个|那个|上述|该|此)", text)
 
 
-def _bigrams(s: str) -> set[str]:
-    s = re.sub(r"\s+", "", s)
-    return {s[i:i + 2] for i in range(len(s) - 1)} if len(s) >= 2 else ({s} if s else set())
-
-
 def _near_duplicate(a: str, b: str, threshold: float = 0.8) -> bool:
     """字符 bigram Jaccard。中文没空格，不依赖分词器。"""
-    x, y = _bigrams(a), _bigrams(b)
+    x, y = bigrams(a), bigrams(b)
     if not x or not y:
         return False
     return len(x & y) / len(x | y) >= threshold
@@ -180,16 +175,6 @@ _NORM_RE = re.compile(r"[\s，。；：、！？·…—–\-（）()\[\]【】�
 
 def _normalize(s: str) -> str:
     return _NORM_RE.sub("", s or "")
-
-
-def _containment(needle: str, hay: str) -> float:
-    """needle 的 bigram 有多大比例出现在 hay 里（包含度，不是 Jaccard）。
-
-    用包含度而非 Jaccard：这里 hay 是整段材料，比 needle 长得多，
-    Jaccard 会因为 hay 里的大量无关 bigram 而被稀释到极低。
-    """
-    a, b = _bigrams(needle), _bigrams(hay)
-    return len(a & b) / len(a) if a else 0.0
 
 
 def _grounded(quote: str, cleaned: str) -> bool:
@@ -211,7 +196,7 @@ def _grounded(quote: str, cleaned: str) -> bool:
     q, c = _normalize(quote), _normalize(cleaned)
     if q and q in c:
         return True
-    return _containment(q or quote, c or cleaned) >= 0.9
+    return bigram_overlap(q or quote, c or cleaned) >= 0.9
 
 
 def _apply_budget(out: list[dict], source_chars: int) -> list[dict]:
@@ -268,7 +253,12 @@ def _llm_extract(cleaned: str) -> list[dict]:
     from langchain_deepseek import ChatDeepSeek
     import httpx
 
-    # 提取要确定性，temperature 压到 0（_build_llm 是 0.3，是给创作类节点用的）
+    # 提取要确定性，temperature 压到 0；`agents._build_llm` 是 0.3（给创作类节点用的）。
+    #
+    # **这份构造函数与 agents._build_llm 的重复是刻意保留的**，2026-09-12 盘点时确认：
+    # 合并要给 _build_llm 加 temperature 形参，让本模块 import starforge.agents ——
+    # 依赖方向就反了（agents 是搭 LangGraph 的上层，本模块是底层工具）。
+    # 换来的只是省 3 行参数，不划算。这是**唯一**一处刻意留着的重复。
     llm = ChatDeepSeek(
         model=settings.deepseek_model,
         api_key=settings.deepseek_api_key,
@@ -276,12 +266,9 @@ def _llm_extract(cleaned: str) -> list[dict]:
         http_client=httpx.Client(trust_env=False),
     )
     resp = llm.invoke(_EXTRACT_PROMPT.format(max_items=MAX_ITEMS, content=cleaned[:6000]))
-    text = (resp.content or "").strip()
-    if text.startswith("```"):
-        text = text.split("```", 2)[1]
-        if text.startswith("json"):
-            text = text[4:]
-    data = json.loads(text.strip())
+    # 用共用的健壮解析：原先这里内联了一份"只剥围栏"的朴素实现，
+    # 模型在 JSON 后多写一句解释就会 JSONDecodeError → 整轮降级到规则兜底。
+    data = extract_json(resp.content or "")
     items = data.get("items", []) if isinstance(data, dict) else []
     return items if isinstance(items, list) else []
 

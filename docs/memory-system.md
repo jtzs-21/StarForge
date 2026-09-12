@@ -286,9 +286,9 @@ FallbackProvider([
 ```
 src/starforge/
 ├── store.py           # Milvus 直连：建表/中文 analyzer/混合检索/CRUD（取代 mem0）
-├── extraction.py      # L1 提炼：规则前置 → 保守 LLM → quote 校验 → 上限 5
+├── extraction.py      # L1 提炼：规则前置 → 保守 LLM → quote 校验 → 上限 8
 ├── memory.py          # 记忆对外 API：save/search/list/delete + 画像 + 工作记忆 + 衰减
-├── memory_migrate.py  # 记忆库迁移：备份 → 重建（中文 analyzer）→ 原向量搬回
+├── textutil.py        # 生产与评测共用的文本工具（JSON 容错解析 / 字符 bigram）★
 ├── agents.py          # 工具 + 专家 Agent 创建
 ├── multiagent.py      # LangGraph 节点编排 + stream_answer
 ├── tools/

@@ -99,13 +99,3 @@ class FallbackProvider(SearchProvider):
             except Exception as exc:
                 errors.append(f"{type(p).__name__}: {exc}")
         raise RuntimeError("所有搜索 provider 均失败；" + "；".join(errors))
-
-
-class StubProvider(SearchProvider):
-    """测试用：返回固定结果，不联网。"""
-
-    def __init__(self, results: list[SearchResult]):
-        self._results = results
-
-    def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
-        return self._results[:max_results]

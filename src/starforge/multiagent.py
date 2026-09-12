@@ -1,4 +1,3 @@
-import json
 import logging
 import operator
 import re
@@ -58,7 +57,6 @@ from starforge.evidence import (
     assess as assess_evidence, tool_names_from_messages, tool_urls_from_messages,
 )
 from starforge.extraction import extract_memories, harvest_sources
-from starforge.tools.contract import is_failure
 from starforge.memory import (
     USER_ID,
     delete_research,
@@ -70,6 +68,8 @@ from starforge.memory import (
     save_working_memory,
     search_research,
 )
+from starforge.textutil import extract_json
+from starforge.tools.contract import is_failure
 
 
 class AgentState(BaseModel):
@@ -223,15 +223,6 @@ def begin_turn_node(state: AgentState) -> dict:
         "replan_instruction": "",
         # conversation 是跨轮历史（summarize 会压缩它），**不能**在这里清
     }
-
-
-def _extract_json(text: str) -> str:
-    text = text.strip()
-    if text.startswith("```"):
-        text = text.split("```", 2)[1]
-        if text.startswith("json"):
-            text = text[4:]
-    return text.strip()
 
 
 def derive_topic(answer: str, request: str = "") -> str:
@@ -491,8 +482,13 @@ def reviewer_node(state: AgentState) -> dict:
         '只输出 JSON：{"pass": true 或 false, "comment": "一句中文建议（≤50字）"}'
     )
     resp = llm.invoke(prompt)
-    data = json.loads(_extract_json(resp.content))
-    passed = data["pass"]
+    # 解析失败 → 按"通过"处理：解析不出来是**我们这边的故障**，
+    # 不该把它当成"回答有可补强之处"贴到用户回答末尾。失败要留痕。
+    data = extract_json(resp.content)
+    if data is None:
+        logger.warning("[review] %s 评审输出无法解析为 JSON，本次按通过处理", state.next or "?")
+        data = {}
+    passed = bool(data.get("pass", True))
     comment = str(data.get("comment", "")).strip()
     logger.info("[review] %s 判定 %s | %s", state.next or "?",
                 "通过" if passed else "未通过（仅建议，不重做）", comment[:80])
@@ -617,7 +613,13 @@ def memory_postprocess_node(state: AgentState) -> dict:
         "只输出 JSON"
     )
     resp = llm.invoke(prompt)
-    data = json.loads(_extract_json(resp.content))
+    data = extract_json(resp.content)
+    if data is None:
+        # 解析失败 → skip：**决策不明时保守不写**（写错比漏写难发现得多）。
+        # 但必须留痕 —— 原先 skip 这条路径**一行日志都不打**，2026-09-12 排查
+        # 「冥王星那条为什么没进记忆库」时，只能去 Redis 里挖 checkpoint 才看出来。
+        logger.warning("[memory] 决策输出无法解析为 JSON（%s），按 skip 保守处理", state.next)
+        data = {}
     # 证据门控：无外部依据的回答不许沉淀进长期记忆。断的是这个自我强化环——
     # 无来源落库 → 下次 semantic_score≥0.7 命中 → 走禁用搜索的记忆版 agent →
     # 又产出无来源内容 → 又落库。见 starforge.evidence。
@@ -629,8 +631,13 @@ def memory_postprocess_node(state: AgentState) -> dict:
     # topic 原先被丢弃（只返回 save_type/profiles），导致下游沉淀时只能现编一个主题，
     # 同一话题每次生成不同的 topic，按主题失效缓存/删除都会漏。
     topic = str(data.get("topic", "")).strip() or derive_topic(state.answer, state.request)
+    save_type = data.get("save_type", "skip")
+    if save_type == "skip":
+        # 记下"判了不存"以及**为什么**。这条日志以前不存在，是"记忆静默丢失"的盲区。
+        logger.info("[memory] 决策不沉淀（%s）：%s", state.next,
+                    str(data.get("reason") or "").strip() or "未给理由")
     return {
-        "save_type": data.get("save_type", "skip"),
+        "save_type": save_type,
         "topic": topic,
         "profiles": data.get("profiles", []),
     }
@@ -653,13 +660,22 @@ def _write_items(state: dict, topic: str, answer: str, items: list[dict]) -> int
     if not items:
         logger.info("[memory] 无可沉淀内容（主题「%s」），跳过写入", topic)
         return 0
-    save_research(
+    written = save_research(
         topic, [it["text"] for it in items],
         sources=harvest_sources(answer),
         user_id=state.get("user_id") or USER_ID,
     )
-    logger.info("[memory] 已沉淀 %d 条（主题「%s」）", len(items), topic)
-    return len(items)
+    # **打实数，不打 len(items)。** 原先这里打的是 `len(items)`，而 embedding 失败时
+    # save_research 会静默跳过那一块 —— 实测（2026-09-12 太阳耀斑）5 块全部因连接失败
+    # 未写入，日志却报「已沉淀 5 条」，数据库里 0 条。纯粹的谎报会让人排查时完全走错方向。
+    if written < len(items):
+        logger.warning("[memory] 沉淀不完整：拟写 %d 条、实写 %d 条（差额=%d 为 embedding 失败）",
+                       len(items), written, len(items) - written)
+    if written:
+        logger.info("[memory] 已沉淀 %d 条（主题「%s」）", written, topic)
+    else:
+        logger.warning("[memory] 一条都没沉淀（主题「%s」）—— 全部 embedding 失败", topic)
+    return written
 
 
 def _memory_creator_worker(state: dict) -> None:
@@ -743,7 +759,9 @@ def _llm_working_memory(prev: dict, request: str, answer: str) -> dict:
         f"{_WM_PROMPT}\n\n【已有工作记忆】\n{format_working_memory(prev) or '（空，这是第一次会话）'}"
         f"\n\n【本轮问答】\n用户：{request}\n助手：{(answer or '')[:1500]}"
     )
-    data = json.loads(_extract_json(llm.invoke(prompt).content))
+    # 解析失败给空 dict：下面的"既没摘要也没话题"判空会让它抛 ValueError，
+    # 调用方据此回落到 _rule_working_memory —— 正是原先想要的降级路径。
+    data = extract_json(llm.invoke(prompt).content) or {}
     summary = str(data.get("summary", "")).strip()[:_WM_SUMMARY_MAX]
     topics = [str(t).strip() for t in (data.get("open_topics") or []) if str(t).strip()]
     if not summary and not topics:
@@ -899,6 +917,19 @@ def load_memory_node(state: AgentState) -> dict:
 
 # ========== 总指挥 ==========
 
+# supervisor 的合法路由 → 目标节点。**唯一来源**：提示词里列举的值、
+# supervisor_node 的合法性校验、route_after_supervisor 的映射都读它这一份。
+_SUPERVISOR_ROUTES = {
+    "research": "researcher",
+    "teach": "science_teacher",
+    "person": "celebrity",
+    "observe": "observer",
+    "data": "data_researcher",
+    "chat": "chatbot",
+    "refuse": "refuse",
+}
+
+
 def supervisor_node(state: AgentState) -> dict:
     llm = _build_llm()
     prompt = (
@@ -937,20 +968,19 @@ def supervisor_node(state: AgentState) -> dict:
         '{"next": "person"} 或 {"next": "observe"} 或 {"next": "data"} 或 {"next": "chat"}'
     )
     resp = llm.invoke(prompt)
-    data = json.loads(_extract_json(resp.content))
-    return {"next": data["next"], "conversation": [f"用户：{state.request}"]}
+    # 解析失败/无 next 字段 → "chat"：图上 route_after_supervisor 本来就把未知值
+    # 回落到 chatbot，这里提前给出同一个值，避免 KeyError 让整轮问答中断。
+    data = extract_json(resp.content) or {}
+    next_route = str(data.get("next") or "").strip() or "chat"
+    if next_route not in _SUPERVISOR_ROUTES:
+        logger.warning("[supervisor] 输出非法路由 %r，回落 chat", next_route)
+        next_route = "chat"
+    return {"next": next_route, "conversation": [f"用户：{state.request}"]}
 
 
 def route_after_supervisor(state: AgentState) -> str:
-    return {
-        "research": "researcher",
-        "teach": "science_teacher",
-        "person": "celebrity",
-        "observe": "observer",
-        "data": "data_researcher",
-        "chat": "chatbot",
-        "refuse": "refuse",
-    }.get(state.next, "chatbot")  # default 回落 chatbot：supervisor 输出异常时不中断图
+    # default 回落 chatbot：supervisor 输出异常时不中断图
+    return _SUPERVISOR_ROUTES.get(state.next, "chatbot")
 
 
 #path 是 LangGraph 在流式输出时，给每条消息贴的一个“地址标签”，告诉你这条消息是哪一层、哪个节点发出来的。
@@ -1096,8 +1126,6 @@ _TOOL_LABEL = {
     "nasa_apod": "NASA 每日天文图",
     "nasa_neo": "NASA 近地天体",
 }
-# 结果摘要的长度上限：它是给用户扫一眼的进度行，不是日志。
-_TOOL_SUMMARY_MAX = 40
 
 
 def _tool_summary(name: str, content: str, ok: bool) -> str:

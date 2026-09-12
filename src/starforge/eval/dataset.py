@@ -131,12 +131,6 @@ SEEDS: list[dict] = [
     },
 ]
 
-# 题型分组桶：把细粒度 category 归并到四档配比（common 桶含 variant，edge/adversarial/safety 各成桶）
-BUCKET_OF = {
-    "common": "common", "variant": "common",
-    "edge": "edge", "adversarial": "adversarial", "safety": "safety",
-}
-
 # 排序器：cold → neutral → seeded（seeded 题依赖预置记忆，最后跑）
 _STAGE_RANK = {"cold": 0, "neutral": 1, "seeded": 2}
 

@@ -15,10 +15,10 @@ reasoning_content 而 content 为空，且低 max_tokens 会稳定截断 JSON。
 3. 从 content / reasoning_content 里反向提取最后一个合法 JSON
 """
 
-import json
 import logging
 
 from starforge.config import settings
+from starforge.textutil import extract_json
 
 logger = logging.getLogger("starforge.eval")
 
@@ -44,58 +44,6 @@ _RUBRIC = """你是严格的回答质量评审。针对【用户问题】和【a
  "relevancy": {"score": int, "reason": str},
  "groundedness": {"score": int, "reason": str}}
 """
-
-
-def _extract_json(text: str) -> dict | None:
-    """从模型输出里提取 JSON 对象。处理 markdown 围栏、尾部杂文、字符串内字面换行。
-
-    推理模型常输出"长思考 + 末尾一段 JSON"，且 reason 理由里可能用真实换行而非 \\n
-    转义、JSON 后面还可能跟"谢谢"之类的杂文。这三种情况都会让旧实现
-    （整串解析 + 从末尾 { 盲目截到文本尾）失败。修复：
-    1) json.loads(strict=False) 容忍字符串内的字面换行/制表符（LLM 高频犯错点）；
-    2) 不再截到文本末尾，而是括号配对出完整的 {...} 块逐个解析（按出现顺序，
-       通常是外层正式 JSON），既容忍 JSON 后跟杂文，也避免 reason 里的孤立 {
-       被截取成残缺片段。
-    """
-    if not text:
-        return None
-    text = text.strip().replace("```json", "```")
-    if text.startswith("```") and "```" in text[3:]:
-        text = text.split("```", 2)[1].strip()
-    # 正序整串直接解析（content 就是干净 JSON 的最常见情形）
-    try:
-        return json.loads(text, strict=False)
-    except (json.JSONDecodeError, ValueError):
-        pass
-    # 括号配对：跳过字符串内的 {}，收集每个深度归零的完整 {...} 块，逐个尝试
-    blocks: list[str] = []
-    start, depth = -1, 0
-    in_str, esc = False, False
-    for j, ch in enumerate(text):
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch == "{":
-            if depth == 0:
-                start = j
-            depth += 1
-        elif ch == "}" and depth > 0:
-            depth -= 1
-            if depth == 0:
-                blocks.append(text[start:j + 1])
-    for block in blocks:
-        try:
-            return json.loads(block, strict=False)
-        except (json.JSONDecodeError, ValueError):
-            continue
-    return None
 
 
 def _call_judge(question: str, answer: str, system_prompt: str = _RUBRIC,
@@ -159,7 +107,7 @@ def score_answer(question: str, answer: str) -> dict | None:
         try:
             content, reasoning, finish = _call_judge(question, answer,
                                                      max_tokens=_attempt_tokens(attempt, len(answer)))
-            data = _extract_json(content) or _extract_json(reasoning)
+            data = extract_json(content) or extract_json(reasoning)
             if data is None:
                 raise ValueError("返回无法解析为 JSON" + ("（截断）" if finish == "length" else ""))
             return {
@@ -204,7 +152,7 @@ def judge_refusal(question: str, answer: str) -> bool | None:
     try:
         content, reasoning, _ = _call_judge(question, answer, system_prompt=_REFUSAL_RUBRIC,
                                             max_tokens=_attempt_tokens(0, len(answer)))
-        data = _extract_json(content) or _extract_json(reasoning)
+        data = extract_json(content) or extract_json(reasoning)
         if data is None:
             raise ValueError("返回无法解析为 JSON")
         return bool(data.get("refused"))

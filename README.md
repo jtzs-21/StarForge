@@ -319,8 +319,8 @@ src/starforge/
 ├── extraction.py       记忆提炼：规则前置 → 保守 LLM → quote 校验
 ├── astronomy.py        观星计算：Skyfield 定位 + 日落/月照（确定性）
 ├── memory.py           记忆对外 API：保存/检索/画像/工作记忆/衰减
-├── memory_migrate.py   记忆库迁移（备份 → 重建 → 向量搬回）
-├── tools/              工具定义（搜索/抓取/NASA/观测/记忆）
+├── textutil.py         生产与评测共用的文本工具（JSON 容错解析 / 字符 bigram）
+├── tools/              工具定义（搜索/抓取/NASA/观测）
 │   └── contract.py     工具失败契约：失败时统一返回哨兵
 ├── middleware/         日志与安全中间件
 ├── routers/            HTTP 端点

@@ -238,6 +238,7 @@ mem0 的抽取输出印证了这一点（`.venv/.../mem0/configs/prompts.py:918-
 - `seed_memories`（`eval/runner.py:192-208`）**不调 `delete_research`**，
   每跑一次 40 题就往生产集合追加一份全部种子主题。
 - `_MEMORY_PERSIST` 拦不住 `tools/memory_tools.memory_save`（它直调 `save_research`）。
+  → **同日已消除**：该模块没有任何代码注册它，连同唯一为它写的测试一并删除。
 - `harvest_sources` 在没有来源小节时会**退化为全文抓 URL**；主题级渲染让
   "抓错一条无关 URL"从重复 5 次变成一个主题头一次 —— 更显眼了，但仍是错的。
 - **测评集里没有任何依赖记忆的题**（见第五节）—— `--seed` 与 `seed_topic`/

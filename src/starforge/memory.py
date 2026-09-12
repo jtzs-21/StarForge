@@ -73,8 +73,12 @@ def _ensure_collection(client) -> None:
 # ============================================================
 
 def save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
-                  user_id: str = USER_ID) -> None:
-    """存研究结论（L2 场景块）。
+                  user_id: str = USER_ID) -> int:
+    """存研究结论（L2 场景块）。**返回实际写入条数。**
+
+    为什么必须返回条数：embedding 失败时这里只记 warning 后跳过该块，**调用方无从得知
+    丢了几条**。实测（2026-09-12 太阳耀斑那次）5 块全部因连接失败未写入，而调用方
+    照打「已沉淀 5 条」—— 日志在骗人，数据库里 0 条。返回实数是让调用方能说实话。
 
     content 为长字符串时先切分，每块一条记忆（RAG 定位更准）。
 
@@ -130,6 +134,7 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
             logger.warning("主题来源写入失败（记忆已存，仅来源缺失）: %s", exc)
 
     invalidate_qa_for_topic(topic)  # 数据更新：失效依赖该主题的 qa 缓存，避免命中旧记忆
+    return len(rows)
 
 
 # 时间衰减配置
@@ -231,7 +236,7 @@ def search_research(
         age = _age_days(meta.get("created_at"))
         if age > DECAY_DAYS and not include_old:  # 软删除：旧记忆默认不返回
             continue
-        decay = 0.98 ** (age - DECAY_DAYS) if age > DECAY_DAYS else 1.0
+        decay = (1 - DECAY_RATE) ** (age - DECAY_DAYS) if age > DECAY_DAYS else 1.0
         out.append({
             "entity": {
                 "topic": meta.get("topic", ""),

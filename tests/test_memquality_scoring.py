@@ -12,9 +12,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from starforge.eval.memquality import (  # noqa: E402
-    WEIGHTS_V1, MemFixture, _bigrams, _contains, _cjk_ratio, _leak_rate,
+    WEIGHTS_V1, MemFixture, _contains, _cjk_ratio, _leak_rate,
     aggregate, language_drift, load_fixtures, score,
 )
+from starforge.textutil import bigrams  # noqa: E402
 
 
 def _fx(**kw):
@@ -26,10 +27,13 @@ def _fx(**kw):
 # ── 中文近似匹配 ───────────────────────────────────────────────────────────
 
 def test_bigrams_are_char_level_not_word_level():
-    """没有分词器时用字符 bigram —— 中文没空格，按词切会全军覆没。"""
-    assert _bigrams("木星") == {"木星"}
-    assert _bigrams("木星大红斑") == {"木星", "星大", "大红", "红斑"}
-    assert _bigrams("") == set()
+    """没有分词器时用字符 bigram —— 中文没空格，按词切会全军覆没。
+
+    实现已上移到 `starforge.textutil`（评分器与生产侧共用一份），此处测的是那一份。
+    """
+    assert bigrams("木星") == {"木星"}
+    assert bigrams("木星大红斑") == {"木星", "星大", "大红", "红斑"}
+    assert bigrams("") == set()
 
 
 def test_contains_exact_substring():

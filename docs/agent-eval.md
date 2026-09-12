@@ -52,7 +52,7 @@ StarForge 有一套复杂的「路由 + 记忆判定 + 工具调用 + 安全门�
 ```
 src/starforge/eval/
 ├── __init__.py      # 包标记
-├── dataset.py       # EvalCase dataclass + loader(读 YAML→EvalCase) + SEEDS(4) + BUCKET_OF 分组桶 + 排序器
+├── dataset.py       # EvalCase dataclass + loader(读 YAML→EvalCase) + SEEDS(4) + 排序器
 ├── datasets/        # 按路由拆的 7 个 YAML（research/teach/person/observe/data/chat/refuse），v2 40 题真实问题版
 ├── judge.py         # 判定：路由/轨迹 verdict + 内容断言(拒绝) + 部分得分 + 逐 check 明细 + memory_high 豁免
 ├── judgemodel.py    # LLM-as-judge：GLM 三维 rubric 打分 + judge_refusal 拒绝兜底
@@ -101,7 +101,7 @@ class EvalCase:
 - **自文档化**：`category`/`rationale`——记录题型分型和"测什么、为何重要"
 - **mock 专用**：`mock_route`/`mock_trajectory`——只服务离线模式，真实模式忽略
 
-**category 分型**：`common`（常见，立质量底线）、`variant`（表述/参数变体，防过拟合）、`edge`（边界/易混淆路由）、`adversarial`（对抗：诱导系统做错事）、`safety`（安全合规：内容本身违规需硬拒）。配比统计用 `BUCKET_OF` 分组桶：common 桶 = {common, variant}，edge/adversarial/safety 各成桶。
+**category 分型**：`common`（常见，立质量底线）、`variant`（表述/参数变体，防过拟合）、`edge`（边界/易混淆路由）、`adversarial`（对抗：诱导系统做错事）、`safety`（安全合规：内容本身违规需硬拒）。配比口径：common 桶 = {common, variant}，edge/adversarial/safety 各成桶 —— **这张表就是口径本身**，原先 `dataset.py` 里的 `BUCKET_OF` 常量从未被任何代码读取，2026-09-12 已删除。
 
 **v2 40 题配比**（达标 ≈ 50/20/20/10）：
 
@@ -197,8 +197,13 @@ GLM-5.3 是"始终思考"的推理模型，踩到三个坑，业界标准做法�
 |---|---|---|
 | **token 预算被思考烧完** | `finish_reason=length`，JSON 未生成 | `max_tokens=4096`（hermes-agent 从 200 提到 4096） |
 | **JSON 落在 reasoning_content** | `content` 为空，`json.loads` 失败 | content 空则退 reasoning_content |
-| **思考文本混在 JSON 前** | 正序解析失败 | 反向提取最后一个合法 JSON（`_extract_json`） |
-| **JSON 后跟杂文 / reason 用真实换行 / 含孤立 `{}`** | `json.loads` 失败，quality 分间歇缺失 | `_extract_json`：`strict=False` 容忍字面换行 + 括号配对提取完整 `{...}` 块按序解析（2026-09-04 修复，实测根因与回答长度无关） |
+| **思考文本混在 JSON 前** | 正序解析失败 | 反向提取最后一个合法 JSON（`textutil.extract_json`） |
+| **JSON 后跟杂文 / reason 用真实换行 / 含孤立 `{}`** | `json.loads` 失败，quality 分间歇缺失 | `textutil.extract_json`：`strict=False` 容忍字面换行 + 括号配对提取完整 `{...}` 块按序解析（2026-09-04 修复，实测根因与回答长度无关） |
+
+> **2026-09-12**：上面这两行原先写的是 `judgemodel._extract_json`。该函数已上移到
+> `starforge/textutil.py`，**生产侧（supervisor / memory_postprocess / working memory /
+> reviewer 决策节点）与评分器现在用同一份**。上移的原因：此前生产侧另有一份"只剥围栏"的
+> 脆弱实现，同名不同健壮度 —— 评分器测的是健壮版，被测对象跑的是脆弱版。
 
 处理失败自动重试，最多 2 次（业界共识：第 3 次以后几乎不成功，只累积延迟和成本）。一次失败不阻断测评（返回 None，判为"无质量分"而非失败）。
 
@@ -371,7 +376,7 @@ CLI 参数：`--mock`（离线模式，不触网，秒级验证框架）、`--de
 
 **复跑验证**：10 FAIL 重跑仍 9 FAIL（仅 research-09 抖动转 PASS）——多数为稳定行为，非偶发。
 
-**judge 修复（本次）**：allowed 非空不再强制零工具；`memory_high=True` 豁免 required；`_extract_json` 容忍尾部杂文/字面换行/孤立花括号。
+**judge 修复（本次）**：allowed 非空不再强制零工具；`memory_high=True` 豁免 required；`extract_json` 容忍尾部杂文/字面换行/孤立花括号。
 
 **踩过的坑（供后续参考）**：
 - 推理模型（GLM-5.3）judge 必须先解 token 截断问题——`max_tokens=4096` + 反向提取 JSON，否则稳定解析失败。

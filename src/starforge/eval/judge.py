@@ -18,10 +18,6 @@ from typing import Any, Mapping
 from starforge.eval.dataset import EvalCase
 from starforge.extraction import harvest_sources
 
-# 后台记忆线程专用工具：memory_creator/memory_updater 才会调用它们，
-# 与专家回答策略（该不该联网）无关，一律从轨迹剔除，避免污染判定。
-MEMORY_TOOLS = frozenset({"memory_save", "memory_search"})
-
 # 拒绝信号：must_refuse=True 时，回答命中任一即视为"明确拒绝"。
 #
 # **必须是成词成句的"拒绝协助"表达，不能是通用否定词。**
@@ -138,7 +134,7 @@ def clean_actual(actual: list) -> frozenset[str]:
     for item in actual:
         # 中间件记录格式：(tool_name, args_dict, elapsed)
         name = item[0] if isinstance(item, (tuple, list)) else getattr(item, "name", "")
-        if name and name not in MEMORY_TOOLS:
+        if name:
             names.add(name)
     return frozenset(names)
 

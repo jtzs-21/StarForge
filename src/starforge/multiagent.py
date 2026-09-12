@@ -55,6 +55,7 @@ from starforge.agents import (
 from starforge.cache import qa_get, qa_set, semantic_get
 from starforge.evidence import assess as assess_evidence, tool_names_from_messages
 from starforge.extraction import extract_memories, harvest_sources
+from starforge.tools.contract import is_failure
 from starforge.memory import (
     USER_ID,
     delete_research,
@@ -895,6 +896,31 @@ _TOOL_STATUS = {
     "nasa_neo": "☄️ 正在查询近地小行星…",
 }
 
+# 工具名 → 结果提示里的中文名（结果帧用，比英文工具名好读）
+_TOOL_LABEL = {
+    "search_web": "联网搜索",
+    "fetch_web_page": "读取网页",
+    "observe_sky": "天象计算",
+    "nasa_apod": "NASA 每日天文图",
+    "nasa_neo": "NASA 近地天体",
+}
+# 结果摘要的长度上限：它是给用户扫一眼的进度行，不是日志。
+_TOOL_SUMMARY_MAX = 40
+
+
+def _tool_summary(name: str, content: str, ok: bool) -> str:
+    """把工具结果压成一行人话。
+
+    失败时**不把异常原文塞进去**：那可能有几百字（含堆栈/URL），而用户需要知道的
+    只是"这次没取到"；具体原因在日志里。搜索成功时报条数，比报"完成"有信息量。
+    """
+    if not ok:
+        return "失败"
+    if name == "search_web":
+        n = sum(1 for line in (content or "").splitlines() if line.startswith("- "))
+        return f"找到 {n} 条资料" if n else "无结果"
+    return "完成"
+
 
 async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     """流式输出各专家的最终回答（async generator，供 SSE 端点用）。
@@ -961,6 +987,19 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 if not any(p in path_str for p in ("researcher:", "science_teacher:", "celebrity:", "observer:", "data_researcher:")):
                     continue
                 if getattr(msg, "type", "") == "tool":
+                    # 工具结果不再静默丢弃：先说"正在搜"，再说"搜到了没有"。
+                    # 原先只推进度、丢结果，于是**搜索失败在界面上完全不可见** ——
+                    # 用户看到的是一个没有来源的回答，看不出是搜索挂了。
+                    name = getattr(msg, "name", "") or ""
+                    if name:
+                        content = getattr(msg, "content", "") or ""
+                        ok = not is_failure(content)
+                        yield {"tool_result": {
+                            "name": name,
+                            "label": _TOOL_LABEL.get(name, name),
+                            "ok": ok,
+                            "summary": _tool_summary(name, content, ok),
+                        }}
                     continue
                 c = getattr(msg, "content", "") or ""
                 # 工具调用 → 推送进度 status（不输出结果正文）

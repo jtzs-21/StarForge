@@ -21,13 +21,24 @@ export interface Session {
  * - delta：回答正文，逐帧累加。
  * - notice：**附在回答末尾的说明**（如"本轮未取得外部来源"）。必须保留 ——
  *   它描述的是这条回答本身的性质，正文流完之后才产生，用 status 会被前端静默丢掉。
+ * - tool_result：某个工具**跑完之后**的结果（成功/失败 + 一行摘要）。与 status 分开，
+ *   是因为"正在搜"和"搜到了没有"是两件事：原先只有前者，搜索失败在界面上完全不可见，
+ *   用户只看到一个没有来源的回答，看不出是搜索挂了。与 status 一样是临时进度，不持久化。
  * - error：异常，追加到正文末尾。
  */
 export interface StreamFrame {
   status?: string
   delta?: string
   notice?: string
+  tool_result?: ToolResult
   error?: string
+}
+
+export interface ToolResult {
+  name: string
+  label: string
+  ok: boolean
+  summary: string
 }
 
 // ── /api/memory/* 的返回 ──────────────────────────────────────────────────

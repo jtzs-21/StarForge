@@ -1,6 +1,6 @@
 import { computed, reactive } from 'vue'
 import { askStream, deleteThread } from './api'
-import type { Session } from './types'
+import type { Session, ToolResult } from './types'
 
 const LS_KEY = 'starforge_sessions'
 const THREAD_KEY = 'starforge_thread'
@@ -30,6 +30,12 @@ export const state = reactive({
   hasContent: false,
   /** 正文到达前的进度提示 */
   status: '',
+  /**
+   * 本轮已跑完的工具结果（临时进度，不持久化）。
+   * 用列表而不是复用一行 status：一次回答可能搜好几轮，只显示最后一条会丢掉
+   * "三次抓取里挂了两次"这个信息 —— 而搜索失败在界面上可见，正是它存在的理由。
+   */
+  toolLines: [] as ToolResult[],
 })
 
 let abortC: AbortController | null = null
@@ -124,6 +130,7 @@ export async function ask(text: string, appendUser = true): Promise<void> {
   state.stopped = false
   state.hasContent = false
   state.status = '正在分析你的问题…'
+  state.toolLines = []
 
   // 先占位再更新：占位消息也要经 reactive 代理读写，
   // 直接改本地原始对象不会触发视图更新（reactive 是 Proxy，不追踪原对象）。
@@ -140,6 +147,9 @@ export async function ask(text: string, appendUser = true): Promise<void> {
         // notice 附在正文末尾并随之持久化（它描述的是这条回答本身，不是进度）
         state.hasContent = true
         s.messages[idx].content += '\n\n> ⚠️ ' + f.notice
+      } else if (f.tool_result) {
+        state.status = ''      // 有具体结果了，把上位那句"正在搜…"撤掉
+        state.toolLines.push(f.tool_result)
       } else if (f.status && !state.hasContent) {
         // 只在尚无正文时展示：status 说的是"还在等什么"，等到正文出现它就没意义了
         state.status = f.status

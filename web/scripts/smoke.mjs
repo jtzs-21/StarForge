@@ -37,6 +37,17 @@ async function text(page, sel) {
   return page.$eval(sel, el => el.textContent?.trim() ?? '').catch(() => null)
 }
 
+/**
+ * 等待条件成立；超时返回 false 而不是抛异常。
+ *
+ * 这些等待本身就是在断言"某个东西出现了"。让它抛异常的话，一旦断言不成立
+ * 就会以堆栈崩溃收场、后续检查全部跑不到，看不出到底哪条不对
+ * （我用突变验证测试有效性时踩到过：禁用 notice 分支后整个脚本崩在 waitForFunction）。
+ */
+async function waitOrFalse(page, fn, timeout = 10000) {
+  return page.waitForFunction(fn, { timeout }).then(() => true).catch(() => false)
+}
+
 async function main() {
   if (!BROWSER) {
     console.error('找不到 Edge/Chrome，跳过冒烟测试')
@@ -118,29 +129,60 @@ async function main() {
     //
     // 这里验的是一条真实存在过的缺陷：`notice` 帧（附在回答末尾的说明）如果
     // 走 status 通道，会被 store 的 `!hasContent` 判断静默丢掉，用户永远看不到。
-    await page.setRequestInterception(true)
-    page.on('request', req => {
-      if (!req.url().includes('/api/ask/stream')) return req.continue()
+    // 换成"包装 window.fetch，返回一个**逐帧带延迟**的流"。
+    // 工具结果行只在流式过程中可见（正文一到就随思考态隐藏），一次性吐完的响应体
+    // 没法在流中观察，测不到这个瞬时状态。premise 不变：不发真请求、不烧模型额度。
+    await page.evaluate(() => {
+      const orig = window.fetch.bind(window)
+      const enc = new TextEncoder()
+      // SSE 帧以空行分隔。用字符码而不是 '\n\n'：这个脚本是作为字符串嵌进
+      // page.evaluate 的，转义层数多，字面量容易在传递过程中被提前解释成真换行。
+      const SEP = String.fromCharCode(10, 10)
       const frames = [
         { status: '正在分析你的问题…' },
         { status: '🔍 正在联网搜索…' },
+        { tool_result: { name: 'search_web', label: '联网搜索', ok: true, summary: '找到 2 条资料' } },
+        { tool_result: { name: 'fetch_web_page', label: '读取网页', ok: false, summary: '失败' } },
         { delta: '木星大红斑' },
         { delta: '是一个反气旋风暴。' },
         { notice: '本轮回答未取得外部来源，已跳过记忆沉淀' },
       ]
-      req.respond({
-        status: 200,
-        contentType: 'text/event-stream',
-        body: frames.map(f => 'data: ' + JSON.stringify(f) + '\n\n').join(''),
-      })
+      window.fetch = (url, init) => {
+        if (!String(url).includes('/api/ask/stream')) return orig(url, init)
+        const body = new ReadableStream({
+          async start(c) {
+            for (const f of frames) {
+              c.enqueue(enc.encode('data: ' + JSON.stringify(f) + SEP))
+              await new Promise(r => setTimeout(r, 200))
+            }
+            c.close()
+          },
+        })
+        return Promise.resolve(new Response(body, {
+          status: 200, headers: { 'Content-Type': 'text/event-stream' },
+        }))
+      }
     })
 
     await page.type('.composer-input', '木星大红斑')
     await page.click('.send-btn')
-    await page.waitForFunction(
-      () => document.querySelector('.assistant .bubble')?.textContent?.includes('反气旋'),
-      { timeout: 10000 },
-    )
+
+    // 流进行中：工具结果逐条列出，失败那条要有独立标记（这正是它存在的理由）
+    // 等**两条都到齐**再断言 —— 只等第一条会在第二条到达前就采样，测出假失败
+    const bothLines = await waitOrFalse(
+      page, () => document.querySelectorAll('.chat-tool-lines li').length >= 2)
+    check('工具结果行出现', bothLines, '工具结果没渲染出来')
+    const toolText = await text(page, '.chat-tool-lines')
+    check('工具结果逐条显示', toolText?.includes('找到 2 条资料') === true, toolText?.replace(/\s+/g, ' '))
+    check('失败的工具仍然显示（不静默）', toolText?.includes('读取网页') === true,
+          '失败的那条没显示出来')
+    check('失败项有独立标记',
+          (await page.$$eval('.chat-tool-lines li.failed', els => els.length)) === 1)
+    await page.screenshot({ path: resolve(SHOT_DIR, '05-tool-lines.png') })
+
+    // 等流**走完**（notice 是最后一帧）再读，否则会在正文刚到、notice 未到时采样
+    await waitOrFalse(page, () =>
+      document.querySelector('.assistant .bubble')?.textContent?.includes('未取得外部来源'))
     const reply = await text(page, '.assistant .bubble')
     check('流式正文已渲染', reply?.includes('木星大红斑是一个反气旋风暴。') === true, reply?.slice(0, 40))
     check('notice 帧渲染在正文后', reply?.includes('本轮回答未取得外部来源') === true,
@@ -148,13 +190,15 @@ async function main() {
     check('notice 排在正文之后',
           (reply?.indexOf('反气旋') ?? -1) < (reply?.indexOf('未取得外部来源') ?? -1))
 
-    // 刷新后仍在：notice 要随消息一起持久化，不能只活在流式过程中
+    // 刷新后仍在：notice 要随消息一起持久化，不能只活在流式过程中。
+    // 先等流真正收尾：persist() 在 send() 的 finally 里跑，而 notice 到达时
+    // ReadableStream 可能还没 close —— 立刻 reload 会读到未落盘的消息。
+    await new Promise(r => setTimeout(r, 800))
     await page.reload({ waitUntil: 'networkidle0' })
     const after = await page.$eval('.assistant .bubble', el => el.textContent ?? '').catch(() => '')
     check('notice 刷新后仍保留', after.includes('未取得外部来源'))
-    await page.screenshot({ path: resolve(SHOT_DIR, '05-notice.png') })
+    await page.screenshot({ path: resolve(SHOT_DIR, '06-notice.png') })
 
-    await page.setRequestInterception(false)
     check('无 JS 运行时报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
 
     // ── 窄屏 ──

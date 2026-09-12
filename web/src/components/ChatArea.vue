@@ -69,8 +69,17 @@ watch(messages, async () => {
             </svg>
           </div>
           <div class="chat-thinking-bubble">
-            <span class="chat-thinking-dots"><span /><span /><span /></span>
-            <span class="chat-thinking-text">{{ state.status || '正在思考…' }}</span>
+            <div class="chat-thinking-head">
+              <span class="chat-thinking-dots"><span /><span /><span /></span>
+              <span class="chat-thinking-text">{{ state.status || '正在思考…' }}</span>
+            </div>
+            <!-- 工具结果逐条列出：只显示最后一条会丢掉「三次抓取挂了两次」这个信息，
+                 而搜索失败可见正是它存在的理由 -->
+            <ul v-if="state.toolLines.length" class="chat-tool-lines">
+              <li v-for="(t, i) in state.toolLines" :key="i" :class="{ failed: !t.ok }">
+                {{ t.ok ? '✓' : '✗' }} {{ t.label }} · {{ t.summary }}
+              </li>
+            </ul>
           </div>
         </div>
       </template>
@@ -148,12 +157,19 @@ watch(messages, async () => {
   box-shadow: 0 2px 8px var(--color-accent-glow);
 }
 .chat-thinking-bubble {
-  display: flex; align-items: center; gap: 12px;
+  display: flex; flex-direction: column; gap: 8px;
   background: var(--color-assistant-bubble);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg); border-bottom-left-radius: 4px;
   padding: 12px 18px; box-shadow: var(--shadow-sm);
 }
+.chat-thinking-head { display: flex; align-items: center; gap: 12px; }
+.chat-tool-lines {
+  list-style: none; margin: 0; padding: 0;
+  display: flex; flex-direction: column; gap: 3px;
+  font-size: 12px; color: var(--color-text-dim);
+}
+.chat-tool-lines .failed { color: var(--color-accent); }
 .chat-thinking-dots { display: flex; gap: 4px; }
 .chat-thinking-dots span {
   width: 6px; height: 6px; border-radius: 50%;

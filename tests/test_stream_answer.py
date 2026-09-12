@@ -190,3 +190,63 @@ def test_caveat_does_not_break_missing_state():
     """读不到图状态（异常）时不该冒出警告 —— 宁可不提示，不能误报。"""
     events = asyncio.run(_collect([_sub("正文")], final={}))
     assert not [ev for ev in events if ev.get("notice")]
+
+
+# ── 工具结果帧 ─────────────────────────────────────────────────────────────
+
+def _tool_event(name, content, node="researcher"):
+    m = _Msg(content=content, type="tool")
+    m.name = name
+    return ((f"{node}:run-1",), (m, {}))
+
+
+def test_tool_result_frame_reports_success():
+    """工具跑完要报结果 —— 原先只报"正在搜"，结果被整条丢弃，
+    于是搜索失败在界面上完全不可见。"""
+    events = asyncio.run(_collect([
+        _tool_event("search_web", "- 标题一: https://a\n摘要\n- 标题二: https://b\n摘要"),
+    ]))
+    results = [ev["tool_result"] for ev in events if ev.get("tool_result")]
+    assert results, f"没有 tool_result 帧: {events}"
+    r = results[0]
+    assert r["ok"] is True and r["label"] == "联网搜索"
+    assert r["summary"] == "找到 2 条资料", r["summary"]
+
+
+def test_tool_result_frame_reports_failure():
+    """失败的搜索必须报出来（且用 ok=False 让前端能区别着色）。"""
+    from starforge.tools.contract import tool_failure
+
+    events = asyncio.run(_collect([
+        _tool_event("search_web", tool_failure("搜索", "所有 provider 均失败")),
+    ]))
+    r = next(ev["tool_result"] for ev in events if ev.get("tool_result"))
+    assert r["ok"] is False, "失败的工具被报成了成功"
+    assert r["summary"] == "失败"
+
+
+def test_tool_result_failure_does_not_leak_exception_text():
+    """失败摘要不能把异常原文塞进去 —— 可能有几百字（堆栈/URL），
+    用户只需要知道"这次没取到"。"""
+    from starforge.tools.contract import tool_failure
+
+    long_exc = "Error: " + "很长的堆栈" * 40
+    events = asyncio.run(_collect([_tool_event("search_web", tool_failure("搜索", long_exc))]))
+    r = next(ev["tool_result"] for ev in events if ev.get("tool_result"))
+    assert len(r["summary"]) <= 40, f"摘要过长: {r['summary']}"
+
+
+def test_unknown_tool_still_reports_and_uses_raw_name():
+    """不在标签表里的工具也要报（回退用原工具名），不能静默丢弃。"""
+    events = asyncio.run(_collect([_tool_event("some_new_tool", "结果正文")]))
+    r = next(ev["tool_result"] for ev in events if ev.get("tool_result"))
+    assert r["label"] == "some_new_tool" and r["ok"] is True
+
+
+def test_tool_result_content_never_enters_the_answer():
+    """工具结果只进 tool_result 帧，绝不混进正文。"""
+    events = asyncio.run(_collect([
+        _tool_event("search_web", "- 标题: https://a\n搜索摘要正文"),
+        _sub("真正的回答"),
+    ]))
+    assert _text(events) == "真正的回答"

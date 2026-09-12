@@ -140,15 +140,12 @@ def test_load_memory_node_injects_working_memory(tmp_db, monkeypatch):
     assert "大红斑是否会消失" in out["memory_text"]
 
 
-def test_working_memory_not_injected_after_first_turn(tmp_db, monkeypatch):
-    """**只在会话第一轮注入**（2026-09-12 收紧）。
+def test_working_memory_injected_every_turn(tmp_db, monkeypatch):
+    """每轮都注入（照 giftia：`working_memory.py:7`"始终注入 system prompt"）。
 
-    第二轮起 thread checkpoint 里已经有 `summary + conversation`，`_history_text`
-    会把同一批内容注入专家提示词 —— 再叠一份工作记忆是重复，而且它是无条件注入，
-    每轮都注等于每轮多开一个污染面。
-
-    判据是 `not state.conversation`：conversation 跨轮累积、不在 begin_turn 里清，
-    所以"空"就等于"本会话第一次跑"。
+    阶段 10 曾经收紧成"只首轮"，理由是与 `_history_text` 的按会话摘要重复。
+    当天按 giftia 的做法撤回 —— 两者作用域不同（本会话 vs 跨会话），
+    这份测试锁住"每轮都注"，防止将来又有人以"重复"为由把它砍掉。
     """
     from starforge import multiagent as MA
     M.save_working_memory("用户在研究木星大红斑", ["大红斑是否会消失"], user_id="u1")
@@ -158,17 +155,15 @@ def test_working_memory_not_injected_after_first_turn(tmp_db, monkeypatch):
     monkeypatch.setattr(MA, "qa_set", lambda *a, **k: None)
     monkeypatch.setattr(MA, "semantic_get", lambda *a, **k: None)
 
-    # 首轮：conversation 为空 → 注入
     first = MA.load_memory_node(MA.AgentState(request="那它会消失吗", user_id="u1"))
     assert "跨会话工作记忆" in first["memory_text"]
 
-    # 第二轮：conversation 已有内容 → 不注入
     later = MA.load_memory_node(MA.AgentState(
         request="那它会消失吗", user_id="u1",
         conversation=["用户：那它会消失吗", "助手：会慢慢缩小。"],
     ))
-    assert "跨会话工作记忆" not in later["memory_text"], \
-        "非首轮仍注入了工作记忆（与 _history_text 重复，且每轮多一个污染面）"
+    assert "跨会话工作记忆" in later["memory_text"], \
+        "非首轮没注入工作记忆 —— 它按用户存、_history_text 按会话存，不能互相替代"
 
 
 def test_working_memory_does_not_pollute_hit_judgement(tmp_db, monkeypatch):

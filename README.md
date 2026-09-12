@@ -90,7 +90,7 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 
 | 层 | 存哪 | 取用方式 |
 |---|---|---|
-| 工作记忆 | SQLite `working_memory` | **只在新会话首轮注入**（补"换会话就断片"） |
+| 工作记忆 | SQLite `working_memory` | **每轮无条件注入**（补"换会话就断片"） |
 | 用户画像 | SQLite `user_profile` | 每轮注入 |
 | 长期记忆 | Milvus `starforge_memory` | 语义 + 中文 BM25 双路 RRF 融合检索 |
 | 主题来源 | SQLite `topic_sources` | 随主题详情显示一次 |

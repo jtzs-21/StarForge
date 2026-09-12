@@ -740,29 +740,22 @@ def load_memory_node(state: AgentState) -> dict:
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
 
-    # ⑤ 跨会话工作记忆：**只在本会话的第一轮注入**，不参与上面的任何判定。
-    #
-    # 为什么是第一轮：checkpoint 按 thread_id 存，而前端**每个会话换一个 thread_id**
-    # （web/src/store.ts 的 newSession），所以"新会话首轮"正是 checkpoint 为空、
-    # 上下文彻底断片的时刻 —— 工作记忆此时不可替代（会话 A 聊完木星，会话 B 问
-    # "那它会消失吗"，原句里没有"木星"，语义检索必然命不中）。
-    #
-    # 从第二轮起就别再注入了：`_history_text` 注入的**按会话** `summary + conversation`
-    # 已经覆盖了同一批内容，再注一遍是重复；而原先的无条件注入等于每轮都多开一个
-    # 污染面（2026-09-12 曾把一次测评失败误归因到它头上，真凶是 L3 语义缓存）。
-    #
-    # 判据是 `not state.conversation`：conversation 跨轮累积、不在 begin_turn 里清
-    # （见那个函数里的说明），所以"空"就等价于"这是本会话第一次跑"。
-    #
-    # **写入侧不受影响**：仍每轮在后台更新 —— 否则切会话时它记着的还是更早那一轮。
-    #
-    # 三条硬约束（未变）：
+    # ⑤ 跨会话工作记忆：**每轮无条件注入**，不参与上面的任何判定。三条硬约束：
     #   1. 不并入 memories —— old_memory/old_topic/memory_hits/high_score 都由 Milvus
     #      命中派生，混进去可能把 memory_high 抬成 True，让专家走无搜索 agent；
     #   2. 在 qa_set 之后注入 —— 否则工作记忆会被烤进 7 天 TTL 的 Redis 缓存，
     #      用户会一直看到上周的上下文；
     #   3. 绝不碰 memory_hits —— 会破坏测评的 expects_memory_high 断言。
-    if _WORKING_MEMORY and not state.conversation:
+    #
+    # 曾经收紧过一次（阶段 10，2026-09-12 当天）：判据改成 `not state.conversation`，
+    # 理由是第二轮起 `_history_text` 注入的按会话 summary+conversation 已覆盖同一批
+    # 内容。**当天又按 giftia 的做法撤回了** —— giftia 的 `working_memory.py:7` 写明
+    # "始终注入 system prompt"，`emotion_graph.py:446` 每轮调 `format_for_prompt`。
+    # 两份看似重复，但它们的作用域不同：_history_text 是**本会话**的，工作记忆是
+    # **跨会话**的；会话切换后 checkpoint 为空而工作记忆有内容，正是它存在的理由。
+    # 每轮都注的代价是 prompt 里多一段；不定期的代价是"这一轮模型又不记得用户了"，
+    # 后者更难发现。**别再以"重复"为由收紧它。**
+    if _WORKING_MEMORY:
         wm_text = format_working_memory(load_working_memory(state.user_id))
         if wm_text:
             memory_text = (memory_text + "\n\n" if memory_text else "") + wm_text

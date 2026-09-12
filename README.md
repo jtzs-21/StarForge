@@ -52,9 +52,11 @@ supervisor（安全门 + 路由到 7 类之一）
    ↓
 专家：research / teach / person / observe / data / chat / refuse
    ↓
+evidence_gate（本轮回答有没有外部依据？确定性判定，无 LLM）
+   ↓
 reviewer（研究/科普/人物经评审：只出建议，不打回）
    ↓
-memory_postprocess（判断 skip/new/update + 提取画像）
+memory_postprocess（判断 skip/new/update + 提取画像；无证据则强制 skip）
    ↓
 profile_updater（写画像 + 更新跨会话工作记忆）
    ↓
@@ -62,6 +64,21 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 ```
 
 `refuse` 直接到 END（拒绝内容不沉淀记忆）。
+
+**证据门控**（`src/starforge/evidence.py`）断开的是一个自我强化环：
+
+```
+一次没联网的回答 → 落库 → 下次同类问题高置信命中记忆 →
+走"禁用搜索"的记忆版 agent → 又产出无来源内容 → 又落库
+```
+
+一次失败会把这个系统永久锁进"这类问题不再联网"的模式。门控只做两件确定性的事：
+判定 `evidence_ok`，以及**证据不足时不许沉淀**。它不重跑生成——重跑要重新联网
+（20~30 秒，用户等待翻倍），且已流出的 token 收不回。"判定成败"与"事后重试"是两件事。
+
+判定依据是**成功的**工具调用（失败的调用没取到数据，不算依据；见 `tools/contract.py`）
+或报告里真实列出的来源。只对 research / observe / data 门控：teach / person 允许讲既有
+知识，追究外部来源会把正常行为判成失败。
 
 ### 记忆系统
 
@@ -76,6 +93,26 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 
 长期记忆的写入是**两段**：`extraction.py` 提炼出 ≤5 条（规则前置 → 保守 LLM → quote 支撑校验），
 `store.py` 逐字存原文进 Milvus。**不使用 Mem0**——原因见 [docs/memory-system.md](docs/memory-system.md) 第九节。
+写入还要过证据门控（见上），无外部依据的回答不进库。
+
+### 流式协议
+
+`/api/ask/stream` 推强类型帧，按**生命周期**分而不是措辞分
+（[web/src/types.ts](web/src/types.ts) 有各帧的说明）：
+
+| 帧 | 用途 | 生命周期 |
+|---|---|---|
+| `status` | 临时进度（"正在联网搜索…"） | 正文一到就隐藏 |
+| `delta` | 回答正文 | 逐帧累加 |
+| `tool_result` | 工具跑完的结果（成功/失败 + 一行摘要） | 临时进度，逐条列出 |
+| `notice` | **附在回答末尾的说明**（如"本轮未取得外部来源"） | 随回答持久化，刷新仍在 |
+| `error` | 异常 | 追加到正文末尾 |
+
+`status` 与 `notice` 必须分开：`status` 只在尚无正文时展示（它说的是"还在等什么"），
+而"本轮未取得外部来源"这类说明**总是发生在正文之后**，走 status 会被静默丢掉。
+
+**工具失败要看得见**：`tool_result` 里 `ok=false` 的那条会标出来。原先工具结果被整条丢弃，
+于是搜索挂了在界面上完全不可见——用户只看到一个没有来源的回答。
 
 ## 配置
 
@@ -98,12 +135,13 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 ```bash
 # 1. 单元测试（离线，秒级）
 python -m pytest -q
-#    115 个。Milvus 相关用例在服务不可达时自动跳过。
+#    207 个。Milvus 相关用例在服务不可达时自动跳过。
 
-# 2. 端到端测评（40 题，真实调用 agent + 搜索 + judge，约 1-2 小时）
+# 2. 端到端测评（40 题，真实调用 agent + 搜索 + judge，约 1 小时）
 python -m starforge.eval.run --seed --clean-redis
 python -m starforge.eval.run --mock          # 离线验证判定引擎，秒级
 #    跑完在 eval-runs/<时间戳>/ 出 report.md 与 summary.json
+#    每题增量落盘：跑到一半被 Ctrl-C / 余额耗尽时，已跑完的题还在
 
 # 3. 记忆质量度量（跑真实写入路径，给记忆质量打分）
 python -m starforge.eval.mem_run             # 默认每条 3 次取均值
@@ -112,22 +150,32 @@ python -m starforge.eval.mem_run --mock      # 离线验证打分框架
 
 # 4. 前端冒烟（需后端起着 + 前端已构建）
 cd web && npm run smoke
-#    用系统已有的 Edge/Chrome 驱动真实页面，验证渲染与记忆库弹层；
-#    不发消息、不烧模型额度。截图落在 web/.smoke/。
+#    用系统已有的 Edge/Chrome 驱动真实页面，验证渲染、记忆库弹层、
+#    以及流式帧的渲染（用带延迟的 fetch mock，不发真请求、不烧模型额度）。
+#    截图落在 web/.smoke/。
 ```
+
+**测评为什么要关掉三个开关**（`eval/runner.py` 里逐条注明了原因）：
+记忆沉淀、跨会话工作记忆、L1/L3 语义缓存。前两个是写，第三个是读——
+它们都**跨题共享**，会让后面的题吃到前面同主题题的产物，结果就依赖题目顺序、
+不可复现。踩过两次坑：工作记忆存在 SQLite（`--clean-redis` 清不到），
+语义缓存在这轮**期间**被填进去（`--clean-redis` 也挡不住，它只在开跑前清一次）。
 
 ## 目录结构
 
 ```
 src/starforge/
 ├── api.py              FastAPI 应用（含前端产物托管）
-├── multiagent.py       LangGraph 图：15 个节点 + 3 个路由函数
+├── multiagent.py       LangGraph 图：16 个节点 + 3 个路由函数 + 流式事件
 ├── agents.py           各专家 agent 的构建（模型/工具/中间件/提示词）
+├── evidence.py         证据门控：回答有无外部依据（确定性，无 LLM）
 ├── store.py            Milvus 直连：中文 analyzer + BM25 + 混合检索
 ├── extraction.py       记忆提炼：规则前置 → 保守 LLM → quote 校验
+├── astronomy.py        观星计算：Skyfield 定位 + 日落/月照（确定性）
 ├── memory.py           记忆对外 API：保存/检索/画像/工作记忆/衰减
 ├── memory_migrate.py   记忆库迁移（备份 → 重建 → 向量搬回）
 ├── tools/              工具定义（搜索/抓取/NASA/观测/记忆）
+│   └── contract.py     工具失败契约：失败时统一返回哨兵
 ├── middleware/         日志与安全中间件
 ├── routers/            HTTP 端点
 └── eval/               测评与度量
@@ -149,3 +197,10 @@ docs/                   改动记录、记忆系统、测评说明
 - **`RESCUE_BY_KEYWORD` 默认关闭**：关键词救援有明确假阳性，未经量化验证不启用。
 - **观测类回答多不沉淀**：观星指南结构上以时效数据为主，提炼阶段多被判为"不值得长期记住"。
   这与 30 天软删除的既有行为一致，但它是一个可见的行为差异。
+- **证据门控只拦不重试**：无来源的回答会被拦下不落库、并在末尾告知用户，但**不会自动
+  重跑**。要重跑得先解决"被否决那轮的 token 已经流给前端"（`checkpoint_ns` 能标识
+  第几次尝试，但收不回已发出的正文），这属于未做的工作。
+- **L1/L3 语义缓存是跨题共享的**：生产环境（同一用户 1 小时内问相关话题）这是想要的，
+  但它会让 agent 认为"记忆已覆盖"从而跳过联网。测评已隔离，生产未加时效分级。
+- **评测集只有 40 题**，且不覆盖本轮新发现的失效模式（无来源回答、工具失败、
+  跨题污染）。数据集扩充尚未做。

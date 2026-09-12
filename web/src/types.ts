@@ -4,6 +4,21 @@ export interface Message {
   role: Role
   content: string
   ts?: number
+  /**
+   * 附在回答末尾的说明（如"本轮未取得外部来源"）。
+   *
+   * 曾经是**拼进 content** 的（`content += '\n\n> ⚠️ ' + notice`），代价是
+   * "作答失败"和"模型就是这么说的"在界面上长得一模一样 —— 两者都是正文里的
+   * 一行波浪号加粗体字。分开之后才能给它单独的样式与交互（重试按钮）。
+   *
+   * 三个字段都可选：老会话的数据里没有它们，而正文中那些**已经烤进去**的
+   * `⚠️` 文本保持原样，不做迁移（迁移反而会改动用户的既有记录）。
+   */
+  notice?: string
+  /** 这一轮以异常收场（网络/服务端错误）。与 notice 分开：性质不同，可操作性也不同 */
+  error?: string
+  /** 用户自己按了停止 */
+  stopped?: boolean
 }
 
 export interface Session {
@@ -12,6 +27,12 @@ export interface Session {
   ts?: number
   /** 本会话累计的用量与耗时（底部状态条的数据来源），随会话一起持久化 */
   stats: UsageStats
+  /**
+   * 用户自定义的会话名。为空则回退到首条提问的截断（见 sessionTitle）——
+   * 不把回退值**写进**这个字段：那样一旦首条消息被编辑或删除，
+   * 名字就成了指向不存在内容的陈旧副本。
+   */
+  title?: string
 }
 
 /**

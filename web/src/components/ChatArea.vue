@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChatInput from './ChatInput.vue'
 import MessageBubble from './MessageBubble.vue'
-import { goHome } from '../shell'
-import { curSession, state } from '../store'
+import { canAnimate, goHome } from '../shell'
+import {
+  curSession, editAndResend, questionFor, regenerate, sessionTitle, state,
+} from '../store'
+import { copyText } from '../utils/clipboard'
+import { buildReportMarkdown, downloadText, exportFilename, printAnswer } from '../utils/export'
 import type { Message } from '../types'
 
 const emit = defineEmits<{ (e: 'toggle-sidebar'): void }>()
@@ -14,25 +18,143 @@ const messages = computed<Message[]>(() => curSession().messages)
 const shortId = computed(() => curSession().id.slice(0, 8))
 
 /**
- * 真正渲染的消息列表。
+ * 真正渲染的消息列表，**带上每条在真数组里的下标**。
  *
- * 修的是"思考时出现两个框"：发问时 store 会先塞一条**空的**助手占位消息
+ * 下标是必需的：消息操作（重新生成 / 编辑重发）要 `splice` 的是 `curSession().messages`，
+ * 而 `v-for` 拿到的一直是渲染列表的下标。两者在"思考态"下会错位一格
+ * （下面那段过滤），于是"重新生成第二条"实际动的是第三条。这里一次算清，
+ * 下游不再有第二次推算的机会。
+ *
+ * 为什么 `i` 直接取自 `list` 而不是过滤后的数组：过滤只可能删掉**末尾**那一条，
+ * 所以前面的下标是恒等的。写 `list.slice(0, n).map(...)` 是想把这条前提写在代码里 ——
+ * 哪天有人改成过滤中间的元素，这里就必须跟着改。
+ *
+ * 过滤本身修的是"思考时出现两个框"：发问时 store 会先塞一条**空的**助手占位消息
  * （好让后面的 token 有地方累加），而思考气泡此时也在显示 —— 于是并排出现
  * 一个空气泡和一个"正在分析…"。占位消息在正文到达前没有任何可显示的内容，
  * 它只该是一个**占位**，不该是一行气泡。
- *
- * 所以：正文出现之前把末尾那条空占位滤掉。只滤**末尾的、空的**那条 ——
- * 中间的空消息（"（无返回内容）"那种是流结束时才补的）不受影响。
  */
-const visibleMessages = computed<Message[]>(() => {
+interface Row { m: Message; i: number }
+
+const rows = computed<Row[]>(() => {
   const list = messages.value
-  if (!state.streaming || state.hasContent) return list
-  const last = list[list.length - 1]
-  if (last && last.role === 'assistant' && !last.content) return list.slice(0, -1)
-  return list
+  let n = list.length
+  if (state.streaming && !state.hasContent) {
+    const last = list[n - 1]
+    if (last && last.role === 'assistant' && !last.content) n -= 1
+  }
+  return list.slice(0, n).map((m, i) => ({ m, i }))
 })
 
 const showWelcome = computed(() => messages.value.length === 0)
+
+// ── 滚动跟随 ──
+/**
+ * 是否"贴着底部"。
+ *
+ * 原先的 watch 是**无条件**贴底：用户往上翻看历史时，任何一个新 token 都会把他
+ * 拽回底部 —— 长回答流式生成时，想回看上一段根本做不到。
+ * 现在的规则是：离底 80px 以内才跟随；一旦脱离，就停在那儿，直到用户自己滚回去
+ * 或发下一条消息。
+ */
+const pinned = ref(true)
+const NEAR_BOTTOM_PX = 80
+
+function onScroll(): void {
+  const el = scroller.value
+  if (!el) return
+  pinned.value = el.scrollHeight - el.scrollTop - el.clientHeight <= NEAR_BOTTOM_PX
+}
+
+function scrollToBottom(smooth = false): void {
+  const el = scroller.value
+  if (!el) return
+  // 平滑滚动是 JS 驱动的，**不受** CSS 里那条 `scroll-behavior: auto !important` 约束，
+  // 所以这里要自己看闸门 —— 否则"关掉动画"的用户照样会被一段惯性滑动糊一脸。
+  el.scrollTo({ top: el.scrollHeight, behavior: smooth && canAnimate.value ? 'smooth' : 'auto' })
+  pinned.value = true
+}
+
+/**
+ * 内容一变就贴到底（**前提是还贴着底**）。
+ *
+ * 用 watch + nextTick 而不是在模板里调 scroll：渲染期间读 scrollHeight
+ * 会强制同步布局（layout thrashing）。deep 是必需的——流式时是往同一
+ * 个 message 对象里累加 content，不 deep 就监听不到。
+ */
+watch(messages, async () => {
+  await nextTick()
+  if (pinned.value) scrollToBottom()
+}, { deep: true })
+
+/**
+ * 用户自己发了新消息 → **强制**回到底部，不管他之前翻到哪儿。
+ * 这是唯一该打断阅读的情形：他刚说了话，正在等回答。
+ */
+watch(() => messages.value.length, (n, prev) => {
+  if (n > (prev ?? 0) && messages.value[n - 1]?.role === 'user') pinned.value = true
+})
+
+/**
+ * 挂载时、以及**每次换会话之后**，都直接落到底部。
+ *
+ * 这一条是补两个真实的洞，不是顺手加的：
+ * 1. `pinned` 原先的初值是乐观的 `true`，从没按实际位置量过。而打开一段有历史的
+ *    会话时视图其实停在**顶部** —— 状态说"贴着底"、实际在最上面，于是「回到最新」
+ *    永远不出现，而它本该在这时候出现。
+ * 2. 旧版在加载时根本不滚动：打开一个有几十条消息的会话，看到的是很久以前的开头，
+ *    还得自己往下滚。切会话同理 —— 切过去还停在上一个会话的滚动位置说不通，
+ *    消息完全换了一批。
+ */
+function jumpToBottomNow(): void {
+  const el = scroller.value
+  if (!el) return
+  el.scrollTop = el.scrollHeight   // 不经 scrollTo 的平滑路径：这里的语义是"就位"
+  pinned.value = true
+}
+
+watch(() => curSession().id, async () => {
+  await nextTick()
+  jumpToBottomNow()
+})
+
+onMounted(async () => {
+  await nextTick()
+  jumpToBottomNow()
+})
+
+// ── 消息操作 ──
+/** 一次性的行内反馈（复制成功/失败这类），不需要弹窗，也不想引一个 toast 组件 */
+const flash = ref('')
+let flashTimer: ReturnType<typeof setTimeout> | undefined
+
+function toast(msg: string): void {
+  flash.value = msg
+  if (flashTimer) clearTimeout(flashTimer)
+  flashTimer = setTimeout(() => { flash.value = '' }, 1800)
+}
+
+onBeforeUnmount(() => { if (flashTimer) clearTimeout(flashTimer) })
+
+/**
+ * 复制**原始 Markdown**，不是渲染后的 HTML。
+ * 用户拿去多半是要贴进别的文档或再喂给模型，带一堆 `<p>` 标签就废了。
+ */
+async function onCopy(i: number): Promise<void> {
+  const m = messages.value[i]
+  if (!m) return
+  // 两条路径的兜底在 utils/clipboard.ts 里（局域网 http 访问时标准 API 不存在）。
+  // 失败必须说出来 —— 静默失败会让用户以为按钮坏了。
+  toast(await copyText(m.content) ? '已复制' : '复制失败：请手动选中后复制')
+}
+
+function onExportMd(i: number): void {
+  const m = messages.value[i]
+  if (!m) return
+  const md = buildReportMarkdown(questionFor(i), m.content)
+  downloadText(exportFilename(sessionTitle(curSession()), 'md'), md, 'text/markdown')
+  toast('已导出 .md')
+}
 
 /**
  * 示例问题。分两组是为了两条跑马灯内容不同 —— 同一条内容跑两遍看着像卡了。
@@ -96,7 +218,7 @@ watch(messages, async () => {
       </button>
     </header>
 
-    <div ref="scroller" class="chat-messages">
+    <div ref="scroller" class="chat-messages" @scroll.passive="onScroll">
       <div v-if="showWelcome" class="chat-welcome">
         <div class="welcome-orbit" aria-hidden="true">
           <span class="orbit-ring r1" />
@@ -130,15 +252,22 @@ watch(messages, async () => {
       </div>
 
       <template v-else>
-        <!-- `&& m.role === 'assistant'` 不能省：只判"是不是最后一条"的话，**用户自己
+        <!-- `m.role === 'assistant'` 不能省：只判"是不是最后一条"的话，**用户自己
              刚发的那条**在流式期间会被标成 streaming —— 于是它的气泡也带上那道
              "正在生成"的呼吸蓝光（实测：elementFromPoint 在流式时命中的是用户气泡，
              className 里带着 is-streaming）。历史消息不该跟着闪，用户消息更不该。 -->
         <MessageBubble
-          v-for="(m, i) in visibleMessages"
-          :key="i"
-          :message="m"
-          :streaming="state.streaming && m.role === 'assistant' && i === visibleMessages.length - 1"
+          v-for="row in rows"
+          :key="row.i"
+          :message="row.m"
+          :index="row.i"
+          :print-target="state.printIdx === row.i"
+          :streaming="state.streaming && row.m.role === 'assistant' && row.i === rows[rows.length - 1].i"
+          @copy="onCopy"
+          @regen="regenerate"
+          @resend="editAndResend"
+          @export-md="onExportMd"
+          @print="printAnswer"
         />
 
         <!-- 正文到达前先显示思考态：避免用户对着空气泡等十几秒 -->
@@ -164,26 +293,60 @@ watch(messages, async () => {
           </div>
         </div>
       </template>
+
+      <!-- 「回到最新」：脱离跟随之后才出现。脱离的唯一原因是用户自己往上翻，
+           所以这个按钮只做一件事 —— 把他送回去，并恢复跟随。 -->
+      <Transition name="jump">
+        <button
+          v-if="!pinned && !showWelcome"
+          class="jump-latest"
+          title="回到最新"
+          @click="scrollToBottom(true)"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12l7 7 7-7" />
+          </svg>
+          回到最新
+        </button>
+      </Transition>
     </div>
+
+    <!-- 一次性反馈（已复制 / 导出完成 / 复制被拒）。放在这一层而不是气泡里：
+         气泡里的提示会随滚动跑掉，而用户这时候可能正在别处。 -->
+    <Transition name="flash">
+      <div v-if="flash" class="chat-flash" role="status">{{ flash }}</div>
+    </Transition>
 
     <ChatInput />
   </section>
 </template>
 
 <style scoped>
+/* 悬浮胶囊而不是通栏顶栏：这是欢迎页定下的语言（白色胶囊 CTA、玻璃面板）往聊天区
+   的延续 —— 通栏 + 底边线是"面板里切了一刀"，悬浮胶囊才是"这块玻璃浮在星空上"。
+   注意别把它做成 full pill（border-radius: 9999px）：胶囊里还有一个方形图标按钮，
+   极窄屏下圆形端头会把按钮的点击区切掉一块。用大圆角矩形。 */
 .chat-header {
   display: flex; align-items: center; justify-content: space-between;
-  padding: 16px 32px; flex-shrink: 0;
-  border-bottom: 1px solid var(--color-border);
+  margin: 12px 24px 0;
+  padding: 10px 10px 10px 20px;
+  flex-shrink: 0;
+  position: relative; z-index: 2;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--color-border-soft);
   background: var(--color-glass);
   backdrop-filter: blur(18px) saturate(1.15);
   -webkit-backdrop-filter: blur(18px) saturate(1.15);
+  box-shadow: var(--shadow-xs);
 }
-.chat-head-left { display: flex; align-items: center; gap: 12px; }
-.chat-header-title { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
+.chat-head-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.chat-header-title { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
+/* HUD 小标：字距拉开、字号压小、颜色退到最暗一档 —— 呼应欢迎页那个
+   `PLANET` 眉标。它承载的是"这是哪一条会话"的辅助信息，不该和标题抢视线。 */
 .chat-header-subtitle {
-  font-size: 12px; color: var(--color-text-muted); font-weight: 500;
+  font-size: 11px; color: var(--color-text-muted); font-weight: 500;
   display: flex; align-items: center; gap: 6px;
+  letter-spacing: 0.04em;
 }
 /* 一颗呼吸的小绿点：这是"会话已连着"的常驻指示，不做成闪光，避免抢注意力 */
 .live-dot {
@@ -204,7 +367,59 @@ watch(messages, async () => {
 .mobile-only { display: none; }
 @media (max-width: 768px) { .mobile-only { display: flex; } }
 
-.chat-messages { flex: 1; overflow-y: auto; padding: 20px 0; }
+/* position:relative 是给「回到最新」定位用的 —— 那个按钮要贴着这个滚动区走，
+   而不是贴着整页（贴着整页的话，侧栏收起/展开时它会横着跳一下）。 */
+.chat-messages { position: relative; flex: 1; overflow-y: auto; padding: 20px 0; }
+
+/* ── 回到最新 ──
+   sticky + bottom 让它始终贴着滚动区的下沿，无论内容多长。
+   **居中不能用 `left: 50%`**：sticky 元素的 left/right 是"吸附约束"而不是布局位置，
+   写上去既不会居中、还会改变吸附行为。用 width:max-content + margin:0 auto。 */
+.jump-latest {
+  position: sticky;
+  bottom: 12px;
+  z-index: 5;
+  display: flex; align-items: center; gap: 6px;
+  width: max-content;
+  margin: 10px auto 0;
+  padding: 7px 15px;
+  border-radius: var(--radius-full);
+  background: var(--color-glass-strong);
+  backdrop-filter: blur(16px) saturate(1.2);
+  -webkit-backdrop-filter: blur(16px) saturate(1.2);
+  border: 1px solid var(--color-border-soft);
+  box-shadow: var(--shadow-lg), var(--glow-accent);
+  font-size: 12.5px; font-weight: 600;
+  color: var(--color-text-dim);
+  transition: color 0.16s var(--ease-out), border-color 0.16s var(--ease-out);
+}
+.jump-latest:hover { color: var(--color-accent); border-color: var(--color-accent); }
+
+.jump-enter-active, .jump-leave-active { transition: opacity 0.2s var(--ease-out), transform 0.24s var(--ease-spring); }
+.jump-enter-from, .jump-leave-to { opacity: 0; transform: translateY(10px); }
+
+/* ── 一次性反馈 ──
+   绝对定位的参照是 .chat-area（见 main.css 里给它加的 position:relative）。
+   不加的话会以 .app-layout 为参照，`left:50%` 就落到"含侧栏的整页"中心，
+   比聊天区的中心偏左 150px。 */
+.chat-flash {
+  position: absolute;
+  left: 50%; bottom: 92px;
+  transform: translateX(-50%);
+  z-index: 6;
+  padding: 7px 16px;
+  border-radius: var(--radius-full);
+  background: var(--color-glass-strong);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--color-border-soft);
+  box-shadow: var(--shadow-md);
+  font-size: 12.5px; color: var(--color-text-dim);
+  pointer-events: none;
+  white-space: nowrap;
+}
+.flash-enter-active, .flash-leave-active { transition: opacity 0.22s var(--ease-out), transform 0.22s var(--ease-out); }
+.flash-enter-from, .flash-leave-to { opacity: 0; transform: translateX(-50%) translateY(6px); }
 
 /* ── 欢迎页 ── */
 .chat-welcome {

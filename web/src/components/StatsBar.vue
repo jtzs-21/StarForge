@@ -80,8 +80,10 @@ const chips = computed<Chip[]>(() => {
       <!-- <b> 用 c.value 当 key：数值一变 Vue 就重建这个元素，CSS 动画随之重放 ——
            于是"这一帧有新数据"在余光里也看得见。流式过程中数字一直在跳，
            状态条看起来就是**活的**，而不只是一行静态读数。 -->
-      <span v-for="(c, i) in chips" :key="c.key" class="chip" :title="c.hint">
-        <span v-if="i" class="sep" aria-hidden="true">·</span>
+      <!-- 分栏靠 `.chip + .chip::before` 的发丝竖线，不再插 `·` 字符：
+           点号是"一行文字里的分隔"，竖线才是"一组数据之间的分隔"——
+           而下面这排已经是数据卡了（大号衬线数字 + 小标签）。 -->
+      <span v-for="c in chips" :key="c.key" class="chip" :title="c.hint">
         <b :key="c.value" class="val">{{ c.value }}</b>
         <span class="unit">{{ c.label }}</span>
       </span>
@@ -90,30 +92,66 @@ const chips = computed<Chip[]>(() => {
 </template>
 
 <style scoped>
+/* 数据卡：每个 chip 是"一个数 + 一行小标签"的竖排单元，之间用发丝竖线分栏。
+   与原先"一行小字用点号串起来"的区别不是好看与否 ——
+   数字大、标签小之后，扫一眼先看到的是**数**；原先数字和标签同一个字号，
+   读起来是一句话，得逐个读才知道账目。 */
 .stats-bar {
-  margin-top: 9px;
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
-  gap: 2px 6px;
-  font-size: 11.5px;
+  margin-top: 10px;
+  display: flex; flex-wrap: wrap; align-items: stretch; justify-content: center;
+  gap: 8px 0;
+  min-height: 34px;
   color: var(--color-text-dim);
-  min-height: 16px;
 }
-.stats-hint { color: var(--color-text-muted); }
+.stats-hint { color: var(--color-text-muted); font-size: 11.5px; align-self: center; }
 
 .chip {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 2px 4px; border-radius: var(--radius-sm);
-  transition: color 0.18s var(--ease-out), background 0.18s var(--ease-out);
+  position: relative;
+  display: flex; flex-direction: column; align-items: center; gap: 1px;
+  padding: 1px 14px;
+  border-radius: var(--radius-sm);
+  transition: color 0.18s var(--ease-out);
   cursor: default;
 }
-.chip:hover { background: var(--color-accent-subtle); color: var(--color-text); }
-.chip b { font-weight: 600; color: var(--color-text); font-variant-numeric: tabular-nums; }
+/* 发丝竖线分栏。用 `+` 只画"两个之间"的那条，首尾不会多出线头。 */
+.chip + .chip::before {
+  content: ''; position: absolute; left: 0; top: 18%;
+  width: 1px; height: 64%;
+  background: var(--color-border);
+}
+.chip:hover::before, .chip:hover + .chip::before { background: var(--color-accent-glow); }
+
+/* 数字用展示衬线（Prata）。它只有拉丁字形，而这里全是数字与 K/M —— 正好。
+   等宽数字（tabular-nums）是必需的：流式过程中数字一直在跳，
+   不等宽的话整排会跟着左右抖。 */
+.chip b {
+  font-family: var(--font-serif);
+  font-size: 17px;
+  font-weight: 400;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+}
 /* 数值变了就闪一下（keyframes 见上面的 template 注释） */
 .val { animation: valueTick 0.75s var(--ease-out); }
 @keyframes valueTick {
   0%   { color: var(--color-nebula-2); text-shadow: 0 0 14px var(--color-nebula-2); }
   100% { color: var(--color-text); text-shadow: none; }
 }
-.unit { font-size: 11px; }
-.sep { color: var(--color-border); margin-right: 2px; }
+/* 单位/标签：HUD 小标，字距拉开，退到最暗一档 */
+.unit {
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+/* 窄屏下这排会折行，折行之后竖线分栏就失去意义（一条线孤零零挂在行首），
+   所以只在单行放得下时才画线。 */
+@media (max-width: 768px) {
+  .chip + .chip::before { display: none; }
+  .chip { padding: 1px 9px; }
+  .chip b { font-size: 15px; }
+}
 </style>

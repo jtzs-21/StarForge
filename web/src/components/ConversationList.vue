@@ -1,13 +1,52 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import {
-  newSession, removeSession, sessionTime, sessionTitle,
+  newSession, removeSession, renameSession, sessionTime, sessionTitle,
   sortedSessions, state, switchTo,
 } from '../store'
+import type { Session } from '../types'
 
 const emit = defineEmits<{ (e: 'open-memory'): void; (e: 'picked'): void }>()
 
 const query = ref('')
+
+// ── 重命名 ──
+/**
+ * 行内编辑而不是弹窗：会话列表就在眼前，改个名字再弹一层会让用户失去位置感。
+ * 同时只允许改一条（`editingId` 是单值），省掉"多个输入框同时开着"的状态。
+ */
+const editingId = ref<string | null>(null)
+const editTitle = ref('')
+
+/**
+ * 用**函数 ref** 而不是 `ref="editBox"`。
+ *
+ * 模板 ref 只要写在 `v-for` 里面，Vue 就会把它收集成**数组**（哪怕同时只渲染一个，
+ * 因为这里是 `v-if` 控制）—— 于是 `editBox.value.focus()` 会在运行时炸在一个
+ * `HTMLInputElement[]` 上，而类型检查看不出任何问题。函数 ref 每次都拿到元素本身。
+ */
+const editBox = ref<HTMLInputElement | null>(null)
+
+function bindEditBox(el: unknown): void {
+  editBox.value = (el as HTMLInputElement | null) ?? null
+}
+
+async function startRename(s: Session): Promise<void> {
+  editingId.value = s.id
+  editTitle.value = sessionTitle(s)
+  await nextTick()
+  editBox.value?.focus()
+  editBox.value?.select()
+}
+
+function commitRename(): void {
+  if (editingId.value) renameSession(editingId.value, editTitle.value)
+  editingId.value = null
+}
+
+function cancelRename(): void {
+  editingId.value = null
+}
 
 // 搜索按标题前缀匹配即可——会话只有几十条，不值得上模糊搜索
 const shown = computed(() => {
@@ -75,12 +114,36 @@ async function onDelete(id: string, ev: Event) {
           :class="{ active: s.id === state.curId }"
           @click="onPick(s.id)"
         >
-          <button class="item-title">
+          <!-- 改名态：直接在这行里换成输入框。回车确认、Esc 取消、失焦也算确认 ——
+               失焦时静默丢弃用户刚打的字会让人莫名其妙，而"点走"本身就是一种确认。 -->
+          <input
+            v-if="editingId === s.id"
+            :ref="bindEditBox"
+            v-model="editTitle"
+            class="item-edit"
+            type="text"
+            placeholder="会话名称"
+            @click.stop
+            @keydown.enter.prevent="commitRename()"
+            @keydown.esc.prevent="cancelRename()"
+            @blur="commitRename()"
+          >
+          <!-- 双击进入改名：列表里没有多余的按钮，也不占横向空间 -->
+          <button v-else class="item-title" @dblclick.stop="startRename(s)">
             <span v-if="s.id === state.curId" class="dot">●</span>
             <span class="item-text">{{ sessionTitle(s) }}</span>
           </button>
-          <span class="item-meta">{{ sessionTime(s) }}</span>
-          <button class="item-action danger" title="删除会话" @click="onDelete(s.id, $event)">
+          <span v-if="editingId !== s.id" class="item-meta">{{ sessionTime(s) }}</span>
+          <button
+            v-if="editingId !== s.id"
+            class="item-action" title="重命名会话"
+            @click.stop="startRename(s)"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 20h4L20 8l-4-4L4 16v4z" /><path d="M14 6l4 4" />
+            </svg>
+          </button>
+          <button v-if="editingId !== s.id" class="item-action danger" title="删除会话" @click="onDelete(s.id, $event)">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
               <path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13" />
             </svg>
@@ -196,6 +259,20 @@ async function onDelete(id: string, ev: Event) {
 }
 .item.active .item-title { color: var(--color-accent); font-weight: 600; }
 .dot { font-size: 7px; color: var(--color-accent); flex-shrink: 0; }
+
+/* 改名输入框。高度与 item-title 对齐，免得进入改名态时整行跳一下 */
+.item-edit {
+  flex: 1; min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-accent);
+  background: var(--color-glass-strong);
+  color: var(--color-text);
+  font-size: 13.5px;
+  outline: none;
+  box-shadow: 0 0 0 3px var(--color-accent-subtle);
+}
 .item-text { overflow: hidden; text-overflow: ellipsis; }
 .item-meta { font-size: 11px; color: var(--color-text-muted); flex-shrink: 0; }
 .item-action {

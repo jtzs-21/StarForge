@@ -50,6 +50,12 @@ export const state = reactive({
    * "三次抓取里挂了两次"这个信息 —— 而搜索失败在界面上可见，正是它存在的理由。
    */
   toolLines: [] as ToolResult[],
+  /**
+   * 正在"打印为 PDF"的那条消息下标（见 utils/export.ts）。
+   * 放在 store 而不是让打印函数去 querySelector：渲染逻辑才是"第几条对应哪个节点"
+   * 的唯一权威，打印只是请求一个状态。
+   */
+  printIdx: null as number | null,
 })
 
 let abortC: AbortController | null = null
@@ -185,9 +191,10 @@ export async function ask(text: string, appendUser = true): Promise<void> {
         state.hasContent = true
         s.messages[idx].content += f.delta
       } else if (f.notice) {
-        // notice 附在正文末尾并随之持久化（它描述的是这条回答本身，不是进度）
+        // notice 描述的是**这条回答本身**（不是进度），所以随消息一起持久化 ———
+        // 但存进独立的字段而不是拼进正文：见 types.ts 里 Message.notice 的说明。
         state.hasContent = true
-        s.messages[idx].content += '\n\n> ⚠️ ' + f.notice
+        s.messages[idx].notice = f.notice
       } else if (f.tool_time !== undefined) {
         // 一批工具的总耗时（服务端按批算好了才发，并行不会重复计）
         st.toolMs += f.tool_time
@@ -201,18 +208,22 @@ export async function ask(text: string, appendUser = true): Promise<void> {
         state.status = f.status
       } else if (f.error) {
         state.hasContent = true
-        s.messages[idx].content += '\n\n⚠️ ' + f.error
+        s.messages[idx].error = f.error
       }
     }
     if (!state.hasContent) {
       s.messages[idx].content = s.messages[idx].content || '（无返回内容）'
     }
   } catch (e) {
-    const cur = s.messages[idx].content
+    // 中止与异常走的是同一条 catch（abort 会让 `for await` 抛出），靠 state.stopped 区分。
+    //
+    // 这里**刻意不设 lastOutcome 之类的全局状态**：每条消息自己带着 stopped/error，
+    // 信息量严格大于"最后一轮是什么结局"——全局那份既说不清是哪一条失败了，
+    // 又会在切换会话后指向别的会话的结局。单条消息上的标记不会漂移。
     if (state.stopped) {
-      s.messages[idx].content = cur ? cur + '\n\n（已停止）' : '（已停止）'
+      s.messages[idx].stopped = true
     } else {
-      s.messages[idx].content = cur + (cur ? '\n\n' : '') + '⚠️ ' + (e as Error).message
+      s.messages[idx].error = (e as Error).message
     }
   } finally {
     state.streaming = false
@@ -232,14 +243,52 @@ export function stop(): void {
   }
 }
 
+/**
+ * 从 `at` 往前找最近的一条用户提问，返回它的下标；没有则 -1。
+ *
+ * 编辑重发与重新生成都要先定位"这一轮问的是什么"，逻辑一样，只是起点不同。
+ */
+function lastUserAtOrBefore(s: Session, at: number): number {
+  const from = Math.min(at, s.messages.length - 1)
+  for (let k = from; k >= 0; k--) {
+    if (s.messages[k].role === 'user') return k
+  }
+  return -1
+}
+
+/**
+ * 第 `idx` 条消息所属那一轮的**提问**。导出报告时要把问题一并写进去。
+ *
+ * 放在这里而不是让调用方自己往上找：那段"往前找最近一条 user"的逻辑
+ * 与 regenerate/editAndResend 是同一套，散成两份迟早会有一份改漏。
+ */
+export function questionFor(idx: number): string {
+  const s = curSession()
+  const ui = lastUserAtOrBefore(s, idx)
+  return ui >= 0 ? s.messages[ui].content : ''
+}
+
 /** 重试最后一条问题：丢掉该轮已生成的回答，重发同一条问题。 */
 export async function retry(): Promise<void> {
   if (state.streaming) return
   const s = curSession()
-  let ui = -1
-  for (let k = s.messages.length - 1; k >= 0; k--) {
-    if (s.messages[k].role === 'user') { ui = k; break }
-  }
+  const ui = lastUserAtOrBefore(s, s.messages.length - 1)
+  if (ui < 0) return
+  await regenerate(ui + 1)
+}
+
+/**
+ * 重新生成第 `idx` 条之后的那一轮回答。
+ *
+ * ⚠️ 它会**丢弃 `idx` 之后的全部消息** —— 这一点必须说清楚，否则模型看到的上下文
+ * 与界面上显示的对不上（界面留着几条，而重新生成的回答是在"没有那几条"的前提下写的）。
+ * 中途重新生成本质上就是放弃那条时间线，所以按"从这里重新开始"来实现，
+ * 而不是偷偷保留后续消息。
+ */
+export async function regenerate(idx: number): Promise<void> {
+  if (state.streaming) return
+  const s = curSession()
+  const ui = lastUserAtOrBefore(s, idx)
   if (ui < 0) return
   const text = s.messages[ui].content
   s.messages.splice(ui + 1)   // 只保留到这条问题
@@ -248,7 +297,46 @@ export async function retry(): Promise<void> {
   await ask(text, false)
 }
 
+/**
+ * 改写第 `idx` 条用户提问并重发。
+ *
+ * 同样是放弃这条时间线：`splice(idx)` 把这条问题和它后面的一切都丢掉，再用新文本重问。
+ * 不去"原地替换内容然后重发第一轮之后的回答"——那会让中间几轮的问答对不上新问题。
+ */
+export async function editAndResend(idx: number, text: string): Promise<void> {
+  if (state.streaming) return
+  const s = curSession()
+  const at = Math.min(idx, s.messages.length - 1)
+  if (at < 0 || s.messages[at]?.role !== 'user') return
+  s.messages.splice(at)
+  s.ts = Date.now()
+  persist()
+  await ask(text, true)
+}
+
+/**
+ * 改会话名。传空串 = 清除自定义名，回退到首条提问。
+ *
+ * 允许空名回退而不是拒绝：用户把名字删光，意思就是"别给我自定义名了"，
+ * 强行拒绝反而要他去猜怎么取消。
+ */
+export function renameSession(id: string, title: string): void {
+  const s = state.sessions.find(x => x.id === id)
+  if (!s) return
+  const t = title.trim()
+  if (t) s.title = t
+  else delete s.title
+  persist()
+}
+
+/**
+ * 会话标题：优先用用户自定义的名字，回退到首条提问的截断。
+ *
+ * 回退值**不写回** `title` 字段 —— 它必须是每次现算的派生值。
+ * 写回去的话，一旦首条消息被编辑重发或删除，名字就成了指向不存在内容的陈旧副本。
+ */
 export function sessionTitle(s: Session): string {
+  if (s.title) return s.title
   const first = s.messages.find(m => m.role === 'user')?.content ?? '（空会话）'
   return first.length > 26 ? first.slice(0, 26) + '…' : first
 }

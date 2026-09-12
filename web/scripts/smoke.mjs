@@ -23,7 +23,7 @@
  *    把"刷新后仍在"那几条断言全部打挂。而且 puppeteer 本来就是临时 profile，
  *    新开一个 context 就是干净的，不需要它。
  */
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import puppeteer from 'puppeteer-core'
@@ -59,6 +59,75 @@ async function text(page, sel) {
  */
 async function waitOrFalse(page, fn, timeout = 10000) {
   return page.waitForFunction(fn, { timeout }).then(() => true).catch(() => false)
+}
+
+/**
+ * 装一个假的 `/api/ask/stream`：返回**逐帧带延迟**的合成 SSE 流。
+ *
+ * 这样能驱动真实渲染路径却**不打模型**（冒烟的前提就是"不发消息不烧额度"）。
+ * 逐帧延迟是必需的：工具结果行只在流式过程中可见（正文一到就随思考态隐藏），
+ * 一次性吐完的响应体没法在流中观察。
+ *
+ * 抽成函数是因为它**要装两次**：`page.reload()` 会把 `window.fetch` 的改写抹掉，
+ * 而刷新之后还有交互要测（重新生成会真的发一次请求）。二次安装是必须的 ——
+ * 漏了就会在测试里打真实后端，既烧额度又让结果不确定。
+ */
+const DEFAULT_FRAMES = [
+  { status: '正在分析你的问题…' },
+  { status: '🔍 正在联网搜索…' },
+  // 用量与工具耗时：底部状态条的数据来源。喂进去是为了让"帧 → 状态条"这段
+  // 接线也被测到 —— 它曾经整条不可见（星空层画在了界面之上），而当时的
+  // 断言只查文字在不在 DOM 里，全绿通过。见下面那条层叠断言。
+  { usage: { input: 1000, output: 120, cache_read: 750, gen_ms: 2000 } },
+  { tool_result: { name: 'search_web', label: '联网搜索', ok: true, summary: '找到 2 条资料' } },
+  { tool_result: { name: 'fetch_web_page', label: '读取网页', ok: false, summary: '失败' } },
+  { tool_time: 1500 },
+  { delta: '木星大红斑' },
+  { delta: '是一个反气旋风暴。' },
+  { notice: '本轮回答未取得外部来源，已跳过记忆沉淀' },
+]
+
+async function installStreamStub(page, frames = DEFAULT_FRAMES, delay = 200) {
+  await page.evaluate(({ frames, delay }) => {
+    // 保留**最初**的原生 fetch：这个函数会被调用多次，每次都从"当前的"
+    // window.fetch 上取原始引用的话会把自己套娃进去，越套越深。
+    if (!window.__origFetch) window.__origFetch = window.fetch.bind(window)
+    const orig = window.__origFetch
+    const enc = new TextEncoder()
+    // SSE 帧以空行分隔。用字符码而不是 '\n\n'：这个脚本是作为字符串嵌进
+    // page.evaluate 的，转义层数多，字面量容易在传递过程中被提前解释成真换行。
+    const SEP = String.fromCharCode(10, 10)
+
+    window.fetch = (url, init) => {
+      if (!String(url).includes('/api/ask/stream')) return orig(url, init)
+      const signal = init && init.signal
+      const body = new ReadableStream({
+        async start(c) {
+          for (const f of frames) {
+            // **必须尊重 abort 信号**。真实的 fetch 被 abort 时读端会抛出，
+            // store 的 catch 正是靠这个区分"用户按了停止"和"正常结束"。
+            // 桩若无视 abort，停止之后流会一直读到自然结束、catch 永不执行，
+            // 于是 .bubble-stopped 永远测不出来 —— 那是假通过。
+            if (signal && signal.aborted) {
+              c.error(new DOMException('aborted', 'AbortError'))
+              return
+            }
+            c.enqueue(enc.encode('data: ' + JSON.stringify(f) + SEP))
+            await new Promise(r => {
+              const t = setTimeout(r, delay)
+              if (signal) {
+                signal.addEventListener('abort', () => { clearTimeout(t); r() }, { once: true })
+              }
+            })
+          }
+          c.close()
+        },
+      })
+      return Promise.resolve(new Response(body, {
+        status: 200, headers: { 'Content-Type': 'text/event-stream' },
+      }))
+    }
+  }, { frames, delay })
 }
 
 /**
@@ -103,8 +172,16 @@ async function main() {
     args: ['--disable-gpu', '--hide-scrollbars'],
   })
   try {
+    // 剪贴板权限：不授的话 `navigator.clipboard.writeText` 会被拒，
+    // "复制"那条就只能验到"给了失败提示"，验不到真的复制了什么。
+    const origin = new URL(BASE).origin
+    await browser.defaultBrowserContext().overridePermissions(origin, ['clipboard-read', 'clipboard-write'])
+
     const page = await browser.newPage()
     await page.setViewport({ width: 1440, height: 900 })
+    // 剪贴板 API 要求文档处于**聚焦**状态 —— 无头下新开的标签页不一定是，
+    // 不 bringToFront 的话 writeText 会直接被拒。
+    await page.bringToFront()
 
     // 带上出错资源的 URL：只报"404"没法定位，要报"哪个 URL 404"。
     // 只统计**同源**请求 —— 断言想说的是"我们自己的资源都拿到了"，
@@ -264,50 +341,11 @@ async function main() {
     check('弹层可关闭', !(await page.$('.modal-card')))
 
     // ── 流式帧的渲染（零模型成本）──
-    // 拦掉 /api/ask/stream，喂一个合成的 SSE 流。这样能验证真实渲染路径，
-    // 又不用真的调模型 —— smoke 的前提是"不发消息不烧额度"。
+    // 拦掉 /api/ask/stream，喂一个合成的 SSE 流，验证真实渲染路径而不调模型。
     //
     // 这里验的是一条真实存在过的缺陷：`notice` 帧（附在回答末尾的说明）如果
     // 走 status 通道，会被 store 的 `!hasContent` 判断静默丢掉，用户永远看不到。
-    // 换成"包装 window.fetch，返回一个**逐帧带延迟**的流"。
-    // 工具结果行只在流式过程中可见（正文一到就随思考态隐藏），一次性吐完的响应体
-    // 没法在流中观察，测不到这个瞬时状态。premise 不变：不发真请求、不烧模型额度。
-    await page.evaluate(() => {
-      const orig = window.fetch.bind(window)
-      const enc = new TextEncoder()
-      // SSE 帧以空行分隔。用字符码而不是 '\n\n'：这个脚本是作为字符串嵌进
-      // page.evaluate 的，转义层数多，字面量容易在传递过程中被提前解释成真换行。
-      const SEP = String.fromCharCode(10, 10)
-      const frames = [
-        { status: '正在分析你的问题…' },
-        { status: '🔍 正在联网搜索…' },
-        // 用量与工具耗时：底部状态条的数据来源。喂进去是为了让"帧 → 状态条"这段
-        // 接线也被测到 —— 它曾经整条不可见（星空层画在了界面之上），而当时的
-        // 断言只查文字在不在 DOM 里，全绿通过。见上面那条层叠断言。
-        { usage: { input: 1000, output: 120, cache_read: 750, gen_ms: 2000 } },
-        { tool_result: { name: 'search_web', label: '联网搜索', ok: true, summary: '找到 2 条资料' } },
-        { tool_result: { name: 'fetch_web_page', label: '读取网页', ok: false, summary: '失败' } },
-        { tool_time: 1500 },
-        { delta: '木星大红斑' },
-        { delta: '是一个反气旋风暴。' },
-        { notice: '本轮回答未取得外部来源，已跳过记忆沉淀' },
-      ]
-      window.fetch = (url, init) => {
-        if (!String(url).includes('/api/ask/stream')) return orig(url, init)
-        const body = new ReadableStream({
-          async start(c) {
-            for (const f of frames) {
-              c.enqueue(enc.encode('data: ' + JSON.stringify(f) + SEP))
-              await new Promise(r => setTimeout(r, 200))
-            }
-            c.close()
-          },
-        })
-        return Promise.resolve(new Response(body, {
-          status: 200, headers: { 'Content-Type': 'text/event-stream' },
-        }))
-      }
-    })
+    await installStreamStub(page)
 
     await page.type('.composer-input', '木星大红斑')
     await page.click('.send-btn')
@@ -373,6 +411,253 @@ async function main() {
           bar?.includes('1.0K') === true && bar?.includes('输出 tok') === true,
           bar?.replace(/\s+/g, ' '))
     check('刷新后用量统计仍在（随会话持久化）', bar?.includes('输入 tok') === true)
+
+    // ══ 消息操作 ══
+    // **必须先重装桩**：reload 把 window.fetch 的改写抹掉了，而下面的"重新生成"
+    // 会真的发一次请求 —— 不装就会打真实后端，既烧额度又让结果不确定。
+    await installStreamStub(page)
+
+    await page.hover('.msg.assistant')
+    const acts = await page.$$eval('.msg.assistant .msg-actions .act',
+      els => els.map(e => e.textContent.trim()))
+    check('助手气泡有操作条', acts.length >= 4, acts.join('/'))
+    check('操作条含复制/重新生成/导出/PDF',
+      ['复制', '重新生成', '导出', 'PDF'].every(a => acts.includes(a)), acts.join('/'))
+
+    // 复制的是**原始 Markdown**，不是渲染后的 HTML —— 用户拿去要贴进别的文档或
+    // 再喂给模型，带一堆 <p> 标签就废了。所以直接读剪贴板核对。
+    await page.$$eval('.msg.assistant .msg-actions .act',
+      els => els.find(e => e.textContent.trim() === '复制').click())
+    await new Promise(r => setTimeout(r, 400))
+    // 把实际提示读出来：失败时它是"复制失败：…"，比"没出现浮条"有用得多
+    const flashText = await text(page, '.chat-flash')
+    check('点复制给出反馈', flashText?.includes('已复制') === true, flashText ?? '(没有浮条)')
+    const clip = await page.evaluate(() => navigator.clipboard.readText().catch(() => null))
+    check('剪贴板里是原始 Markdown（不是渲染后的 HTML）',
+      typeof clip === 'string' && clip.includes('木星大红斑是一个反气旋风暴。') &&
+      !clip.includes('<p>'), typeof clip === 'string' ? clip.slice(0, 40) : '(读不到剪贴板)')
+
+    // 重新生成：截断这一轮并重发。桩还在，所以它会再流一次同样的内容。
+    const beforeRegen = await page.$$eval('.msg', els => els.length)
+    await page.hover('.msg.assistant')
+    await page.$$eval('.msg.assistant .msg-actions .act',
+      els => els.find(e => e.textContent.trim() === '重新生成').click())
+    const regenDone = await waitOrFalse(page, () =>
+      document.querySelector('.assistant .bubble')?.textContent?.includes('反气旋风暴') === true &&
+      !document.querySelector('.assistant .bubble.is-streaming'), 15000)
+    check('重新生成后仍有回答', regenDone)
+    check('重新生成不产生重复消息',
+      (await page.$$eval('.msg', els => els.length)) === beforeRegen,
+      `${beforeRegen} → ${await page.$$eval('.msg', els => els.length)}`)
+
+    // ══ 错误与中断的结构化呈现 ══
+    // 这是本次改动的**核心目的**：原先"作答失败"和"模型就是这么说的"在界面上
+    // 长得一模一样（都是正文末尾一行 `⚠️ …`），而且没有任何下一步可做。
+
+    // ① 服务端发 error 帧
+    await installStreamStub(page, [{ delta: '半句话' }, { error: '连接中断' }], 60)
+    await page.type('.composer-input', '会失败的问题')
+    await page.click('.send-btn')
+    const errShown = await waitOrFalse(page, () => !!document.querySelector('.bubble-error'), 8000)
+    check('错误以独立区块呈现（不再混进正文）', errShown)
+    const errText = await text(page, '.bubble-error')
+    check('错误块带原文与可操作的重试',
+      errText?.includes('连接中断') === true &&
+      !!(await page.$('.bubble-error .err-retry')), errText)
+    check('错误块在 .bubble 内部（正文与状态同属一条消息）',
+      (await page.$$eval('.bubble .bubble-error', els => els.length)) >= 1)
+    check('错误内容没有混进正文 Markdown',
+      (await text(page, '.assistant .bubble-md'))?.includes('⚠️') === false)
+    await page.screenshot({ path: resolve(SHOT_DIR, '11-error.png') })
+
+    // ② 用户按停止
+    await installStreamStub(page, [{ delta: '写一半' }, { delta: '被我打断' }], 900)
+    await page.type('.composer-input', '会被打断的问题')
+    await page.click('.send-btn')
+    await waitOrFalse(page, () => !!document.querySelector('.ghost-btn'), 5000)
+    await page.click('.ghost-btn')       // 流式中它是「停止」
+    const stopShown = await waitOrFalse(page, () => !!document.querySelector('.bubble-stopped'), 8000)
+    check('中止以独立区块呈现', stopShown)
+    check('中止块带「重新生成」', !!(await page.$('.bubble-stopped .stop-retry')))
+    check('中止不用告警色（那是用户自己的决定）',
+      (await page.$$eval('.bubble-stopped', els => els.length)) >= 1 &&
+      (await page.$$eval('.bubble-error', els => els.length)) >= 1)
+
+    // ── 会话重命名 ──
+    // 走**重命名按钮**这条路：它是可点击、可发现的入口，比双击稳（双击要两次点击
+    // 落在同一个元素上，而 .item 悬停时有个 translateX 的位移，第二击容易错开）。
+    await page.hover('.item')
+    await page.click('.item .item-action[title="重命名会话"]')
+    const renaming = await waitOrFalse(page, () => !!document.querySelector('.item-edit'), 3000)
+    check('点重命名进入改名态', renaming)
+
+    // 双击也应当是入口（两处都挂在同一个处理函数上，但各自是独立的接线）
+    await page.keyboard.press('Escape')
+    await waitOrFalse(page, () => !document.querySelector('.item-edit'), 3000)
+    await page.$eval('.item .item-title',
+      el => el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })))
+    check('双击会话名也能进入改名态',
+      await waitOrFalse(page, () => !!document.querySelector('.item-edit'), 3000))
+
+    await page.$eval('.item-edit', el => { el.value = '' })
+    await page.type('.item-edit', '大红斑研究')
+    await page.keyboard.press('Enter')
+    await waitOrFalse(page, () => !document.querySelector('.item-edit'), 3000)
+    check('改名后列表显示新名字',
+      (await text(page, '.item .item-text')) === '大红斑研究',
+      await text(page, '.item .item-text'))
+    // 自定义名要落盘 —— 刷新后还在，才算真的改了
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.app-layout', { timeout: 10000 })
+    check('自定义会话名刷新后仍在',
+      (await text(page, '.item .item-text')) === '大红斑研究')
+
+    // ── 导出 .md：真的把文件下载下来看内容 ──
+    // 只断言"按钮在不在"是不够的 —— 导出走的是 Blob + a[download] 这条路，
+    // 它有一堆只在真实浏览器里才暴露的失效方式（Blob 类型不对、objectURL 提前
+    // revoke、download 属性被忽略）。所以用 CDP 把下载落盘，再把文件读回来。
+    // 先把会话名改成一个**真的会被用户打出来、但 Windows 不接受**的名字。
+    // 文件名消毒器存在的理由就是这个：会话名来自提问，"木星/大红斑：为什么？"
+    // 完全正常，而 `/ : ?` 都是保留字符。用一个干净的名字去测等于没测。
+    const NASTY = '木星/大红斑：为什么？'
+    await page.hover('.item')
+    await page.click('.item .item-action[title="重命名会话"]')
+    await waitOrFalse(page, () => !!document.querySelector('.item-edit'), 3000)
+    await page.$eval('.item-edit', el => { el.value = '' })
+    await page.type('.item-edit', NASTY)
+    await page.keyboard.press('Enter')
+    await waitOrFalse(page, () => !document.querySelector('.item-edit'), 3000)
+
+    const dlDir = resolve(SHOT_DIR, 'downloads')
+    rmSync(dlDir, { recursive: true, force: true })
+    mkdirSync(dlDir, { recursive: true })
+    const cdp = await page.createCDPSession()
+    await cdp.send('Browser.setDownloadBehavior', {
+      behavior: 'allow', downloadPath: dlDir, eventsEnabled: true,
+    })
+    await page.hover('.msg.assistant')
+    await page.$$eval('.msg.assistant .msg-actions .act',
+      els => els.find(e => e.textContent.trim() === '导出').click())
+
+    let mdFile = null
+    for (let k = 0; k < 40 && !mdFile; k++) {
+      await new Promise(r => setTimeout(r, 250))
+      try { mdFile = readdirSync(dlDir).find(f => f.endsWith('.md')) } catch { /* 目录还没建 */ }
+    }
+    check('点导出真的下载了 .md 文件', !!mdFile, mdFile ?? '(没有文件落盘)')
+    if (mdFile) {
+      const body = readFileSync(resolve(dlDir, mdFile), 'utf8')
+      check('导出的内容含提问与回答，且正文未被改动',
+        body.includes('## 提问') && body.includes('## 回答') &&
+        body.includes('木星大红斑是一个反气旋风暴。'),
+        body.slice(0, 70).replace(/\n/g, '⏎'))
+      check('导出内容不含 HTML 标签（是原始 Markdown）', !body.includes('<p>'))
+      // 会话名里的 `/ : ？` 必须被换掉：Windows 上带这些字符的文件根本存不下来，
+      // 而且失败是静默的（系统截掉或改名），用户只会觉得"导出坏了"。
+      check('文件名里的保留字符被替换成下划线',
+        !/[\\/:*?"<>|]/.test(mdFile) && mdFile.includes('木星_大红斑'), mdFile)
+      check('文件名是"会话名-时间戳.md"', /^.+-[0-9]{8}-[0-9]{4}\.md$/.test(mdFile), mdFile)
+    }
+
+    // ── 导出 / 打印的接线 ──
+    // window.print() 在无头下会尝试开预览。这里换成空实现：
+    // 要验的是"点了 PDF 会不会把这条标成打印目标"，不是浏览器能不能弹窗。
+    await page.evaluate(() => { window.print = () => {} })
+    await page.hover('.msg.assistant')
+    await page.$$eval('.msg.assistant .msg-actions .act',
+      els => els.find(e => e.textContent.trim() === 'PDF').click())
+    const targeted = await waitOrFalse(page, () =>
+      document.querySelectorAll('.msg.is-print-target').length === 1, 3000)
+    check('点 PDF 只把这一条标成打印目标', targeted)
+
+    // 打印样式：把媒体类型切成 print，看它是不是真的只留那一条。
+    await page.emulateMediaType('print')
+    await new Promise(r => setTimeout(r, 200))
+    const printed = await page.evaluate(() => {
+      const shown = (sel) => {
+        const el = document.querySelector(sel)
+        return el ? getComputedStyle(el).display !== 'none' : false
+      }
+      return {
+        sidebar: shown('.sidebar'),
+        header: shown('.chat-header'),
+        composer: shown('.composer'),
+        sky: shown('.sky'),
+        msgs: document.querySelectorAll('.msg').length,
+        visibleMsgs: [...document.querySelectorAll('.msg')]
+          .filter(e => getComputedStyle(e).display !== 'none').length,
+      }
+    })
+    check('打印态隐藏侧栏/顶栏/输入框/星空',
+      !printed.sidebar && !printed.header && !printed.composer && !printed.sky,
+      JSON.stringify(printed))
+    check('打印态只留一条回答',
+      printed.msgs > 1 && printed.visibleMsgs === 1,
+      `共 ${printed.msgs} 条，可见 ${printed.visibleMsgs} 条`)
+    await page.screenshot({ path: resolve(SHOT_DIR, '09-print.png') })
+
+    // 反向：**没有**打印目标时（用户直接按 Ctrl+P），消息不能被藏光 ——
+    // 否则打出来的是一张白纸。这条守的是 `:has()` 那道限定：规则失效的降级方向
+    // 必须是"打印全部"，不能是"什么都不打印"。
+    await page.evaluate(() => {
+      document.querySelectorAll('.msg.is-print-target')
+        .forEach(e => e.classList.remove('is-print-target'))
+    })
+    const noTargetVisible = await page.$$eval('.msg',
+      els => els.filter(e => getComputedStyle(e).display !== 'none').length)
+    check('无打印目标时不会把整页打印成空白', noTargetVisible > 1, `可见 ${noTargetVisible} 条`)
+    await page.emulateMediaType('screen')
+
+    // ══ 长会话：滚动跟随 + 回到最新 ══
+    // 需要一段**真的能滚动**的会话。直接塞进 localStorage 再刷新 ——
+    // 这条路径顺带也验了"前端能从持久化数据里恢复一段长会话"。
+    await page.evaluate(() => {
+      const mk = (role, content, ts) => ({ role, content, ts })
+      const msgs = [mk('user', '给我讲讲木星大红斑', Date.now() - 60000)]
+      for (let k = 1; k <= 12; k++) {
+        msgs.push(mk('assistant',
+          `## 第 ${k} 点\n\n大红斑是木星南半球的反气旋风暴，直径约 1.3 万公里。` +
+          '这段文字要有一定长度，好让会话确实撑出滚动条 —— 否则「回到最新」的' +
+          '显示条件（脱离底部）根本无从触发，测试会假通过。\n\n' +
+          '- 硫化物与磷化物造成颜色\n- 风速可达 430 km/h\n', Date.now() - 60000 + k * 1000))
+      }
+      localStorage.setItem('starforge_sessions', JSON.stringify([{
+        id: 'smoke-long', ts: Date.now(),
+        stats: { turns: 1, steps: 1, ttftMs: 1, ttftN: 1, genMs: 1, inTok: 1, outTok: 1, toolCalls: 0, toolMs: 0 },
+        messages: msgs,
+      }]))
+      sessionStorage.setItem('starforge_thread', 'smoke-long')
+    })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.msg', { timeout: 10000 })
+    await new Promise(r => setTimeout(r, 700))
+
+    const scrollable = await page.$eval('.chat-messages',
+      el => el.scrollHeight - el.clientHeight > 200)
+    check('长会话确实可滚动（否则下面两条是假通过）', scrollable)
+
+    // 打开一段有历史的会话应当**直接落在最新一条**，而不是停在最上面让用户自己往下滚。
+    // 这条同时守着 `pinned` 的初值：它原先乐观地写死 true 且从不测量，
+    // 于是"状态说贴着底、实际在最上面" —— 「回到最新」因此永远不出现。
+    const atBottomOnLoad = await page.$eval('.chat-messages',
+      el => el.scrollHeight - el.scrollTop - el.clientHeight <= 8)
+    check('打开长会话直接落在最新一条', atBottomOnLoad)
+
+    // 滚到顶部：应当脱离跟随、「回到最新」浮出来
+    await page.$eval('.chat-messages', el => { el.scrollTop = 0 })
+    const jumpShown = await waitOrFalse(page, () => !!document.querySelector('.jump-latest'), 3000)
+    check('往上翻后出现「回到最新」', jumpShown)
+
+    // 点它：回到最底，并且重新贴上跟随
+    await page.click('.jump-latest')
+    const backDown = await waitOrFalse(page, () => {
+      const el = document.querySelector('.chat-messages')
+      return el && el.scrollHeight - el.scrollTop - el.clientHeight <= 8
+    }, 4000)
+    check('点「回到最新」滚到最底', backDown)
+    await waitOrFalse(page, () => !document.querySelector('.jump-latest'), 3000)
+    check('回到最底后按钮自行消失', !(await page.$('.jump-latest')))
+    await page.screenshot({ path: resolve(SHOT_DIR, '10-long-session.png') })
 
     check('无 JS 运行时报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
 

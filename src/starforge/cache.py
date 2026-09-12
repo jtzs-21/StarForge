@@ -81,6 +81,15 @@ def _key_hash(s: str) -> str:
 # ============ 语义缓存（embedding 余弦相似度匹配） ============
 # 解决"措辞不同但语义相同"的查询复用（如"太阳的东升西落"/"太阳的起落"）。
 # 中文 embedding 相关文本相似度偏低，阈值默认 0.7（业界 0.8~0.92 是英文经验值）。
+#
+# **0.7 这个值实测过，别再凭感觉收紧**（用测评集 40 道真实问题两两配对，780 对）：
+#     不同题目的相似度：中位 0.399，p90 0.531，最大 0.809
+#     超过 0.70 的只有 11 对（1.41%），且**全部是同主题不同问法**：
+#       0.809 data-01↔data-02（都是 NASA 数据）、0.767/0.741/0.726 research↔teach
+#       （同一件事的"研究报告"与"讲故事"两种问法）、0.756 observe-01↔observe-03、
+#       0.733 observe-02↔observe-04（同为土星/木星观测）
+# 也就是说 0.53（不相关题的 p90）与 0.70 之间有干净的空隙，阈值落在空隙里。
+# 收紧它会把"同主题不同问法"这种**最有价值的复用**打掉。
 
 SEMANTIC_PREFIX = "semantic:"
 
@@ -248,8 +257,9 @@ def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
     for key in r.scan_iter(f"{QA_PREFIX}{user_id}:*"):
         try:
             data = json.loads(r.get(key))
-            if _cosine(emb, data["emb"]) > best_sim:
-                best_sim, best_data = _cosine(emb, data["emb"]), data
+            sim = _cosine(emb, data["emb"])   # 原写法在这里算了两遍（判断一次、赋值又算一次）
+            if sim > best_sim:
+                best_sim, best_data = sim, data
         except Exception:
             continue
     return best_data

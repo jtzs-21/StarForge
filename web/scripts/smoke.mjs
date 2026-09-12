@@ -3,12 +3,25 @@
  *
  * 为什么要它：只跑 `vite build` 能证明"编译得出来"，证明不了"页面是好的"。
  * 类型检查同理。这个脚本用系统已有的 Edge/Chrome 打开真实页面，
- * 断言首屏渲染 + 记忆库弹层的打开/加载/关闭。
+ * 断言首屏渲染 + 欢迎页 → 聊天的切换 + 记忆库弹层 + 流式帧的渲染。
  *
  * 不下载浏览器（puppeteer-core + 本机 Edge），**不发消息**（不烧模型额度）。
  *
  * 前提：后端起着（python main.py），前端已构建（npm run build）。
  * 用法：node scripts/smoke.mjs
+ *
+ * ── 两个容易踩的坑，改动前先读 ──
+ *
+ * 1. **`waitUntil` 不能用 `networkidle0`**。它要求"500ms 内零连接"，而欢迎页的
+ *    背景是循环播放的 <video>，会一直占着连接 —— goto 会**永远等不到 idle**，
+ *    30 秒后超时崩掉。自托管也救不了这一点。改用 `domcontentloaded`，
+ *    再显式 waitForSelector 等真正要等的东西。
+ *
+ * 2. **别用 `page.evaluateOnNewDocument` 预置 localStorage**。它在**每次**文档
+ *    加载时都跑，包括后面 persistence 那段的 `page.reload()` —— 会把
+ *    starforge_thread / starforge_sessions / starforge_motion_forced 一并抹掉，
+ *    把"刷新后仍在"那几条断言全部打挂。而且 puppeteer 本来就是临时 profile，
+ *    新开一个 context 就是干净的，不需要它。
  */
 import { existsSync, mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -48,6 +61,35 @@ async function waitOrFalse(page, fn, timeout = 10000) {
   return page.waitForFunction(fn, { timeout }).then(() => true).catch(() => false)
 }
 
+/**
+ * 元素是否**真的可见可点**。
+ *
+ * 只查"在不在 DOM 里"是不够的：欢迎页最容易出的问题正是"文字在 DOM 里、
+ * 框也量得到，但被别的东西盖住 / 透明度是 0" —— 那样所有基于 textContent
+ * 的断言照样全绿，而用户什么都点不到。所以这里量三件事：
+ * 有面积、在视口内、且该点的那个坐标上 elementFromPoint 命中的确实是它（或它的后代）。
+ */
+async function isHitTestable(page, sel) {
+  return page.evaluate(s => {
+    const el = document.querySelector(s)
+    if (!el) return { ok: false, why: '元素不存在' }
+    const r = el.getBoundingClientRect()
+    if (r.width < 2 || r.height < 2) return { ok: false, why: `尺寸过小 ${r.width}x${r.height}` }
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2
+    if (cx < 0 || cy < 0 || cx > innerWidth || cy > innerHeight) {
+      return { ok: false, why: `中心点 (${cx | 0},${cy | 0}) 在视口外` }
+    }
+    const hit = document.elementFromPoint(cx, cy)
+    if (!hit) return { ok: false, why: '命中为空' }
+    const inside = hit === el || el.contains(hit) || hit.closest(s) === el
+    const cs = getComputedStyle(el)
+    return {
+      ok: inside && parseFloat(cs.opacity) > 0.01,
+      why: inside ? `opacity=${cs.opacity}` : `被 ${hit.className || hit.tagName} 盖住`,
+    }
+  }, sel)
+}
+
 async function main() {
   if (!BROWSER) {
     console.error('找不到 Edge/Chrome，跳过冒烟测试')
@@ -64,38 +106,125 @@ async function main() {
     const page = await browser.newPage()
     await page.setViewport({ width: 1440, height: 900 })
 
-    // 带上出错资源的 URL：只报"404"没法定位，要报"哪个 URL 404"
+    // 带上出错资源的 URL：只报"404"没法定位，要报"哪个 URL 404"。
+    // 只统计**同源**请求 —— 断言想说的是"我们自己的资源都拿到了"，
+    // 浏览器自身/扩展发出的第三方噪声不该让它变红。
     const consoleErrors = []
+    const sameOrigin = u => u.startsWith('http://127.0.0.1') || u.startsWith('http://localhost')
     page.on('pageerror', e => consoleErrors.push(String(e)))
     page.on('console', m => { if (m.type() === 'error') consoleErrors.push(m.text()) })
-    page.on('requestfailed', r => consoleErrors.push(`请求失败 ${r.url()}`))
+    page.on('requestfailed', r => {
+      if (sameOrigin(r.url())) consoleErrors.push(`请求失败 ${r.url()}`)
+    })
     page.on('response', r => {
-      if (r.status() >= 400) consoleErrors.push(`HTTP ${r.status()} ${r.url()}`)
+      if (r.status() >= 400 && sameOrigin(r.url())) consoleErrors.push(`HTTP ${r.status()} ${r.url()}`)
     })
 
     console.log(`\n打开 ${BASE}`)
-    const resp = await page.goto(BASE, { waitUntil: 'networkidle0', timeout: 30000 })
+    const resp = await page.goto(BASE, { waitUntil: 'domcontentloaded', timeout: 30000 })
     check('页面返回 200', resp?.status() === 200, `status=${resp?.status()}`)
 
-    // ── 首屏 ──
-    await page.waitForSelector('#app > *', { timeout: 10000 })
-    check('侧栏渲染', !!(await page.$('.sidebar')))
+    // ══ 欢迎页 ══
+    // 首访用户应该落在这里。注意 headless 默认上报 reduce，所以这一段同时也是
+    // "reduce 用户看到的是不是完好的欢迎页"的验证 —— 而用户的 Windows 关掉了
+    // 「动画效果」，浏览器上报的**正是**这个值，所以这里测的就是他的真实处境。
+    await page.waitForSelector('.stage', { timeout: 10000 })
+    check('首访落在欢迎页', !!(await page.$('.stage')))
+    check('欢迎页显示地球', (await text(page, '.title .ent-line')) === 'EARTH')
+    check('欢迎页有字标', (await text(page, '.logo'))?.replace(/\s/g, '') === 'starforge')
+
+    const heroCta = await isHitTestable(page, '.cta-btn')
+    check('欢迎页 CTA 可见可点', heroCta.ok, heroCta.why)
+    // 侧位行星也必须是真能点的按钮，不是装饰
+    const sidePlanet = await isHitTestable(page, '.planet-l')
+    check('侧位行星可见可点', sidePlanet.ok, sidePlanet.why)
+    await page.screenshot({ path: resolve(SHOT_DIR, '00-hero.png') })
+
+    // reduce 下视频应当整块隐藏，由 .hero-sky 的静帧背景顶上 —— 不能是纯色底。
+    // 这条是"C1 类"的回归闸：隐藏了视频却忘了给静帧，页面就变成一块深蓝。
+    const skyBg = await page.$eval('.hero-sky', el => getComputedStyle(el).backgroundImage)
+    check('reduce 下背景有静帧兜底', skyBg.includes('earth-still.webp'), skyBg.slice(0, 60))
+    const videoShown = await page.$eval('.hero-sky video',
+      el => getComputedStyle(el).display !== 'none')
+    check('reduce 下循环视频被隐藏（不播被动运动）', !videoShown)
+
+    // 入场序列跑完之后，页面必须**仍然完好**：CTA 还在、还点得着。
+    // （原始 spec 把隐藏态挂在 .anim 下，这在 reduce 下是安全的；但我们不能
+    //   靠"读一遍代码觉得没问题"来保证它 —— 所以等过 2150ms 的收尾时刻再量一次。）
+    await new Promise(r => setTimeout(r, 2600))
+    const ctaAfter = await isHitTestable(page, '.cta-btn')
+    check('入场收尾后 CTA 依然可见可点', ctaAfter.ok, ctaAfter.why)
+    check('入场收尾后欢迎页还在（没被自己清空）', !!(await page.$('.stage')))
+
+    // 行星切换：点左侧行星应当把它推上主位，且标题跟着换
+    const leftName = await text(page, '.label-l')
+    await page.click('.planet-l')
+    await waitOrFalse(page, n => document.querySelector('.title .ent-line')?.textContent === n, 5000)
+    const nowTitle = await text(page, '.title .ent-line')
+    check('点侧位行星能换主位', nowTitle === leftName, `${leftName} → ${nowTitle}`)
+    // 换回来，免得影响后面的截图与流程
+    await page.evaluate(() => {
+      const btns = [...document.querySelectorAll('.planet')]
+      for (const b of btns) if (b.getAttribute('aria-label')?.includes('EARTH')) b.click()
+    })
+    await waitOrFalse(page, () => document.querySelector('.title .ent-line')?.textContent === 'EARTH')
+
+    // ══ 进聊天 ══
+    await page.click('.cta-btn')
+    const inChat = await waitOrFalse(page, () => !document.querySelector('.stage'), 6000)
+    check('点 CTA 进入聊天（欢迎页退场）', inChat)
+    check('聊天界面已渲染', !!(await page.$('.app-layout .sidebar')))
     check('侧栏含品牌名', (await text(page, '.brand-name')) === 'StarForge')
-    check('欢迎语渲染', (await text(page, '.welcome-title'))?.includes('仰望星空') === true)
     check('输入框存在', !!(await page.$('.composer-input')))
-    check('发送按钮初始禁用', await page.$eval('.send-btn', el => el.disabled))
+    check('发送按钮初始禁用', await page.$eval('.send-btn', el => el.disabled).catch(() => false))
 
     // 层叠：星空层必须是 .app-layout 的**兄弟**。
     // 放进里面去的话，它是"定位元素 + z-index:0"，而侧栏/聊天区是静态元素 ——
     // 同一个层叠上下文里定位元素画在静态元素之上，星空会盖住整个界面。
     // 这个坑真踩过：底部状态条量得到框、elementFromPoint 也命中它，
     // 就是一个像素都不画；而"文字在不在 DOM 里"的断言照样全绿。
+    //
+    // 注意欢迎页的背景层叫 `.hero-sky` 而不是 `.sky` —— 重名会让这条断言失真。
     check('星空层在布局之外（否则会盖住界面）',
           (await page.$$eval('.app-layout .sky', els => els.length)) === 0 &&
           (await page.$$eval('.sky', els => els.length)) === 1)
-    await page.screenshot({ path: resolve(SHOT_DIR, '01-welcome.png') })
+    check('欢迎页的背景层没有占用 .sky 这个名字',
+          (await page.$$eval('.hero-sky', els => els.length)) === 0)
+
+    // ── 动效偏好 ──
+    // 无头 Chrome 默认就上报 reduce —— 而用户的 Windows 关掉了「动画效果」时，
+    // 浏览器上报的**正是**这个值。所以这一段测的就是用户的真实处境，
+    // 不需要去模拟什么。上一版正是在这条路径上完全静默：界面被降级成彻底静止，
+    // 而所有断言照样全绿（它们只查"文字在不在 DOM 里"）。
+    //
+    // 提示条只在**聊天里**出现（欢迎页的静态终态在 reduce 下看着完全正常，
+    // 不需要解释；而且它固定在 top，会压住欢迎页的导航栏）。
+    const noticeText = await text(page, '.motion-notice')
+    check('系统关动画时给出提示条', noticeText?.includes('仍然显示动效') === true,
+          noticeText ?? '(没有提示条)')
+
+    const staticDur = await page.$eval('.orbit-moon.m1', el => getComputedStyle(el).animationDuration)
+    check('未覆盖时动画确实被降级关掉', parseFloat(staticDur) < 0.01, staticDur)
+
+    await page.click('.motion-notice-btn')
+    await waitOrFalse(page, () => !document.querySelector('.motion-notice'))
+    check('点过之后提示条消失', !(await page.$('.motion-notice')))
+    check('点过之后 <html> 挂上 motion-forced',
+          await page.evaluate(() => document.documentElement.classList.contains('motion-forced')))
+    const liveDur = await page.$eval('.orbit-moon.m1', el => getComputedStyle(el).animationDuration)
+    check('覆盖后动画时长恢复正常', parseFloat(liveDur) >= 1, liveDur)
+
+    // 跑马灯是"持续可见的运动"的锚点，所以量它真的在动 ——
+    // 不是查 animation-name 在不在（那正是上面说的"在 DOM 里 ≠ 在动"）
+    const mqA = await page.$eval('.marquee-track', el => getComputedStyle(el).transform)
+    await new Promise(r => setTimeout(r, 700))
+    const mqB = await page.$eval('.marquee-track', el => getComputedStyle(el).transform)
+    check('示例问题跑马灯真的在移动', mqA !== mqB, `${mqA} → ${mqB}`)
 
     // ── 记忆库弹层 ──
+    // 弹层现在挂在 .app-layout **之外**（它原先在里面，z-index:200 被关在布局的
+    // z-index:1 层叠上下文里，欢迎页会盖住它）。所以这里顺带量一下层序：
+    // 弹层必须比星空（z-index:0）和布局（1）都高。
     await page.click('.foot-btn')
     await page.waitForSelector('.modal-card', { timeout: 10000 })
     // 弹层内的数据是异步取的，等 loading 文案消失
@@ -105,6 +234,8 @@ async function main() {
     )
     const body = await text(page, '.mem-body')
     check('弹层打开', !!(await page.$('.modal-card')))
+    check('弹层不在 .app-layout 之内（否则层序被关住）',
+          (await page.$$eval('.app-layout .modal-card', els => els.length)) === 0)
     check('含「跨会话工作记忆」小节', body?.includes('跨会话工作记忆') === true)
     check('含「用户画像」小节', body?.includes('用户画像') === true)
     check('含「主题」小节', body?.includes('主题') === true)
@@ -152,7 +283,7 @@ async function main() {
         { status: '🔍 正在联网搜索…' },
         // 用量与工具耗时：底部状态条的数据来源。喂进去是为了让"帧 → 状态条"这段
         // 接线也被测到 —— 它曾经整条不可见（星空层画在了界面之上），而当时的
-        // 断言只查文字在不在 DOM 里，全绿通过。见下面那条层叠断言。
+        // 断言只查文字在不在 DOM 里，全绿通过。见上面那条层叠断言。
         { usage: { input: 1000, output: 120, cache_read: 750, gen_ms: 2000 } },
         { tool_result: { name: 'search_web', label: '联网搜索', ok: true, summary: '找到 2 条资料' } },
         { tool_result: { name: 'fetch_web_page', label: '读取网页', ok: false, summary: '失败' } },
@@ -192,6 +323,10 @@ async function main() {
           '失败的那条没显示出来')
     check('失败项有独立标记',
           (await page.$$eval('.chat-tool-lines li.failed', els => els.length)) === 1)
+    // 流式期间，用户自己那条气泡**不该**被标成"正在生成"。
+    // 这条是真被踩过的：原先只判"是不是最后一条"，于是用户气泡也带上呼吸蓝光。
+    const userStreaming = await page.$$eval('.msg.user .bubble.is-streaming', els => els.length)
+    check('流式态没有误标到用户气泡', userStreaming === 0, `命中 ${userStreaming} 个`)
     await page.screenshot({ path: resolve(SHOT_DIR, '05-tool-lines.png') })
 
     // 等流**走完**（notice 是最后一帧）再读，否则会在正文刚到、notice 未到时采样
@@ -208,9 +343,20 @@ async function main() {
     // 先等流真正收尾：persist() 在 send() 的 finally 里跑，而 notice 到达时
     // ReadableStream 可能还没 close —— 立刻 reload 会读到未落盘的消息。
     await new Promise(r => setTimeout(r, 800))
-    await page.reload({ waitUntil: 'networkidle0' })
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('.app-layout', { timeout: 10000 })
     const after = await page.$eval('.assistant .bubble', el => el.textContent ?? '').catch(() => '')
     check('notice 刷新后仍保留', after.includes('未取得外部来源'))
+    // 进过聊天之后刷新应当**直接**落在聊天，而不是再被欢迎页拦一次
+    check('已进过聊天，刷新后直接落在聊天', !(await page.$('.stage')))
+    check('动效选择刷新后被记住',
+          await page.evaluate(() => document.documentElement.classList.contains('motion-forced')))
+    check('记下选择后不再重复弹提示条', !(await page.$('.motion-notice')))
+    // 截图前等入场动画收尾：消息带 `cinemaIn 0.52s`，从 opacity:0 淡入。
+    // 不等的话截图恰好落在动画头几十毫秒里，**看起来像是消息没渲染出来** ——
+    // 而同一时刻的 $eval 已经能拿到文本了（DOM 里有、屏幕上没有），
+    // 我第一次就被这张假截图骗去过。等一拍，让截图反映的是稳定态。
+    await new Promise(r => setTimeout(r, 700))
     await page.screenshot({ path: resolve(SHOT_DIR, '06-notice.png') })
 
     // ── 底部状态条 ──
@@ -230,13 +376,87 @@ async function main() {
 
     check('无 JS 运行时报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
 
-    // ── 窄屏 ──
+    // ── 窄屏（此时已在聊天里）──
     await page.setViewport({ width: 420, height: 820 })
     await new Promise(r => setTimeout(r, 300))
     const sidebarHidden = await page.$eval('.sidebar', el => getComputedStyle(el).display === 'none')
     check('窄屏收起侧栏', sidebarHidden)
     check('窄屏显示菜单按钮', await page.$eval('.mobile-only', el => getComputedStyle(el).display !== 'none'))
     await page.screenshot({ path: resolve(SHOT_DIR, '04-mobile.png') })
+
+    // ══ 独立 context ①：入场动效真的会播 ══
+    // 必须新开 context 并在 **goto 之前**设好偏好：整套测试跑在 reduce 下，
+    // 而入场动效在 reduce 下**刻意不播**（这是设计），所以照现在这样跑，
+    // 欢迎页最招牌的那段动画一行都没被验证过。
+    //
+    // 绝不用"给 <html> 硬加 motion-forced"来糊过去 —— 那是伪造条件，
+    // 上一轮的验证失效正是这么来的。
+    {
+      const ctx = await browser.createBrowserContext()
+      const p = await ctx.newPage()
+      try {
+        await p.setViewport({ width: 1440, height: 900 })
+        await p.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'no-preference' }])
+        await p.goto(BASE, { waitUntil: 'domcontentloaded', timeout: 30000 })
+        await p.waitForSelector('.stage', { timeout: 10000 })
+        check('非 reduce 下欢迎页照常渲染', !!(await p.$('.stage')))
+        check('非 reduce 下入场序列被领取',
+              (await p.$eval('.stage', el => el.dataset.heroEntrance)) === 'ran')
+        // 入场期间应当处于 .play（分段动画在跑）
+        const played = await waitOrFalse(p, () => document.querySelector('.stage.play') !== null, 4000)
+        check('入场序列真的开始播放', played)
+        // 收尾后两个类都要被删掉，页面回到作者写死的静态终态（不留残余 transform）
+        const settled = await waitOrFalse(p, () => {
+          const s = document.querySelector('.stage')
+          return s && !s.classList.contains('anim') &&
+                 !s.classList.contains('play') && !s.classList.contains('entering')
+        }, 6000)
+        check('入场收尾后 .entering/.play 被清除（无残留）', settled)
+        const cta = await isHitTestable(p, '.cta-btn')
+        check('非 reduce 下入场后 CTA 仍可见可点', cta.ok, cta.why)
+        await p.screenshot({ path: resolve(SHOT_DIR, '07-hero-motion.png') })
+      } finally {
+        await ctx.close()
+      }
+    }
+
+    // ══ 独立 context ②：欢迎页的窄屏 ══
+    // 上面那段窄屏是在聊天里量的；欢迎页的窄屏是另一套布局（六个断点里的 C 档，
+    // 导航以下改为流式），必须在新 context 里单独看。
+    //
+    // 断言查**具体元素**的越界，不查 document.body.scrollWidth：
+    // 全局有 `html, body { overflow: hidden }`，scrollWidth 永远是干净的，
+    // CTA 跑到屏幕外它照样报 0 溢出。
+    {
+      const ctx = await browser.createBrowserContext()
+      const p = await ctx.newPage()
+      try {
+        await p.setViewport({ width: 420, height: 820 })
+        await p.goto(BASE, { waitUntil: 'domcontentloaded', timeout: 30000 })
+        await p.waitForSelector('.stage', { timeout: 10000 })
+        await new Promise(r => setTimeout(r, 800))
+        const cta = await isHitTestable(p, '.cta-btn')
+        check('窄屏欢迎页 CTA 可见可点', cta.ok, cta.why)
+        const overflow = await p.evaluate(() => {
+          const bad = []
+          for (const sel of ['.cta-btn', '.title', '.lede', '.label-l', '.label-r']) {
+            const el = document.querySelector(sel)
+            if (!el) { bad.push(`${sel} 不存在`); continue }
+            const r = el.getBoundingClientRect()
+            if (r.right > innerWidth + 2 || r.left < -2) {
+              bad.push(`${sel} 横向越界 [${r.left | 0}, ${r.right | 0}] / ${innerWidth}`)
+            }
+          }
+          return bad
+        })
+        check('窄屏欢迎页关键元素没有横向越界', overflow.length === 0, overflow.join('；'))
+        check('窄屏欢迎页显示汉堡按钮',
+              await p.$eval('.burger', el => getComputedStyle(el).display !== 'none'))
+        await p.screenshot({ path: resolve(SHOT_DIR, '08-hero-mobile.png') })
+      } finally {
+        await ctx.close()
+      }
+    }
   } finally {
     await browser.close()
   }

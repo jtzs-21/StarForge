@@ -77,9 +77,12 @@ const chips = computed<Chip[]>(() => {
       <span class="stats-hint">每轮最多 6 次工具调用 · 会话上下文自动保留 · 回答均标注来源</span>
     </template>
     <template v-else>
+      <!-- <b> 用 c.value 当 key：数值一变 Vue 就重建这个元素，CSS 动画随之重放 ——
+           于是"这一帧有新数据"在余光里也看得见。流式过程中数字一直在跳，
+           状态条看起来就是**活的**，而不只是一行静态读数。 -->
       <span v-for="(c, i) in chips" :key="c.key" class="chip" :title="c.hint">
         <span v-if="i" class="sep" aria-hidden="true">·</span>
-        <b>{{ c.value }}</b>
+        <b :key="c.value" class="val">{{ c.value }}</b>
         <span class="unit">{{ c.label }}</span>
       </span>
     </template>
@@ -105,6 +108,12 @@ const chips = computed<Chip[]>(() => {
 }
 .chip:hover { background: var(--color-accent-subtle); color: var(--color-text); }
 .chip b { font-weight: 600; color: var(--color-text); font-variant-numeric: tabular-nums; }
+/* 数值变了就闪一下（keyframes 见上面的 template 注释） */
+.val { animation: valueTick 0.75s var(--ease-out); }
+@keyframes valueTick {
+  0%   { color: var(--color-nebula-2); text-shadow: 0 0 14px var(--color-nebula-2); }
+  100% { color: var(--color-text); text-shadow: none; }
+}
 .unit { font-size: 11px; }
 .sep { color: var(--color-border); margin-right: 2px; }
 </style>

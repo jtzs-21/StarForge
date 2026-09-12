@@ -1,3 +1,44 @@
+/* ═══ 字体（自托管）═══
+   欢迎页的设计语言要求 Prata / Hanken Grotesk / Poppins 三族。原先按提示词写的是
+   从 Google Fonts 拉，但**这台机器上 fonts.googleapis.com 不可达**（curl 直接返回
+   000），于是会静默回退到系统字体 —— 页面不报错，只是长得不是你设计的样子。
+   现在改成从 jsDelivr 的 @fontsource 镜像取同一批拉丁子集，自托管约 90 KB。
+
+   `font-display: swap` 是必需的：字体在首屏是**可见文字**的载体，阻塞到字体就绪
+   会让标题迟迟不出现。用 swap 先拿回退字体顶上，字体到位再换 —— 代价是可能有一次
+   重排，为此欢迎页的入场序列会等 document.fonts.ready（上限 500ms）。
+
+   全部是 latin 子集：Prata **没有 CJK 字形**，中文一路回退到 --font-body 里那串
+   中文字体。所以行星名用拉丁字（EARTH/VENUS/MARS），中文只出现在正文、按钮和导航。 */
+@font-face {
+  font-family: 'Prata'; font-style: normal; font-weight: 400; font-display: swap;
+  src: url('/hero/fonts/prata-400.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Hanken Grotesk'; font-style: normal; font-weight: 400; font-display: swap;
+  src: url('/hero/fonts/hanken-grotesk-400.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Hanken Grotesk'; font-style: normal; font-weight: 500; font-display: swap;
+  src: url('/hero/fonts/hanken-grotesk-500.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Hanken Grotesk'; font-style: normal; font-weight: 600; font-display: swap;
+  src: url('/hero/fonts/hanken-grotesk-600.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Hanken Grotesk'; font-style: normal; font-weight: 700; font-display: swap;
+  src: url('/hero/fonts/hanken-grotesk-700.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Poppins'; font-style: normal; font-weight: 500; font-display: swap;
+  src: url('/hero/fonts/poppins-500.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Poppins'; font-style: normal; font-weight: 600; font-display: swap;
+  src: url('/hero/fonts/poppins-600.woff2') format('woff2');
+}
+
 /* ═══ 设计系统 ═══
    token 名沿用 Giftia（frontend/src/index.css）的那一套，只是**取值**换成了深空：
    一个 :root 就能换掉整站皮肤，组件里不写死任何颜色。
@@ -47,11 +88,28 @@
   --shadow-lg: 0 8px 28px rgba(0, 0, 0, 0.5);
   --shadow-xl: 0 18px 48px rgba(0, 0, 0, 0.62);
   --glow-accent: 0 0 24px rgba(91, 141, 239, 0.28);
-  --font-body: 'Segoe UI', 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  /* 拉丁字形先交给自托管的 Hanken Grotesk，**中文再由后面那串中文重字接住** ——
+     它不是"拉丁专用"，浏览器本来就逐字形回退，所以中文用户看到的仍是苹方/雅黑。
+     欢迎页与聊天区共用同一个 body 字族，是"全量重塑"的一部分：两边字形不一样的话，
+     点进聊天会像换了个站。 */
+  --font-body: 'Hanken Grotesk', 'Segoe UI', 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
   --font-mono: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
+  /* 展示型衬线：欢迎页的字标与行星名。Prata 只有拉丁字形，中文会掉到后面的中文字体 ——
+     所以这套字族只该用在拉丁文本上。 */
+  --font-serif: 'Prata', Georgia, 'PingFang SC', 'Microsoft YaHei', serif;
+  --font-logo: 'Poppins', 'Hanken Grotesk', system-ui, sans-serif;
   --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-out: cubic-bezier(0, 0, 0.2, 1);
   --ease-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
+  /* 电影化转场的缓动：位移与缩放都很小，模糊才是主角。
+     与欢迎页入场序列里那条 --e-quint 是同一个曲线 —— 两处独立选中同一条贝塞尔，
+     说明它确实适合"大块内容从远处落定"这件事。 */
+  --ease-cinema: cubic-bezier(0.22, 1, 0.36, 1);
+  /* 玻璃高光：上沿一道，下沿一道，中间空 —— 见 .liquid-glass */
+  --glass-edge: linear-gradient(180deg,
+    rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.13) 22%,
+    rgba(255, 255, 255, 0) 46%, rgba(255, 255, 255, 0) 58%,
+    rgba(255, 255, 255, 0.10) 80%, rgba(255, 255, 255, 0.34) 100%);
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -111,6 +169,52 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
   }
 }
 
+/* ── 液体玻璃 ──
+   比"半透明底 + 一条灰色描边"强的地方在**描边**：它不是一个颜色，而是一条上下亮、
+   中间透明的渐变，套在 `mask-composite: exclude` 的 1px 内缩环上 —— 于是玻璃看起来
+   有厚度、上沿有高光，而不是一张贴纸。
+
+   （这套渐变环的写法是在 motionsites.ai **站点自身的界面**上量出来的 ——
+   它的导航角标就是这么画的。那个站是个提示词画廊，卡片只给预览图和
+   "Unlock prompt"，页面上没有可读的 CSS；后来给它挂的组件名都是错的，已删。）
+
+   ⚠️ 只给**容器**用（侧栏、顶栏、输入框、弹层）。消息气泡不要用：
+   每条都加 backdrop-filter 就是每一条一个合成层，长会话会明显变卡。 */
+.liquid-glass {
+  position: relative;
+  background: rgba(255, 255, 255, 0.012);
+  background-blend-mode: luminosity;
+  backdrop-filter: blur(18px) saturate(1.2);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  border: none;
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.10);
+  overflow: hidden;
+}
+.liquid-glass::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--glass-edge);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+}
+
+/* ── 电影化入场 ──
+   位移 + 缩放都很小，**模糊**才是主角。从 blur(8px) 浮到清晰，读起来像"聚焦"，
+   比单纯的淡入重得多。（同一个手法在欢迎页的入场序列里也用了。） */
+@keyframes cinemaIn {
+  from { opacity: 0; transform: translateY(14px) scale(0.985); filter: blur(8px); }
+  to   { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+/* backwards 不是 both —— both 会把末帧的 filter: blur(0px) 永久钉住，而 blur(0) ≠ none，
+   等于给元素留一个永久的合成层。详见 components/MessageBubble.vue 的 .msg */
+.cinema-in { animation: cinemaIn 0.52s var(--ease-cinema) backwards; }
+
 /* ── 弹层（通用） ── */
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 200;
@@ -121,10 +225,11 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
 }
 
 .modal-card {
+  position: relative;
   background: var(--color-glass-strong);
   backdrop-filter: blur(24px) saturate(1.2);
   -webkit-backdrop-filter: blur(24px) saturate(1.2);
-  border: 1px solid var(--color-border);
+  border: none;                    /* 描边交给下面的渐变环 —— 它比一根灰线有厚度 */
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-xl);
   width: min(680px, 100%);
@@ -132,21 +237,45 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  animation: modalIn 0.24s var(--ease-bounce);
+  /* 电影化入场：从模糊里浮出来（同 Orbit Engineers 的分屏转场） */
+  animation: modalIn 0.42s var(--ease-cinema);
+}
+.modal-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--glass-edge);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  opacity: 0.75;
+  pointer-events: none;
 }
 
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes modalIn {
-  from { opacity: 0; transform: translateY(16px) scale(0.98); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; transform: translateY(18px) scale(0.975); filter: blur(9px); }
+  to { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
 }
 
 /* ── 动效偏好 ──
    这一版动画比原先多得多（星空漂移、闪烁、流光、轨道）。
    前庭敏感的用户会因为这些被动运动感到不适，系统里那个开关就是为他们设的 ——
-   尊重它不是可选项。关掉之后界面依然完整：星空还在，只是不再动。 */
+   尊重它不是可选项。关掉之后界面依然完整：星空还在，只是不再动。
+
+   `html:not(.motion-forced)` 是**用户显式覆盖**的出口：系统说 reduce、但用户在
+   提示条上按了"仍然显示动效"，`motion.ts` 会给 <html> 加上 .motion-forced，
+   这些规则就不再命中。默认仍然跟随系统 —— 覆盖必须是用户点出来的，不能是默认值。
+
+   这条闸门是踩坑加上的：这台机器的 Windows「动画效果」是关的，而界面上
+   没有任何东西说明"你看到静止是因为系统设置"，于是看起来就像"动效根本没写"。 */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  html:not(.motion-forced) *,
+  html:not(.motion-forced) *::before,
+  html:not(.motion-forced) *::after {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;

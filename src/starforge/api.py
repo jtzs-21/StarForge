@@ -50,10 +50,48 @@ register_exception_handlers(app)
 app.include_router(ask.router)
 app.include_router(memory.router)
 
-# Vite 产物的静态资源（带 hash 的文件名，可长缓存）。目录不存在时跳过，
-# 让 GET / 给出"尚未构建"的明确提示，而不是启动就报错。
+class _CachedStatic(StaticFiles):
+    """给静态资源加上显式的 Cache-Control。
+
+    **Starlette 的 StaticFiles 从不设置这个头**（星 1.6 的 file_response 只构造
+    FileResponse，一行 cache 相关的代码都没有）。原先这里的注释写着"带 hash 的
+    文件名，可长缓存"—— 那句话与事实相反：没有这个头，浏览器只能走启发式新鲜度
+    （约 Last-Modified 至今的 10%），而 `emptyOutDir: true` 让每次构建后所有产物的
+    mtime 都是几秒前，于是新鲜度≈0，**每次加载每个资源都要回来重新验证一遍**。
+
+    两处的 max-age 不同，理由是文件名会不会变：
+    · /assets —— Vite 产物，文件名带内容 hash，改一次名字就变一次。
+      所以 immutable 是安全的（不会把用户卡在旧版本上），给一年。
+    · /hero   —— 欢迎页素材，文件名**不带** hash（earth.mp4 就是 earth.mp4）。
+      给一年的话改了素材就永远生效不了，所以只给一天：够省掉重复往返，
+      又不至于让改动长期卡住。
+    （根路径的 index.html 也不带 hash，它在 index() 里单独设了 no-store。）
+    """
+
+    def __init__(self, *args, max_age: str, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cache_control = max_age
+
+    def file_response(self, *args, **kwargs):
+        resp = super().file_response(*args, **kwargs)
+        resp.headers["Cache-Control"] = self._cache_control
+        return resp
+
+
+# Vite 产物的静态资源。目录不存在时跳过，让 GET / 给出"尚未构建"的明确提示，
+# 而不是启动就报错。
 if (WEB_DIST / "assets").exists():
-    app.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
+    app.mount("/assets", _CachedStatic(
+        directory=WEB_DIST / "assets",
+        max_age="public, max-age=31536000, immutable",
+    ), name="assets")
+
+# 欢迎页的自托管素材（视频/静帧/切图/字体，见 web/scripts/prepare-hero-assets.py）。
+if (WEB_DIST / "hero").exists():
+    app.mount("/hero", _CachedStatic(
+        directory=WEB_DIST / "hero",
+        max_age="public, max-age=86400",
+    ), name="hero")
 
 
 @app.get("/favicon.svg", include_in_schema=False)

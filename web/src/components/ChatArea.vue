@@ -2,6 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import ChatInput from './ChatInput.vue'
 import MessageBubble from './MessageBubble.vue'
+import { goHome } from '../shell'
 import { curSession, state } from '../store'
 import type { Message } from '../types'
 
@@ -34,6 +35,28 @@ const visibleMessages = computed<Message[]>(() => {
 const showWelcome = computed(() => messages.value.length === 0)
 
 /**
+ * 示例问题。分两组是为了两条跑马灯内容不同 —— 同一条内容跑两遍看着像卡了。
+ * 都是这个 agent 真的接得住的问题（覆盖 research / observe / data 三条路由）。
+ */
+const SUGGESTIONS = [
+  '木星大红斑为什么是红色的？',
+  '今晚在北京能看到哪些天体？',
+  '最近有什么值得关注的近地小行星？',
+  '土星环到底是由什么组成的？',
+]
+const SUGGESTIONS_REV = [
+  '黑洞照片是怎么拍出来的？',
+  '费米悖论说的到底是什么？',
+  '火星上曾经有过液态水吗？',
+  '韦布望远镜最近发现了什么？',
+]
+
+/** 填进输入框而不是直接发送：这些都是真会联网的查询，误点一下要等几十秒。 */
+function fill(q: string): void {
+  state.draft = q
+}
+
+/**
  * 内容一变就贴到底。
  *
  * 用 watch + nextTick 而不是在模板里调 scroll：渲染期间读 scrollHeight
@@ -63,6 +86,14 @@ watch(messages, async () => {
           </div>
         </div>
       </div>
+      <!-- 回欢迎页的入口。存在的理由不只是"能回去"：reduce 的用户只能在聊天里
+           看到「仍然显示动效」那条提示，点完之后必须能回到欢迎页，入场才会补播
+           （claimHeroEntrance 每次挂载现算）。没有这个按钮，那条路径就是死的。 -->
+      <button class="icon-btn" title="返回欢迎页" aria-label="返回欢迎页" @click="goHome">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 10.5 12 3l9 7.5" /><path d="M5.5 9.5V21h13V9.5" />
+        </svg>
+      </button>
     </header>
 
     <div ref="scroller" class="chat-messages">
@@ -70,26 +101,44 @@ watch(messages, async () => {
         <div class="welcome-orbit" aria-hidden="true">
           <span class="orbit-ring r1" />
           <span class="orbit-ring r2" />
-          <span class="orbit-moon" />
-          <div class="welcome-icon">
-            <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="9" />
-              <path d="M3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z" />
-            </svg>
-          </div>
+          <div class="welcome-planet"><span class="planet-spot" /></div>
+          <span class="orbit-moon m1" />
+          <span class="orbit-moon m2" />
         </div>
         <h1 class="welcome-title">仰望星空，从提问开始</h1>
         <p class="welcome-text">
           问它任何太空问题——木星大红斑为什么是红的、今晚在你那儿能看到什么、最近的近地小行星数据。回答都带来源。
         </p>
+        <!-- 两条反向跑马灯。除了好看，它还是这个界面上**持续可见**的一处运动：
+             星空漂移再快也是背景，而这是前景里一直在流的东西。
+             点一下把问题填进输入框 —— 不直接发送：这些是真会联网的查询，
+             点错一下就是二三十秒和真金白银。 -->
+        <div class="welcome-marquee" aria-label="示例问题">
+          <div class="marquee">
+            <div class="marquee-track">
+              <button v-for="(q, i) in [...SUGGESTIONS, ...SUGGESTIONS]" :key="`a${i}`"
+                      class="mq-chip" @click="fill(q)">{{ q }}</button>
+            </div>
+          </div>
+          <div class="marquee rev">
+            <div class="marquee-track">
+              <button v-for="(q, i) in [...SUGGESTIONS_REV, ...SUGGESTIONS_REV]" :key="`b${i}`"
+                      class="mq-chip" @click="fill(q)">{{ q }}</button>
+            </div>
+          </div>
+        </div>
       </div>
 
       <template v-else>
+        <!-- `&& m.role === 'assistant'` 不能省：只判"是不是最后一条"的话，**用户自己
+             刚发的那条**在流式期间会被标成 streaming —— 于是它的气泡也带上那道
+             "正在生成"的呼吸蓝光（实测：elementFromPoint 在流式时命中的是用户气泡，
+             className 里带着 is-streaming）。历史消息不该跟着闪，用户消息更不该。 -->
         <MessageBubble
           v-for="(m, i) in visibleMessages"
           :key="i"
           :message="m"
-          :streaming="state.streaming && i === visibleMessages.length - 1"
+          :streaming="state.streaming && m.role === 'assistant' && i === visibleMessages.length - 1"
         />
 
         <!-- 正文到达前先显示思考态：避免用户对着空气泡等十几秒 -->
@@ -160,61 +209,109 @@ watch(messages, async () => {
 /* ── 欢迎页 ── */
 .chat-welcome {
   display: flex; flex-direction: column; align-items: center; justify-content: center;
-  height: 100%; min-height: 340px; gap: 18px; padding: 48px 40px;
+  height: 100%; min-height: 380px; gap: 15px; padding: 36px 40px;
   text-align: center;
 }
+/* 逐个浮出来，不要一起出现 —— 一起出现等于没有主次。
+   逐条指名而不是 `.chat-welcome > *:nth-child(n)`：标题自己挂着两条动画
+   （入场 + 渐变流光），而 `> *:nth-child(2)` 这种选择器特异性比 `.welcome-title`
+   高，会把它的 animation 简写整个盖掉 —— 流光是**静默**消失的，不会报错。
+   指名之后也不再依赖模板里元素的先后顺序。
 
-/* 行星 + 两圈轨道 + 一颗绕行的卫星。轨道用 border 画，
-   卫星靠 rotate 写在轨道层上、再反向 rotate 保持自身不歪。 */
+   填充是 backwards 不是 both（原因见 MessageBubble.vue 的 .msg）：both 会把末帧的
+   `filter: blur(0px)` 永久留在元素上 —— `blur(0)` 不是 `none`，那就是一层永久的
+   合成层。backwards 在延迟阶段照样套用首帧（所以"逐个浮现"的手感不变），
+   但动画结束后元素回到基础样式。 */
+.chat-welcome > .welcome-orbit   { animation: cinemaIn 0.7s var(--ease-cinema) backwards; }
+.chat-welcome > .welcome-text    { animation: cinemaIn 0.7s var(--ease-cinema) 0.24s backwards; }
+.chat-welcome > .welcome-marquee { animation: cinemaIn 0.7s var(--ease-cinema) 0.34s backwards; }
+
+/* 行星 + 两圈轨道 + 两颗卫星。
+   上一版是"图标 + 两个圆环"：纯圆环旋转是**旋转对称**的，转起来看不出任何变化，
+   所以那 26s/44s 的转动在屏幕上等于静止。现在主角是行星本身 —— 球面上的
+   条纹横向流过，那是"球在自转"最直观的样子（真球体的条纹就是这样扫过去的，
+   比旋转一片条纹像得多）。 */
 .welcome-orbit {
   position: relative;
-  width: 132px; height: 132px;
+  width: 148px; height: 148px;
   display: flex; align-items: center; justify-content: center;
 }
 .orbit-ring {
   position: absolute; inset: 0; border-radius: 50%;
   border: 1px solid var(--color-border-soft);
 }
-.r1 { inset: 10px; animation: spin 26s linear infinite; }
-.r2 { inset: -8px; border-style: dashed; animation: spin 44s linear infinite reverse; }
+.r1 { inset: 12px; animation: spin 22s linear infinite; }
+.r2 { inset: -6px; border-style: dashed; animation: spin 34s linear infinite reverse; }
 .r1::after {
   content: ''; position: absolute; top: -3px; left: 50%;
   width: 6px; height: 6px; margin-left: -3px; border-radius: 50%;
   background: var(--color-nebula-2);
-  box-shadow: 0 0 10px var(--color-nebula-2);
+  box-shadow: 0 0 12px var(--color-nebula-2);
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-.orbit-moon {
-  position: absolute; inset: -22px;
-  animation: spin 18s linear infinite;
+/* 行星本体：偏左上的受光 + 右侧与下侧的暗肢，再加一圈**横向**条带。
+   条带是横的不是竖的：竖条纹看着像条形码，而气态巨行星的带纹本来就是纬向的。
+   更重要的是——条带本身**不动**。球体自转时纬向带纹在视觉上是不移动的，
+   移动的是表面特征。第一版让条纹横向流过，那不是在转，那是传送带。 */
+.welcome-planet {
+  position: relative;
+  width: 84px; height: 84px; border-radius: 50%;
+  overflow: hidden;
+  background:
+    repeating-linear-gradient(177deg,
+      rgba(255, 255, 255, 0.11) 0 4px, rgba(255, 255, 255, 0) 4px 10px,
+      rgba(0, 0, 0, 0.13) 10px 13px, rgba(0, 0, 0, 0) 13px 24px),
+    radial-gradient(circle at 34% 30%,
+      #9CBEFF 0%, #4C72C8 30%, #1E3060 64%, #0A1024 100%);
+  box-shadow: inset -9px -7px 20px rgba(0, 0, 0, 0.62), 0 0 44px rgba(91, 141, 239, 0.32);
 }
-.orbit-moon::before {
-  content: ''; position: absolute; top: 50%; left: -2px;
-  width: 5px; height: 5px; margin-top: -2.5px; border-radius: 50%;
-  background: var(--color-text-dim);
-  box-shadow: 0 0 8px rgba(147, 160, 184, 0.8);
+/* 大红斑从东向西掠过 —— 这颗行星在自转，靠的是它。
+   两端淡出：不然会看到斑点在一个硬边上凭空出现又凭空消失。 */
+.planet-spot {
+  position: absolute; top: 47%; left: 0;
+  width: 16px; height: 10px; border-radius: 50%;
+  background: rgba(255, 156, 110, 0.9);
+  box-shadow: 0 0 9px rgba(255, 150, 100, 0.7);
+  animation: spotTransit 10s linear infinite;
+}
+@keyframes spotTransit {
+  0%   { transform: translateX(-18px) scaleX(0.6); opacity: 0; }
+  14%  { transform: translateX(6px) scaleX(1); opacity: 1; }
+  50%  { transform: translateX(42px) scaleX(1); opacity: 1; }
+  86%  { transform: translateX(78px) scaleX(0.7); opacity: 1; }
+  100% { transform: translateX(102px) scaleX(0.6); opacity: 0; }
 }
 
-.welcome-icon {
-  position: relative; color: var(--color-accent);
-  filter: drop-shadow(0 0 18px var(--color-accent-glow));
-  animation: breathe 4.2s ease-in-out infinite;
+/* 两颗卫星：轨道半径与方向都不同 —— 同向同速会看成一颗 */
+.orbit-moon {
+  position: absolute;
+  border-radius: 50%;
+  animation: spin var(--spin) linear infinite;
 }
-@keyframes breathe {
-  0%, 100% { transform: scale(1); opacity: 0.82; }
-  50% { transform: scale(1.05); opacity: 1; }
+.orbit-moon::before {
+  content: ''; position: absolute; top: 50%; left: 0;
+  width: var(--size); height: var(--size);
+  margin-top: calc(var(--size) / -2); margin-left: calc(var(--size) / -2);
+  border-radius: 50%;
+  background: var(--color-text-dim);
+  box-shadow: 0 0 9px rgba(190, 214, 255, 0.85);
 }
+.m1 { inset: -16px; --spin: 13s; --size: 6px; }
+.m2 { inset: 4px; --spin: 8.5s; --size: 4px; animation-direction: reverse; }
+.m2::before { background: var(--color-nebula-2); box-shadow: 0 0 10px var(--color-nebula-2); }
 
 .welcome-title {
   position: relative; font-size: 27px; font-weight: 700;
-  letter-spacing: -0.02em;
+  /* 参考 Orbit Engineers 的负字距：标题收紧一点，"建筑感"就出来了 */
+  letter-spacing: -0.035em;
   /* 蓝紫→青的渐变字，和星云同色系 */
   background: linear-gradient(100deg, var(--color-text) 20%, var(--color-accent-hover) 55%, var(--color-nebula-2) 90%);
   -webkit-background-clip: text; background-clip: text;
   -webkit-text-fill-color: transparent; color: transparent;
   background-size: 220% 100%;
-  animation: titleSheen 9s ease-in-out infinite alternate;
+  animation: cinemaIn 0.7s var(--ease-cinema) 0.14s backwards,
+             titleSheen 6.5s ease-in-out infinite alternate;
 }
 @keyframes titleSheen {
   from { background-position: 0% 50%; }
@@ -225,15 +322,52 @@ watch(messages, async () => {
   max-width: 400px; line-height: 1.75;
 }
 
+/* ── 示例问题跑马灯 ──
+   位移到 -50% 无缝循环，靠的是**内容复制一份 + 用 margin 代替 gap**：
+   用 gap 的话两份之间的间隙只有一处，-50% 就落在了半格上，循环会抖一下。 */
+.welcome-marquee {
+  width: 100%; max-width: 640px;
+  display: flex; flex-direction: column; gap: 8px;
+  margin-top: 6px;
+  /* 两端淡出，而不是硬切一条边 */
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 10%, #000 90%, transparent);
+}
+.marquee { overflow: hidden; }
+.marquee-track {
+  display: flex; width: max-content;
+  animation: marquee 30s linear infinite;
+}
+.marquee.rev .marquee-track { animation-direction: reverse; }
+@keyframes marquee { to { transform: translateX(-50%); } }
+/* 鼠标放上去就停：想点某一颗时它不该从指下跑掉 */
+.welcome-marquee:hover .marquee-track { animation-play-state: paused; }
+
+.mq-chip {
+  flex-shrink: 0;
+  margin-right: 10px;              /* 用 margin 不用 gap，见上面 */
+  padding: 6px 14px;
+  border-radius: var(--radius-full);
+  background: var(--color-glass);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid var(--color-border-soft);
+  font-size: 12.5px; color: var(--color-text-dim);
+  white-space: nowrap;
+  transition: color 0.18s var(--ease-out), border-color 0.18s var(--ease-out),
+              transform 0.18s var(--ease-out);
+}
+.mq-chip:hover {
+  color: var(--color-text);
+  border-color: var(--color-accent);
+  transform: translateY(-2px);
+}
+
 /* ── 思考态 ── */
 .chat-thinking {
   display: flex; align-items: flex-end; gap: 10px;
   margin: 10px 0; padding: 0 32px;
-  animation: slideIn 0.42s var(--ease-bounce);
-}
-@keyframes slideIn {
-  from { opacity: 0; transform: translateY(10px); }
-  to { opacity: 1; transform: translateY(0); }
+  animation: cinemaIn 0.52s var(--ease-cinema);
 }
 .chat-thinking-avatar {
   width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0;
@@ -279,10 +413,12 @@ watch(messages, async () => {
   font-size: 12px; color: var(--color-text-dim);
   position: relative; z-index: 1;
 }
-.chat-tool-lines li { animation: toolLineIn 0.34s var(--ease-spring) both; }
+/* 逐条滑入 + 聚焦：工具结果一条条到齐，是流式过程里最能说明"它真的在干活"
+   的地方，值得给一个看得见的入场 */
+.chat-tool-lines li { animation: toolLineIn 0.4s var(--ease-cinema) backwards; }
 @keyframes toolLineIn {
-  from { opacity: 0; transform: translateX(-6px); }
-  to   { opacity: 1; transform: translateX(0); }
+  from { opacity: 0; transform: translateX(-8px); filter: blur(4px); }
+  to   { opacity: 1; transform: translateX(0); filter: blur(0); }
 }
 .chat-tool-lines .failed { color: var(--color-danger); }
 .chat-thinking-dots { display: flex; gap: 4px; }

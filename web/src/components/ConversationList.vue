@@ -105,13 +105,23 @@ async function onDelete(id: string, ev: Event) {
 .side-head { padding: 20px 18px 14px; }
 .brand { display: flex; align-items: center; gap: 11px; }
 .brand-mark {
+  position: relative;
   width: 38px; height: 38px; border-radius: var(--radius-md);
   display: flex; align-items: center; justify-content: center;
   background: linear-gradient(135deg, var(--color-nebula-1), var(--color-accent) 55%, var(--color-nebula-2));
   color: var(--color-accent-contrast);
   flex-shrink: 0;
+  overflow: hidden;
   animation: brandGlow 5.5s ease-in-out infinite;
 }
+/* 品牌标上转过一道高光。图标本身是静止的，加这一层它才像"在运转" */
+.brand-mark::after {
+  content: '';
+  position: absolute; inset: -50%;
+  background: conic-gradient(from 0deg, transparent 0deg, rgba(255, 255, 255, 0.42) 38deg, transparent 84deg);
+  animation: brandSheen 4.5s linear infinite;
+}
+@keyframes brandSheen { to { transform: rotate(360deg); } }
 @keyframes brandGlow {
   0%, 100% { box-shadow: 0 0 12px rgba(91, 141, 239, 0.25); }
   50%      { box-shadow: 0 0 22px rgba(108, 92, 231, 0.45); }
@@ -158,9 +168,10 @@ async function onDelete(id: string, ev: Event) {
   position: relative;
   display: flex; align-items: center; gap: 4px;
   padding: 3px 4px; border-radius: var(--radius-sm);
-  transition: background 0.12s; cursor: pointer;
+  transition: background 0.16s var(--ease-out), transform 0.16s var(--ease-out);
+  cursor: pointer;
 }
-.item:hover { background: var(--color-surface-hover); }
+.item:hover { background: var(--color-surface-hover); transform: translateX(3px); }
 .item.active { background: var(--color-accent-subtle); }
 /* 当前会话左侧一小段发光竖条：比整行变色更轻，扫一眼就能定位 */
 .item.active::before {
@@ -169,7 +180,9 @@ async function onDelete(id: string, ev: Event) {
   border-radius: 2px;
   background: var(--color-accent);
   box-shadow: 0 0 8px var(--color-accent);
-  animation: barIn 0.28s var(--ease-spring) both;
+  /* backwards 不是 both：同 .msg。both 会把这个恒等的 scaleY(1) 永久留在元素上，
+     而"有 transform"本身就意味着一个层叠上下文。 */
+  animation: barIn 0.28s var(--ease-spring) backwards;
 }
 @keyframes barIn {
   from { transform: scaleY(0.2); opacity: 0; }
@@ -189,9 +202,11 @@ async function onDelete(id: string, ev: Event) {
   width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0;
   display: flex; align-items: center; justify-content: center;
   color: var(--color-text-dim); opacity: 0;
-  transition: opacity 0.12s, background 0.12s, color 0.12s;
+  transform: translateX(4px);
+  transition: opacity 0.16s var(--ease-out), transform 0.16s var(--ease-out),
+              background 0.12s, color 0.12s;
 }
-.item:hover .item-action { opacity: 1; }
+.item:hover .item-action { opacity: 1; transform: translateX(0); }
 .item-action.danger:hover { color: var(--color-danger); background: var(--color-danger-bg); }
 
 .side-foot { padding: 12px 14px 16px; border-top: 1px solid var(--color-border); }

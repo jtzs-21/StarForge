@@ -1,10 +1,37 @@
 <script setup lang="ts">
-import { nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import StatsBar from './StatsBar.vue'
+import { focusComposer } from '../shell'
 import { ask, canRetry, retry, state, stop } from '../store'
 
-const text = ref('')
+// 草稿存在 store 里（欢迎页的示例问题要能写进来），这里只是一层读写代理
+const text = computed({
+  get: () => state.draft,
+  set: (v: string) => { state.draft = v },
+})
 const box = ref<HTMLTextAreaElement | null>(null)
+
+/**
+ * 草稿被**外部**改动时（点了示例问题）把焦点挪过来。
+ * 判据是"改动发生时输入框没有焦点"：打字改草稿时输入框一定有焦点，不会误触发；
+ * 点示例问题时焦点在按钮上，于是自动聚焦，用户可以接着改或直接回车。
+ */
+watch(() => state.draft, () => {
+  const el = box.value
+  if (el && document.activeElement !== el) el.focus()
+})
+
+/**
+ * 外部请求把焦点交给输入框（欢迎页点「进入对话」时）。
+ *
+ * 走计数器而不是让调用方 `document.querySelector('.composer-input').focus()`：
+ * 那样会把 App/欢迎页和这个组件的内部实现焊死在一起，改个类名就静默失效。
+ * 而且焦点要不要落、落在哪个元素上，本来就该由持有 ref 的一方决定。
+ */
+watch(focusComposer, async () => {
+  await nextTick()
+  box.value?.focus()
+})
 
 /** 高度随内容长，但封顶——否则长段落会把输入框撑满整个屏幕。 */
 function autoGrow() {
@@ -34,7 +61,7 @@ function onKeydown(e: KeyboardEvent) {
 
 <template>
   <footer class="composer">
-    <div class="composer-box">
+    <div class="composer-box liquid-glass">
       <textarea
         ref="box"
         v-model="text"
@@ -59,20 +86,39 @@ function onKeydown(e: KeyboardEvent) {
 <style scoped>
 .composer { padding: 14px 32px 12px; background: transparent; flex-shrink: 0; }
 
+/* 基础来自全局 .liquid-glass（描边是一条上亮下亮的渐变环，不是一根灰线）。
+   这里只覆盖底色：它的默认底色是近白的 1%，那是为"压在视频上"设计的；
+   压在我们的深空底上会让输入文字直接坐在星点上，读不清 —— 所以换回深色玻璃。 */
 .composer-box {
   display: flex; align-items: flex-end; gap: 10px;
   background: var(--color-glass);
-  backdrop-filter: blur(18px) saturate(1.15);
-  -webkit-backdrop-filter: blur(18px) saturate(1.15);
-  border: 1.5px solid var(--color-border);
   border-radius: var(--radius-xl);
   padding: 8px 8px 8px 18px;
   box-shadow: var(--shadow-sm);
-  transition: border-color 0.2s var(--ease-out), box-shadow 0.2s var(--ease-out);
+  transition: box-shadow 0.24s var(--ease-out);
 }
 .composer-box:focus-within {
-  border-color: var(--color-accent);
-  box-shadow: 0 0 0 3px var(--color-accent-subtle), var(--glow-accent);
+  box-shadow: 0 0 0 3px var(--color-accent-subtle), var(--glow-accent), var(--shadow-sm);
+}
+/* 聚焦时上沿有一道慢慢横移的极光。只在有焦点时跑 ——
+   常驻的话，正打字时背景里一直有东西在动，反而干扰。 */
+.composer-box::after {
+  content: '';
+  position: absolute;
+  top: 0; left: 0; width: 45%; height: 100%;
+  background: linear-gradient(100deg, transparent, rgba(91, 141, 239, 0.16), transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.3s var(--ease-out);
+}
+.composer-box:focus-within::after {
+  opacity: 1;
+  animation: composerSweep 5.5s ease-in-out infinite;
+}
+@keyframes composerSweep {
+  0%   { transform: translateX(-120%); }
+  70%  { transform: translateX(300%); }
+  100% { transform: translateX(300%); }
 }
 
 .composer-input {

@@ -39,21 +39,34 @@ const html = computed(() => {
   gap: 10px;
   padding: 0 32px;
   margin: 10px 0;
-  animation: msgIn 0.42s var(--ease-spring) both;
-}
-@keyframes msgIn {
-  from { opacity: 0; transform: translateY(10px); }
-  to   { opacity: 1; transform: translateY(0); }
+  /* 电影化入场（keyframes 在 main.css）：位移和缩放都很小，模糊才是主角。
+     原先只有 10px 平移 + 淡入，在深色底上几乎察觉不到；从 blur 里浮出来才有"落定"的重量。
+
+     填充模式是 **backwards 不是 both**：both 会把末帧的 `filter: blur(0px)` 永久钉在元素上，
+     而 `blur(0)` 不等于 `none` —— 于是**每条消息常驻一个合成层**（实测 computed filter
+     一直是 `blur(0px)`）。长会话下这是实打实的开销，滚动时也容易出现陈旧图层的残影。
+     backwards 只在前摇阶段套用首帧，动画结束后回到基础样式（没有 filter）。 */
+  animation: cinemaIn 0.52s var(--ease-cinema) backwards;
 }
 .msg.user { justify-content: flex-end; }
 
 .avatar {
+  position: relative;
   width: 34px; height: 34px; border-radius: 50%;
   background: linear-gradient(135deg, var(--color-nebula-2), var(--color-accent));
   color: var(--color-accent-contrast); flex-shrink: 0;
   display: flex; align-items: center; justify-content: center;
   box-shadow: 0 0 16px var(--color-accent-glow);
+  overflow: hidden;
 }
+/* 头像上缓慢转过的一道高光 —— 静止的渐变色块和"活着的发光体"差别就在这一层 */
+.avatar::after {
+  content: '';
+  position: absolute; inset: -50%;
+  background: conic-gradient(from 0deg, transparent 0deg, rgba(255, 255, 255, 0.35) 40deg, transparent 90deg);
+  animation: avatarSheen 5.5s linear infinite;
+}
+@keyframes avatarSheen { to { transform: rotate(360deg); } }
 
 .bubble {
   max-width: min(720px, 78%);
@@ -70,24 +83,39 @@ const html = computed(() => {
   border-bottom-right-radius: 4px;
   color: var(--color-text);
 }
+/* 助手气泡的描边用 .liquid-glass 那套渐变环，但**不加 backdrop-filter**：
+   每条消息一个合成层，长会话会明显变卡。环本身是纯绘制，便宜得多。 */
 .assistant .bubble {
+  position: relative;
   background: var(--color-assistant-bubble);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid var(--color-border);
+  border: none;
   border-radius: var(--radius-lg);
   border-bottom-left-radius: 4px;
   color: var(--color-text);
 }
-/* 正在生成的那一条：描边泛一点蓝光，好让"还在写"和"写完了"一眼可分。
+.assistant .bubble::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: var(--glass-edge);
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  opacity: 0.5;
+  pointer-events: none;
+}
+/* 正在生成的那一条：描边亮起来 + 外泛蓝光，好让"还在写"和"写完了"一眼可分。
    只给最后一条加 —— 历史消息不该跟着闪。 */
+.assistant .bubble.is-streaming::before { opacity: 1; }
 .assistant .bubble.is-streaming {
-  border-color: var(--color-border-soft);
   animation: bubbleGlow 2.8s ease-in-out infinite;
 }
 @keyframes bubbleGlow {
   0%, 100% { box-shadow: var(--shadow-sm), 0 0 0 rgba(91, 141, 239, 0); }
-  50%      { box-shadow: var(--shadow-sm), 0 0 22px rgba(91, 141, 239, 0.28); }
+  50%      { box-shadow: var(--shadow-sm), 0 0 26px rgba(91, 141, 239, 0.34); }
 }
 
 /* Markdown 排版 */

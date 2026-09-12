@@ -114,11 +114,32 @@ Starlette 的 `add_middleware` 是**前插**（最后 add 的在最外层），�
 | 2.6 隐式耦合 | 抽出 `safety.blocked_message()`，函数注释写明"不要设 name 及原因"；补两条测试钉住 |
 | 2.7 中间件顺序 | 先 add 鉴权、后 add CORS（使 CORS 在最外层）；注释改成实际规则 + 为什么要这个顺序 |
 
-## 四、最终成果
+## 四、改动清单
+
+### 新增文件
+
+| 文件 | 作用 |
+|---|---|
+| `tests/test_astronomy.py` | 观星计算单测 13 条。含 `frozen` fixture（冻结时钟 + 桩掉日落查询），让测试走完整 `plan_observation` 而不是只测单元 |
+| `tests/test_api_middleware.py` | 中间件顺序单测 5 条。断言**响应头**而不是读 `add_middleware` 的调用顺序 |
+| `tests/test_semantic_cache_switch.py` | 语义缓存开关单测 7 条（读侧 + 写侧都关、可逆） |
+
+（`src/starforge/tools/contract.py` 与 `tests/test_tool_contract.py` 见 [阶段 2 文档](2026-09-12-stage2-orchestration.md)，为同一次改动。）
+
+### 修改文件
+
+| 文件 | 改了什么 |
+|---|---|
+| `src/starforge/astronomy.py` | ① import 从 `moon_phase` 换成 `fraction_illuminated`；② `_MOON_PHASES` 标签表按**真实月照**单调重划分（原表按相位角划分，与真实月照近乎相反），名称不区分盈/亏；③ 月照计算改用 `fraction_illuminated(_eph, "moon", t)`；④ 新增纯函数 `_visible_run(rows, start)` 返回连续可见区间；⑤ 可见时长文案改为三种：不足 1 小时 / 约 N 小时（之后落下）/ ≥ N 小时（窗口末尾仍可见） |
+| `src/starforge/cache.py` | ① 阈值定义处补上 **780 对实测分布**的注释与"不要收紧"的结论；② `qa_get` 里重复计算两遍的 `_cosine` 改为只算一次 |
+| `src/starforge/middleware/safety.py` | 抽出 `blocked_message(reason, tool_call_id)`，函数注释写明"**不要给它设 name 字段**"及原因（name 是"工具真的跑过"的唯一标志） |
+| `src/starforge/api.py` | 交换两个 `add_middleware` 的调用顺序（先鉴权、后 CORS），使 CORS 落在最外层；注释改成实际规则 + 为什么要这个顺序 |
+
+## 五、最终成果
 
 | 项 | 结果 |
 |---|---|
-| 新增测试 | 观星 13 条、工具契约 15 条、安全耦合 2 条、中间件顺序 5 条 |
+| 新增测试 | 观星 13 条、缓存开关 7 条、中间件顺序 5 条（工具契约 15 条、安全耦合 2 条见阶段 2 文档） |
 | 全量测试 | 223 通过 |
 | 用户可见修复 | 月照提示不再反向；可见时长不再高报；401 能带 CORS 头 |
 | 保留的结论 | 缓存阈值 0.7 **不该动**（有实测依据，写在代码里） |
@@ -131,7 +152,7 @@ Starlette 的 `add_middleware` 是**前插**（最后 add 的在最外层），�
 | 摘掉"跳过失败工具" | 3 条失败 |
 | 换回宽松的拒绝信号词表 | 4 条失败（见阶段 4 文档） |
 
-## 五、未做（诚实声明）
+## 六、未做（诚实声明）
 
 - **前缀缓存优化**：计划里写的是"固定指令放最前、易变内容放最后，让前缀逐字节一致"。
   读代码确认当前专家的 system prompt **恰好相反**——可变内容（记忆/画像/历史）

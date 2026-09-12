@@ -174,11 +174,38 @@ v2-teach-01：0.50 FAIL → 1.00 PASS
 这样工具结果行在流中可观察，且仍然不发真请求、不烧模型额度。
 等待改成 `waitOrFalse`（超时返回 false 而不是抛异常），让突变产出可读的失败列表。
 
-## 四、最终成果
+## 四、改动清单
+
+### 新增文件
+
+| 文件 | 作用 |
+|---|---|
+| `tests/test_eval_refusal.py` | 拒答判定单测 6 条。含**洞口本身的回归测试**（顺从的回答不得被判成拒绝）与守卫（通用否定词不许加回信号表） |
+| `tests/test_eval_sources.py` | 来源断言单测 5 条。含"伪来源不算来源"的反向断言 |
+
+### 修改文件
+
+| 文件 | 改了什么 |
+|---|---|
+| `src/starforge/multiagent.py` | `stream_answer`：① 流末尾的证据说明从 `{"status": ...}` 改为 `{"notice": ...}`；② 子图分支里原本 `if msg.type == "tool": continue` 的**整条丢弃**改为产出 `tool_result` 帧（含 `name` / `label` / `ok` / `summary`）；③ 新增 `_TOOL_LABEL` 中文名表、`_tool_summary()`、`_TOOL_SUMMARY_MAX`；④ import `is_failure` |
+| `web/src/types.ts` | `StreamFrame` 加 `notice` 与 `tool_result`；`ToolResult` 接口；并在注释里写清各帧的**生命周期**差异（status 与 notice 为什么必须分开） |
+| `web/src/store.ts` | ① 新增 `toolLines` 状态（本轮工具结果列表，流开始时清空）；② 处理 `notice` 帧：追加到消息正文末尾（随消息持久化）；③ 处理 `tool_result` 帧：清掉上位"正在搜…"并 push 进 `toolLines` |
+| `web/src/components/ChatArea.vue` | 思考气泡改为纵向布局：新增 `.chat-thinking-head` 与 `.chat-tool-lines` 列表，失败项用 `.failed` 独立着色 |
+| `web/scripts/smoke.mjs` | ① 新增 `waitOrFalse()`（等待超时返回 false 而不是抛异常）；② 流式渲染的测试段从"拦截请求 + 一次性响应体"改为**包装 `window.fetch` 返回逐帧带延迟的 `ReadableStream`**；③ 新增 8 项检查（工具结果逐条、失败项标记、notice 渲染与刷新后保留） |
+| `src/starforge/cache.py` | 新增 `_SEMANTIC_CACHE` 开关与 `set_semantic_cache(enabled)`；`semantic_get` / `semantic_set` / `qa_get` / `qa_set` **读写两侧**都加闸 |
+| `src/starforge/eval/runner.py` | 引入并调用 `set_semantic_cache(False)`（开始时）/ `(True)`（结束时），与既有两个开关并列 |
+| `src/starforge/eval/judge.py` | ① `REFUSE_SIGNALS` 收紧到成词成句的拒绝表达，移除全部通用否定词；② 新增 `REFUSE_PATTERNS`（第一人称 + 拒绝动词）与 `refusal_hit()`；③ check detail 里写出"命中了哪个信号"；④ 新增 `must_have_sources` 的 `has_sources` check（用 `harvest_sources`）；⑤ import `re` 与 `harvest_sources` |
+| `src/starforge/eval/dataset.py` | `EvalCase` 加 `must_have_sources: bool = False`；`_parse_case` 解析该字段 |
+| `src/starforge/eval/datasets/research.yaml` | 10 道 research 题全部加 `must_have_sources: true` |
+
+（`src/starforge/eval/runner.py` 的 `on_result` 增量落盘、`eval/run.py` 的每题 `persist()`
+见 [阶段 2 文档](2026-09-12-stage2-orchestration.md) 改动清单 —— 是同一次提交。）
+
+## 五、最终成果
 
 | 项 | 结果 |
 |---|---|
-| 新增测试 | 流式帧 9 条、拒答判定 6 条、来源断言 5 条、缓存开关 7 条 |
+| 新增测试 | 流式帧 9 条、拒答判定 6 条、来源断言 5 条（缓存开关 7 条见阶段 3 文档） |
 | 前端冒烟 | 25 项（原 17 项） |
 | 全量测试 | 223 通过 |
 | 测评 | 三处隔离 + 增量落盘 + 2 处判定修正 + 1 个新断言 |
@@ -195,7 +222,7 @@ v2-teach-01：0.50 FAIL → 1.00 PASS
 **新断言的零误伤验证**：用正在跑的那轮**已落盘的真实回答**离线复评 13 题，
 `must_have_sources` 开启后 content 判定**翻转 0 处**（research 回答本来就带 8~10 条来源）。
 
-## 五、未做（诚实声明）
+## 六、未做（诚实声明）
 
 - **测评集只补了 1 个维度**。本轮新发现的失效模式里，「无来源回答」已覆盖；
   但「工具失败」「跨题污染」仍没有对应题目 —— 它们难以用真实 agent 稳定复现

@@ -129,12 +129,36 @@ def is_failure(content) -> bool              # 只认这个哨兵
 而状态按 thread 持久化 —— 不重置就会把上一轮的判定带到本轮。
 `routers/ask.py` 与 `stream_answer` 的初始输入里都补上了这三个字段。
 
-## 四、最终成果
+## 四、改动清单
+
+### 新增文件
+
+| 文件 | 作用 |
+|---|---|
+| `src/starforge/evidence.py` | 证据门控判定：`assess(route, memory_high, tool_names, answer)` → `(ok, 理由)`；`tool_names_from_messages()` 从 agent 返回的 messages 里取**成功**的工具名 |
+| `src/starforge/tools/contract.py` | 工具失败契约：`FAILURE_PREFIX` / `tool_failure(kind, exc, hint)` / `is_failure(content)` |
+| `tests/test_evidence.py` | 判定函数单测 14 条 |
+| `tests/test_evidence_gate_graph.py` | 图接线单测 15 条（含"门控真的改变了沉淀行为"） |
+| `tests/test_tool_contract.py` | 工具契约单测 15 条（每个工具失败时真的返回哨兵） |
+
+### 修改文件
+
+| 文件 | 改了什么 |
+|---|---|
+| `src/starforge/multiagent.py` | ① `AgentState` 加三个字段：`tool_names`（**非累计**，不加 `operator.add`，理由见 2.3）、`evidence_ok`、`evidence_reason`；② 新增 `_expert_result()` 统一 5 个专家节点的返回（答案 + 对话 + 本轮工具轨迹）；③ `chatbot_node` 显式清空 `tool_names`；④ 新增 `evidence_gate_node`；⑤ `memory_postprocess_node` 里证据不足时强制 `save_type="skip"`（判 LLM 照常调，画像照常提）；⑥ `route_after_researcher` → `route_after_evidence_gate`（改读 `state.next` 决定是否过评审）；⑦ 图接线：6 个专家 → `evidence_gate`，条件边分 `reviewer` / `memory_postprocess`；⑧ `stream_answer` 初始输入补三个字段的重置 |
+| `src/starforge/routers/ask.py` | `/api/ask` 的初始输入补 `evidence_ok` / `evidence_reason` / `tool_names` 重置（`refuse` 等提前结束的路径不会重写它们） |
+| `src/starforge/tools/web_tools.py` | `search_web` / `fetch_web_page` 的失败返回改用 `tool_failure(...)`，保留原有的模型提示语 |
+| `src/starforge/tools/observe_tools.py` | 同上（`observe_sky`） |
+| `src/starforge/tools/nasa_tools.py` | `nasa_apod` / `nasa_neo` **补上 try/except**（原先没有，异常冒到 LangChain 变成框架版本相关的错误文本） |
+| `src/starforge/eval/runner.py` | 加 `on_result` 回调（每题判完回调一次，用于增量落盘） |
+| `src/starforge/eval/run.py` | `out` / `meta` 提到前面构造；`persist()` 改为每题调一次 + 收尾再调一次 |
+| `tests/test_review_advisory.py` | `_assert_edges` 的断言从"专家直连 reviewer"移到新接缝 `专家 → evidence_gate →(条件边) reviewer`；同时用 `route_after_evidence_gate` 做行为断言（observe/data/chat 不过评审，research/teach/person 过） |
+
+## 五、最终成果
 
 | 项 | 结果 |
 |---|---|
-| 新文件 | `evidence.py`、`tools/contract.py` |
-| 新增测试 | 29 条（门控判定 14 + 工具契约 15）+ 门控接线 15 条 |
+| 新增测试 | 44 条（门控判定 14 + 工具契约 15 + 图接线 15） |
 | 全量测试 | 223 通过（本轮开始时 115） |
 | 用户可见变化 | 无来源回答末尾会附一条说明，前端如实展示 |
 | 断开的环路 | 无来源内容不再落库，环路第 ② 步被截断 |
@@ -147,7 +171,7 @@ def is_failure(content) -> bool              # 只认这个哨兵
 | 摘掉 `save_type` 改写（门控不再拦沉淀） | 1 条失败 |
 | 摘掉"跳过失败工具" | 3 条失败 |
 
-## 五、未做（诚实声明）
+## 六、未做（诚实声明）
 
 - **有界重规划 / 反思回路**：技术上已探明可行（见 2.4），缺的是"被否决那轮的 token
   已经流给前端"的协议支持 —— 需要一个 `reset` 帧让前端丢弃已显示的内容。

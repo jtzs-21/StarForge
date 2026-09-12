@@ -267,7 +267,12 @@ python -m starforge.eval.run --seed --clean-redis
 python -m starforge.eval.run --mock          # 离线验证判定引擎，秒级
 #    跑完在 eval-runs/<时间戳>/ 出 report.md 与 summary.json
 #    每题增量落盘：跑到一半被 Ctrl-C / 余额耗尽时，已跑完的题还在
-#    最近一次基线：40/40，均分 1.00，INVALID 0，记忆污染 0
+#    最近一次：40/40，均分 1.00，INVALID 0（eval-runs/stage7-full）
+#    **但要连同这条一起读**：这 40 题全是 stage=neutral 的冷库题，
+#    seed_topic / expects_memory_high 一个都没用上（--seed 预置了种子记忆，
+#    但没有一道题会去消费它们）。所以它是**冷库场景**的回归网
+#    （路由 / 工具轨迹 / 回答内容），**测不了"记忆检索有没有退化"**。
+#    唯一与记忆有关的信号是反向的：冷库题意外命中记忆（contaminated_by_memory）。
 #    **但要连同这个说明一起读**：评测集今天在两处被更正经过 ——
 #      · v2-data-02 的题面补上日期（原先要求一个需要日期才能调用的工具、却不给日期，
 #        模型唯一的"通过方式"是编造生日；它实际答的"请告诉我生日"是完全正确的）

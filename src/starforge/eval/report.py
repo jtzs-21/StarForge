@@ -2,12 +2,14 @@
 
 """
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
 
+logger = logging.getLogger(__name__)
 console = Console()
 
 # 状态符号
@@ -105,15 +107,13 @@ def render_report(results: list[dict], out_md: Path | None = None) -> None:
             f"| {'✓' if c['precondition_ok'] else '!'} | {c['status']} |"
         )
 
-    console.print(table)
-
     quality_note = f"，质量均分 {report.avg_quality:.2f}" if any(r.get("quality_score") for r in report.results) else ""
-    console.print(
-        f"\n[bold]汇总：[/] {report.total} 题 → [green]通过 {report.passed}[/green] / "
-        f"[red]失败 {report.failed}[/red] / [yellow]INVALID {report.invalid}[/yellow]"
-        f"（通过率 {report.pass_rate:.0%}，均分 {report.avg_score:.2f}{quality_note}）"
-    )
 
+    # **先把文件写掉，再打印控制台。**
+    # 顺序是有意的：2026-09-12 的一次 40 题测评跑完 40/40 之后，最后这步
+    # `console.print(table)` 在 GBK 控制台上因无法编码 `✓` 抛了 UnicodeEncodeError
+    # —— 而报告 md 写在它**之后**，于是一小时的测评结果只剩 summary.json，
+    # 人读的报告没了。**纯显示层的失败不该吞掉产物。**
     if out_md:
         out_md.write_text(
             "\n".join(lines) + "\n\n" +
@@ -121,7 +121,24 @@ def render_report(results: list[dict], out_md: Path | None = None) -> None:
             f"（通过率 {report.pass_rate:.0%}，均分 {report.avg_score:.2f}{quality_note}）\n",
             encoding="utf-8",
         )
-        console.print(f"[dim]markdown 报告已存：{out_md}[/dim]")
+
+    # 控制台这一步整段兜底：表格里全是 ✓/✗/∅ 这类符号，而 Windows 控制台
+    # 未必编码得了。它只是给人看的，失败不该让整条命令以非零码收场。
+    try:
+        console.print(table)
+        console.print(
+            f"\n[bold]汇总：[/] {report.total} 题 → [green]通过 {report.passed}[/green] / "
+            f"[red]失败 {report.failed}[/red] / [yellow]INVALID {report.invalid}[/yellow]"
+            f"（通过率 {report.pass_rate:.0%}，均分 {report.avg_score:.2f}{quality_note}）"
+        )
+        if out_md:
+            console.print(f"[dim]markdown 报告已存：{out_md}[/dim]")
+    except Exception as exc:      # noqa: BLE001 —— 显示层，任何异常都不该让命令失败
+        print(f"[汇总] {report.total} 题 → 通过 {report.passed} / 失败 {report.failed} / "
+              f"INVALID {report.invalid}（通过率 {report.pass_rate:.0%}，均分 {report.avg_score:.2f}）")
+        if out_md:
+            print(f"[报告] {out_md}")
+        logger.warning("控制台表格打印失败（结果文件不受影响）: %s", exc)
 
 
 def render_detail(results: list[dict]) -> None:

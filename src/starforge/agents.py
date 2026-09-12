@@ -12,6 +12,7 @@ from langchain_deepseek import ChatDeepSeek
 from starforge.config import settings
 from starforge.middleware.logger import make_model_log, tool_monitor, usage_log
 from starforge.middleware.safety import safety_middleware
+from starforge.tools.memory_tools import memory_save, memory_search
 from starforge.tools.nasa_tools import nasa_apod, nasa_neo
 from starforge.tools.observe_tools import observe_sky
 from starforge.tools.web_tools import fetch_web_page, search_web
@@ -165,13 +166,58 @@ def build_data_researcher():
     )
 
 
-# 注：记忆沉淀不走 LLM agent。原先 build_memory_creator / build_memory_updater
-# 各起一个 create_agent 做"压缩/合并"，产出的内容再交给 mem0 的 infer=True 做第二次
-# 抽取——两层都不可控（实测把中文翻成英文、把"今晚21:40"当知识存）。
-# 中间有一段时间改成了自建提炼（starforge.extraction），**该模块已于 2026-09-12
-# 随"换回 mem0"删除**。现在是一次调用：save_research → mem0 的 add(infer=True)，
-# 中文/时效规则作为 custom_instructions 传下去。
-# 见 multiagent._memory_creator_worker / _memory_updater_worker。
+def build_memory_creator():
+    """记忆创建专家：**把长回答压缩成精炼摘要**，再调 `memory_save` 落库。
+
+    **2026-09-12 从 `43da9e7^` 原样取回**，同时恢复 `tools/memory_tools.py`。
+
+    它为什么必须存在（这是恢复它的理由）：它是**压缩层**。换回 mem0 之后，
+    长回答由 `save_research` 直接 `split_text` 切块喂给 `add(infer=True)`，
+    mem0 的提示词写着 "When in doubt, extract"，于是实测**一个问题沉淀了 44 条**，
+    里面混着 Markdown 标题（`## 🔍 主要发现`）和来源 URL 行。
+    原版之所以没这个问题，就是因为长回答先在这里被压成一小段摘要，
+    `save_research` 拿到的是短文本、切不出多块。
+
+    `43da9e7` 删它时的理由是"creator 压缩 + mem0 再抽一层，两层都不可控"——
+    那个批评针对的是**当时把落库决策交给 mem0**（它会翻成英文、把时效当知识存）。
+    现在落库那层已经由 `save_research` 的 `_EXTRACT_INSTRUCTIONS` 约束住了
+    （中文/时效/不泛化），所以这里只留"压缩"这一个职责。
+    """
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[memory_save],
+        middleware=[safety_middleware, tool_monitor, make_model_log("memory_creator")],
+        system_prompt=(
+            "你是记忆创建专家。用户会给你一段研究回答，请**压缩成精炼摘要**后存入记忆库。\n"
+            "务必保留：核心结论、关键数据、重要发现；能覆盖问题即可，**不要过度展开**。\n"
+            "只写知识本身 —— 不要保留 Markdown 标题、列表符号、来源小节或 URL；\n"
+            "不要写时效数据（日期、某点几分、今晚可见、月相、照明度、观测角度）。\n"
+            "处理完后调用 memory_save(content=处理后内容, topic=主题) 工具存入记忆库。"
+        ),
+    )
+
+
+def build_memory_updater():
+    """记忆更新专家：把旧记忆与新内容**合并**成一个更完整的版本再落库。
+
+    同样从 `43da9e7^` 取回。合并而非替换 —— 与 mem0 的 ADD-only 模型一致
+    （`multiagent._memory_updater_worker` 不再删除旧条目）。
+    """
+    model = _build_llm()
+    return create_agent(
+        model=model,
+        tools=[memory_save, memory_search],
+        middleware=[safety_middleware, tool_monitor, make_model_log("memory_updater")],
+        system_prompt=(
+            "你是记忆更新专家。用户会给你旧记忆和新内容。\n"
+            "请把两者**合并**成一个更完整、更精炼的版本：保留旧记忆的重要信息，"
+            "补上新内容的增量，去掉重复。核心结论、关键数据、重要发现不能丢。\n"
+            "只写知识本身 —— 不要保留 Markdown 标题、列表符号、来源小节或 URL；\n"
+            "不要写时效数据（日期、某点几分、今晚可见、月相、照明度、观测角度）。\n"
+            "合并完后调用 memory_save(content=合并后内容, topic=主题) 工具存入记忆库。"
+        ),
+    )
 
 
 def build_science_teacher(enable_search: bool = True):
@@ -241,6 +287,8 @@ def build_celebrity(enable_search: bool = True):
 # Agent 单例（模块加载时构建一次，复用）
 researcher_agent = build_researcher()
 researcher_agent_memory = build_researcher(enable_search=False)
+memory_creator_agent = build_memory_creator()
+memory_updater_agent = build_memory_updater()
 observer_agent = build_observer()
 data_researcher_agent = build_data_researcher()
 science_teacher_agent = build_science_teacher()

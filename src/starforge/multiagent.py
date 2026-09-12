@@ -46,6 +46,8 @@ from starforge.agents import (
     celebrity_agent,
     celebrity_agent_memory,
     data_researcher_agent,
+    memory_creator_agent,
+    memory_updater_agent,
     observer_agent,
     researcher_agent,
     researcher_agent_memory,
@@ -61,6 +63,7 @@ from starforge.memory import (
     load_working_memory,
     save_profile,
     save_research,
+    save_topic_sources,
     save_working_memory,
     search_research,
 )
@@ -493,28 +496,30 @@ def memory_creator_node(state: AgentState) -> dict:
     return {}
 
 
-def _write_items(state: dict, topic: str, answer: str) -> int:
-    """把整段回答交给记忆层沉淀，返回**实写条数**。
+def _run_memory_agent(agent, instruction: str, topic: str, answer: str) -> None:
+    """跑记忆 agent（压缩/合并），落库与"实写条数"日志由 `memory_save` 工具负责。
 
-    提炼在 mem0 的 `add(infer=True)` 内部完成（2026-09-12 换回），这里不再
-    自己抽条目，也不自行切分 —— 切分会让它在半个语境上提炼，更易抽出断章取义的条目。
+    **为什么中间要有一个 agent**：它是**压缩层**。把长回答直接交给 `save_research`
+    的话，`split_text` 会切成 6~7 块、每块单独喂给 mem0 的 `add(infer=True)`，
+    而 mem0 的提示词写着 "When in doubt, extract" —— 实测**一个问题沉淀了 44 条**，
+    混着 Markdown 标题（`## 🔍 主要发现`）和来源 URL 行。原版没这个问题，
+    就是因为长回答先被这个 agent 压成一小段摘要，`save_research` 拿到的是短文本。
+    （详见 `agents.build_memory_creator` 的说明。）
 
-    **只打实数，不打"打算写几条"。** 历史事故（2026-09-12 太阳耀斑）：写入静默失败时
-    那条路径照打「已沉淀 5 条」，而数据库里 0 条 —— 日志在骗人，排查时完全走错方向。
+    **条数日志不在这里打**：真实条数是 `save_research` 的返回值，只有
+    `memory_save` 工具拿得到。历史事故（2026-09-12 太阳耀斑）是"写入静默失败、
+    调用方照打已沉淀 5 条、数据库里 0 条"——**宁可不说，也不要谎报**，
+    所以这层不再声明条数，由真正写入的那层说。
     """
-    written = save_research(
-        topic, answer,
-        sources=harvest_sources(answer),
-        user_id=state.get("user_id") or USER_ID,
-    )
-    if written:
-        logger.info("[memory] 已沉淀 %d 条（主题「%s」）", written, topic)
-    else:
-        # 注意：0 条**不必然是失败**——mem0 判定这段内容不值得长期记住时也返回 0
-        # （闲聊、纯时效的观测计划等），那是正确结果。真的写入失败会有 warning 在上面。
-        logger.info("[memory] 未沉淀条目（主题「%s」）—— mem0 判定无可沉淀内容，"
-                    "或写入失败（见上方 warning）", topic)
-    return written
+    agent.invoke({"messages": [{"role": "user", "content": instruction}]})
+    # 来源仍在**主题级**（阶段 7）：agent 只压缩正文，不负责出处。
+    # 这里不带 sources 调 save_research，所以由工作线程补写一次。
+    sources = harvest_sources(answer)
+    if sources:
+        try:
+            save_topic_sources(topic, sources)
+        except Exception as exc:
+            logger.warning("主题来源写入失败（记忆已存，仅来源缺失）: %s", exc)
 
 
 def _memory_creator_worker(state: dict) -> None:
@@ -522,8 +527,15 @@ def _memory_creator_worker(state: dict) -> None:
         return
     try:
         answer = state.get("answer", "")
+        # topic 由**我们**定（memory_postprocess 已经判过），不让 agent 现编：
+        # topic_sources / invalidate_qa_for_topic / 界面全部按主题名索引，
+        # 每次换一个名字会让缓存失效和"按主题删"都落空。
         topic = state.get("topic") or derive_topic(answer, state.get("request", ""))
-        _write_items(state, topic, answer)
+        _run_memory_agent(
+            memory_creator_agent,
+            f"请把下面这段内容压缩后存入记忆库，topic 必须填「{topic}」：\n\n{answer}",
+            topic, answer,
+        )
     except Exception as exc:
         logger.warning("记忆创建失败（后台）: %s", exc)
 
@@ -557,7 +569,14 @@ def _memory_updater_worker(state: dict) -> None:
         answer = state.get("answer", "")
         topic = state.get("old_topic") or state.get("topic") \
             or derive_topic(answer, state.get("request", ""))
-        _write_items(state, topic, answer)
+        old_text = state.get("old_memory") or "无"
+        _run_memory_agent(
+            memory_updater_agent,
+            f"旧记忆：{old_text}\n\n新内容：{answer}\n\n"
+            f"合并后调用 memory_save 工具存入记忆库。topic 必须填「{topic}」"
+            "——这是旧记忆的主题，禁止另起新主题。",
+            topic, answer,
+        )
     except Exception as exc:
         logger.warning("记忆更新失败（后台）: %s", exc)
 

@@ -29,8 +29,15 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="StarForge API", lifespan=lifespan)
 
-# 中间件顺序：CORS 最外层 → 可选鉴权。
+# 中间件顺序：CORS 必须最外层，鉴权在内。
+#
+# **add_middleware 是前插**：最后 add 的在最外层（与"按调用顺序从外到内"的直觉相反），
+# 所以这里先加鉴权、后加 CORS，CORS 才在最外层。顺序不是风格问题：
+# 鉴权若在 CORS 外层，它自己返回的 401 会**短路**掉 CORS 中间件，
+# 跨域浏览器拿不到 Access-Control-Allow-Origin，只看到笼统的 "Failed to fetch"，
+# 读不到 401 状态码和"未授权"说明。测试见 tests/test_api_middleware.py。
 _origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
+app.add_middleware(BearerAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
@@ -38,7 +45,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.add_middleware(BearerAuthMiddleware)
 
 register_exception_handlers(app)
 app.include_router(ask.router)

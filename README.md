@@ -141,13 +141,16 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 ```bash
 # 1. 单元测试（离线，秒级）
 python -m pytest -q
-#    207 个。Milvus 相关用例在服务不可达时自动跳过。
+#    228 个。Milvus 相关用例在服务不可达时自动跳过。
 
 # 2. 端到端测评（40 题，真实调用 agent + 搜索 + judge，约 1 小时）
 python -m starforge.eval.run --seed --clean-redis
 python -m starforge.eval.run --mock          # 离线验证判定引擎，秒级
 #    跑完在 eval-runs/<时间戳>/ 出 report.md 与 summary.json
 #    每题增量落盘：跑到一半被 Ctrl-C / 余额耗尽时，已跑完的题还在
+#    最近一次基线：36/40（90%），均分 0.938，INVALID 0
+#    四个失败全部是**路由**问题（person→teach、person→research、chat→research、
+#    data 没用 nasa_apod）；research / teach / observe / refuse 全通过。
 
 # 3. 记忆质量度量（跑真实写入路径，给记忆质量打分）
 python -m starforge.eval.mem_run             # 默认每条 3 次取均值
@@ -208,5 +211,9 @@ docs/                   改动记录、记忆系统、测评说明
   第几次尝试，但收不回已发出的正文），这属于未做的工作。
 - **L1/L3 语义缓存是跨题共享的**：生产环境（同一用户 1 小时内问相关话题）这是想要的，
   但它会让 agent 认为"记忆已覆盖"从而跳过联网。测评已隔离，生产未加时效分级。
-- **评测集只有 40 题**，且不覆盖本轮新发现的失效模式（无来源回答、工具失败、
-  跨题污染）。数据集扩充尚未做。
+- **评测集只有 40 题**。「研究类回答必须列来源」已覆盖（`must_have_sources`，
+  10 道 research 题全部启用），但「工具失败」「跨题污染」仍没有对应题目 ——
+  它们难以用真实 agent 稳定复现（需要人为制造搜索失败），不是加一条 YAML 能解决的。
+- **supervisor 的路由判定有 4 题错**（见上，占失败的全部）。这是最明确的下一步：
+  失败集中在 person / chat / data 三条路由的边界上，而 research / teach / observe /
+  refuse 全通过。

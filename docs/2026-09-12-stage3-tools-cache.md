@@ -101,6 +101,27 @@ Starlette 的 `add_middleware` 是**前插**（最后 add 的在最外层），�
 
 （404 反而正常 —— 它来自应用内部，会经过 CORS 回程。**两者差异正是这种短路的指纹**。）
 
+### 2.8 搜索的并发重复（从真实流式请求里发现）
+
+在真实后端上验证 `tool_result` 帧时，注意到同一条 query 在一次回答里被搜了 **4 次**，
+每次都走真实网络（日志 0.84s / 5.43s 的真实耗时，而不是缓存的 0.23s）。
+
+判断过程绕了两次弯，都记下来：
+
+1. 先看到流里 status / tool_result **成对出现**，怀疑"流式层重复发帧"；
+2. 写探针打印 `tool_call_chunks` 的 `(path, name, id)` 与 `ToolMessage.tool_call_id`
+   → **id 全部唯一、path 全部相同、没有任何重复发送**。**上一条判断是错的**；
+3. 真相：**模型自己反复用同一个 query 调搜索**，而 LangGraph 的 ToolNode 把同一条
+   AIMessage 里的多个工具调用**并行**执行 → 它们同时走到 `semantic_get`，
+   此时第一个还没把结果写回缓存 → **全部 miss、全部打真实网络**。
+   单独测缓存是好的（相同 query 命中 0.23s），是**并发**让它失效。
+
+修复：按 query 加锁把相同 query 串行化，后到的拿到锁之后必然命中缓存。
+锁的粒度是 query（不同 query 仍并行，有测试钉住，否则会抹掉并行的好处）；
+锁表有上限，且清理时跳过正在持有的锁（清掉被持有的锁会让两个线程各拿一把，去重失效）。
+
+**突变检查同时量化了浪费**：去掉锁后同一 query 并发搜了 **4 次**。
+
 ## 三、怎么解决的
 
 | 问题 | 解决 |
@@ -135,27 +156,6 @@ Starlette 的 `add_middleware` 是**前插**（最后 add 的在最外层），�
 | `src/starforge/middleware/safety.py` | 抽出 `blocked_message(reason, tool_call_id)`，函数注释写明"**不要给它设 name 字段**"及原因（name 是"工具真的跑过"的唯一标志） |
 | `src/starforge/api.py` | 交换两个 `add_middleware` 的调用顺序（先鉴权、后 CORS），使 CORS 落在最外层；注释改成实际规则 + 为什么要这个顺序 |
 | `src/starforge/tools/web_tools.py` | 新增按 query 的并发去重锁：`_query_locks` / `_query_locks_guard` / `_query_lock()`（带上限，清理时跳过被持有的锁）；`search_web` 主体缩进进 `with _query_lock(query):` |
-
-### 2.8 搜索的并发重复（从真实流式请求里发现）
-
-在真实后端上验证 `tool_result` 帧时，注意到同一条 query 在一次回答里被搜了 **4 次**，
-每次都走真实网络（日志 0.84s / 5.43s 的真实耗时，而不是缓存的 0.23s）。
-
-判断过程绕了两次弯，都记下来：
-
-1. 先看到流里 status / tool_result **成对出现**，怀疑"流式层重复发帧"；
-2. 写探针打印 `tool_call_chunks` 的 `(path, name, id)` 与 `ToolMessage.tool_call_id`
-   → **id 全部唯一、path 全部相同、没有任何重复发送**。**上一条判断是错的**；
-3. 真相：**模型自己反复用同一个 query 调搜索**，而 LangGraph 的 ToolNode 把同一条
-   AIMessage 里的多个工具调用**并行**执行 → 它们同时走到 `semantic_get`，
-   此时第一个还没把结果写回缓存 → **全部 miss、全部打真实网络**。
-   单独测缓存是好的（相同 query 命中 0.23s），是**并发**让它失效。
-
-修复：按 query 加锁把相同 query 串行化，后到的拿到锁之后必然命中缓存。
-锁的粒度是 query（不同 query 仍并行，有测试钉住，否则会抹掉并行的好处）；
-锁表有上限，且清理时跳过正在持有的锁（清掉被持有的锁会让两个线程各拿一把，去重失效）。
-
-**突变检查同时量化了浪费**：去掉锁后同一 query 并发搜了 **4 次**。
 
 ## 五、最终成果
 

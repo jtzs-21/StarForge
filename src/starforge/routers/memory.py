@@ -7,9 +7,7 @@ from starforge.memory import (
     list_research,
     list_topics,
     load_profiles,
-    load_working_memory,
     memory_count,
-    save_working_memory,
     search_research,
 )
 
@@ -71,35 +69,6 @@ def topics():
         return MemoryTopicsResponse(topics=topics, total=len(topics))
     except Exception as exc:
         return MemoryTopicsResponse(topics=[], total=0, error=str(exc)[:100])
-
-
-@router.get("/working-memory")
-def working_memory():
-    """跨会话工作记忆（summary + 待跟进话题）。
-
-    与长期记忆不同：它**始终注入** system prompt，不依赖检索命中——
-    补的是"换了会话就不知道刚才在聊什么"这个洞。
-    """
-    try:
-        wm = load_working_memory()
-        return {"summary": wm["summary"], "open_topics": wm["open_topics"],
-                "updated_at": wm["updated_at"], "error": None}
-    except Exception as exc:
-        return {"summary": "", "open_topics": [], "updated_at": 0.0, "error": str(exc)[:100]}
-
-
-@router.delete("/working-memory")
-def reset_working_memory():
-    """清空工作记忆（用户显式重置跨会话上下文）。
-
-    注意删除会话（DELETE /api/ask/threads/{id}）**不会**清它——两者作用域不同：
-    前者是单个会话，后者是跨会话的当前状态。
-    """
-    try:
-        save_working_memory("", [])
-        return {"ok": True, "error": None}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)[:100]}
 
 
 @router.get("/topic/{topic}", response_model=MemoryTopicDetailResponse)

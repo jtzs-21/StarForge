@@ -10,7 +10,6 @@ StarForge 是一个基于 FastAPI + LangGraph 的多智能体太空研究平台�
 ┌──────────────────────────────────────────────────────────┐
 │  L3 用户画像    SQLite user_profile 表                     │  家乡/兴趣/偏好（精确匹配）
 ├──────────────────────────────────────────────────────────┤
-│  工作记忆       SQLite working_memory 表                   │  当前状态 / 待跟进话题（每轮无条件注入）
 ├──────────────────────────────────────────────────────────┤
 │  L2 场景块      Milvus 向量库（Mem0 读写 / store.py 定 schema）│  研究结论/知识（语义 + BM25 混合检索）
 ├──────────────────────────────────────────────────────────┤
@@ -37,19 +36,10 @@ StarForge 是一个基于 FastAPI + LangGraph 的多智能体太空研究平台�
 |---|---|---|---|
 | **Milvus**（`starforge_memory` collection） | L2 记忆：稠密向量 + 中文 BM25 稀疏向量 + metadata(topic/created_at/user_id) | 跨会话永久 | 语义 + BM25 双路 RRF 融合 |
 | **SQLite**（`starforge_memory.db` → `user_profile` 表） | L3 画像：key/value | 永久 | 精确查表 |
-| **SQLite**（`starforge_memory.db` → `working_memory` 表） | 跨会话工作记忆：summary + open_topics | 永久 | 按身份取一行 |
 | **SQLite**（`starforge_memory.db` → `topic_sources` 表） | **主题级来源 URL**（一个主题一份，见下节） | 永久 | 按 (scope, topic) 取一行 |
 | **Redis**（checkpointer） | L0 对话历史 `conversation` | 跨重启 | checkpointer 按 thread_id |
 
 **核心分工**：知识靠"混合检索找"（Milvus），画像与工作状态靠"精确记"（SQLite），对话靠"按会话存"（Redis）。
-
-**长期记忆 vs 工作记忆**（易混，单列）：
-
-| | 长期记忆（L2） | 工作记忆 |
-|---|---|---|
-| 内容 | 具体事实、研究结论 | 当前状态摘要、未聊完的话题 |
-| 取用 | **按相关性检索**，可能检索不到 | **每轮无条件注入**，不依赖检索 |
-| 补什么洞 | 用户问过的知识不用重查 | 换了会话仍知道刚才在聊什么 |
 
 ## 三、记忆写入流程（L1 提取 + L2 存储）
 
@@ -146,16 +136,27 @@ AI 回答（几百字的研究结论）
 memory_postprocess（判断 skip/new/update，并产出 topic）
    │ 同时提取用户画像（L3）
    ▼
-profile_updater（画像写 SQLite；**并触发跨会话工作记忆的后台更新**）
+profile_updater（画像写 SQLite）
    │
    ▼ route_after_memory_postprocess
-   new → memory_creator（后台线程：save_research，提炼在 mem0 内部）
-   update → memory_updater（后台线程：replace_topic —— 写进去了才按 id 删旧的）
+   new → memory_creator（后台线程：**压缩 agent** → memory_save → mem0 提炼）
+   update → memory_updater（后台线程：同样的 agent，prompt 里带上旧记忆做**合并**）
    skip → 结束
 ```
 
-**注意 `update` 的顺序**：先提炼，**成功才**删旧主题。反过来写会在提炼为空时白丢数据——
-而"提炼为空"是正常结果。代码里有注释和回归测试锁住这一点。
+**`update` 不删任何东西**（2026-09-12 恢复成 mem0 时代的做法）：它只是把旧记忆和新内容
+一起交给 agent 合并、再用同一个 topic 落一次，"去重"由 mem0 自己的 Phase 1
+（取已有记忆喂给提炼 LLM）+ 写入前 md5 兜住。
+
+> 中间"剥离 mem0 直连 Milvus"那段时期**没有去重层**，所以那时只能
+> `delete_research(topic)` 先删后写 —— 那是替代方案，不是原始行为。
+> 一度还加过一个 `replace_topic()`（写新的再按 id 删旧的）来还原它，**已删除**。
+
+**为什么中间必须有个「压缩 agent」**：长回答直接交给 `save_research` 的话，
+`split_text` 会切成 6~7 块、每块单独喂 `add(infer=True)`，而 mem0 的提示词写着
+"When in doubt, extract" —— 实测**一个问题沉淀了 44 条**，混着 Markdown 标题和
+来源 URL 行。原版没这个问题，就是因为长回答先被压缩成一小段摘要。
+（详见 `agents.build_memory_creator` 的 docstring。）
 
 ## 四、记忆读取流程（检索 + 阈值 + 衰减 + 软删除）
 
@@ -207,10 +208,12 @@ if not memories and any(w in request for w in ("问过", "记得", "回忆", "�
 
 - 默认 **0.75**，作用在**原始余弦**上：高精度，只召回高度匹配的记忆
 - **记忆回顾场景**：`load_memory_node` 命中为空时用 `include_old=True` 重试，放行旧记忆
-- 阈值**没有**因为引入 BM25 而放宽。代码里留了一个 `RESCUE_BY_KEYWORD` 开关
-  （BM25 前 3 命中即使余弦不达标也放行），**默认关闭**：实测「今晚能看到什么」
-  会把一条黑洞记忆捞进来（BM25 命中的是"看到"这个常用词），而这条查询的正确答案
-  其实是"没有相关记忆"。要打开必须先有量化对比数据。
+- 阈值**没有**因为引入 BM25 而放宽。曾经有个 `RESCUE_BY_KEYWORD` 开关
+  （BM25 前 3 命中即使余弦不达标也放行），**默认关闭**，理由值得记：
+  实测「今晚能看到什么」会把一条黑洞记忆捞进来（BM25 命中的是"看到"这个常用词），
+  而这条查询的正确答案其实是"没有相关记忆"——救援凭空造出了相关性。
+  **该开关已随 mem0 接管检索删除**（拿不到我们自己那份 BM25 排名了），
+  将来若要重做，得从 `score_details` 里的 BM25 分量重建，且必须先有量化对比。
 
 ### 时间衰减与软删除
 
@@ -235,39 +238,33 @@ START → summarize → load_memory → supervisor → 各专家 → ...
 
 `_history_text` 注入时读 `summary + conversation`（摘要 + 最近对话）。
 
-### 跨会话工作记忆（补"换会话就断片"的洞）
+### 跨会话工作记忆 —— **2026-09-12 整体删除**
 
-上面的 `summary` 是**按会话**的，活在 thread checkpointer 里。会话 A 聊完木星大红斑，
-用户在会话 B 问「那它会消失吗」——原句里没有"木星"，语义检索必然命不中，B 完全不知道在说什么。
+它曾存在 SQLite `working_memory` 表里（`summary` + `open_topics`），每轮注入，
+补的是"会话 A 聊完木星大红斑、会话 B 问『那它会消失吗』"这类跨会话指代
+（原句里没有"木星"，语义检索必然命不中，而 thread 摘要按会话隔离）。
 
-工作记忆（SQLite `working_memory` 表）解决这个：存 `summary` + `open_topics`，
-**每轮无条件注入**，不依赖检索命中。
+**删掉的理由**（用户决定）：
 
-- **写**：`profile_updater_node`（每轮末尾，后台线程）调 LLM 合并；失败退化为规则更新
-  （规则版只由已有记忆 + 本轮文本拼装，不可能编造）
-- **读**：`load_memory_node` 注入到 `memory_text`
-- **重置**：`DELETE /api/memory/working-memory`（删会话**不会**清它——两者作用域不同）
+1. `open_topics` 是一张**待办清单**（维护提示词写着"尚未解决的问题列表"），
+   模型看到就主动推销 —— 实测产出过「上次留的尾巴还挂着：…想接哪一条，我随时接着讲」
+   这种句子。它是**陪伴型产品**的概念（可追溯到 giftia，一个情感陪伴助手），
+   在问答产品里是负资产。
+2. 它有实测的害处，不只是烦：残留的旧话题让模型**该联网时没联网**，
+   测评的轨迹断言因此失败（原 `test_working_memory_can_be_disabled` 的注释）。
+3. 它补的洞很窄（"换个会话接着上一句问"），而 Milvus 长期记忆 + 每会话摘要
+   （`_history_text`）已经覆盖了绝大部分。
 
-> **为什么每轮都注**（2026-09-12 定案）：`_history_text` 注入的 `summary + conversation`
-> 是**按会话**的（活在 thread checkpoint 里），工作记忆是**按用户**的。两者看似重复，
-> 但会话切换后 checkpoint 为空而工作记忆有内容 —— 这正是它存在的理由。
->
-> 当天曾一度收紧成"只首轮注入"（理由是"第二轮起与 _history_text 重复"），
-> **同一天按 giftia 的做法撤回**：giftia 的 `working_memory.py:7` 写明"始终注入
-> system prompt"，`emotion_graph.py:446` 每轮调 `format_for_prompt`。
-> 每轮都注的代价是 prompt 里多一段；不定期的代价是"这一轮模型又不记得用户了"，
-> 后者更难发现。**别再以"重复"为由收紧它**。
+**代码全删，数据保留**：`memory.py` 的三个函数、`multiagent` 的注入与更新 worker、
+`routers/memory.py` 的两个端点、前端的记忆面板区块、`eval/runner.py` 的开关调用，
+全部移除。**只有 SQLite 里的 `working_memory` 表没动**（不 DROP）——
+删代码不该顺手毁数据；想清理手动 `DROP TABLE working_memory` 即可。
 
-三个必须遵守的约束（都有回归测试）：
-
-1. **只注入 `memory_text`，不碰 `memory_hits` / `memory_high`** —— 后者由 Milvus 命中派生，
-   混进去会把 `memory_high` 抬成 True，让专家走"无搜索 agent"——等于用一句摘要骗系统说
-   "记忆已覆盖"，从此不再联网。
-2. **在 `qa_set` 之后注入** —— 否则工作记忆会被烤进 7 天 TTL 的 Redis 缓存，
-   用户会一直看到上周的上下文。
-3. **放在 `profile_updater_node` 而不是 `summarize_node`** —— 后者在图开头跑，
-   那时 `state.answer` 还是上一轮的残留；用户答完就切会话的话这一轮永远进不去，
-   而"切会话能接上"恰恰是它要解决的事。
+> **三条曾经必须遵守的约束**（留档，万一将来重做）：① 只注入 `memory_text`、
+> 不碰 `memory_hits`/`memory_high`（后者由 Milvus 命中派生，抬成 True 会让专家走
+> 无搜索 agent）；② 必须在 `qa_set` **之后**注入，否则会被烤进 7 天 TTL 的 Redis 缓存；
+> ③ 更新要放在 `profile_updater_node` 而不是 `summarize_node`（后者在图开头跑，
+> 那时 `state.answer` 还是上一轮的残留）。
 
 ## 六、记忆管理 API
 
@@ -282,8 +279,6 @@ START → summarize → load_memory → supervisor → 各专家 → ...
 | POST | `/search` | 语义检索 |
 | GET | `/profiles` | 用户画像列表 |
 | DELETE | `/delete/topic/{topic}` | 按主题删除 |
-| GET | `/working-memory` | 跨会话工作记忆（summary + open_topics） |
-| DELETE | `/working-memory` | 清空工作记忆 |
 
 前端消费这些端点的是记忆库弹层（`web/src/components/MemoryModal.vue`）——
 在这之前它们**调用 0 处**，是死代码。
@@ -307,7 +302,7 @@ FallbackProvider([
 ```
 src/starforge/
 ├── store.py           # Milvus 直连：集合 schema（中文 analyzer/BM25）+ 管理查询
-├── memory.py          # 记忆对外 API：Mem0 写入/检索 + 画像 + 工作记忆 + 衰减
+├── memory.py          # 记忆对外 API：Mem0 写入/检索 + 画像 + 衰减
 ├── textutil.py        # 生产与评测共用的文本工具（JSON 容错解析 / bigram / 来源抽取）★
 ├── agents.py          # 工具 + 专家 Agent 创建
 ├── multiagent.py      # LangGraph 节点编排 + stream_answer
@@ -323,19 +318,19 @@ src/starforge/
 ```
 
 分层职责：`store.py` 只管"怎么跟 Milvus 打交道"（集合 schema + 管理查询），
-`memory.py` 是领域逻辑（Mem0 的**写入与检索**、衰减、软删除、缓存、画像、工作记忆）。
+`memory.py` 是领域逻辑（Mem0 的**写入与检索**、衰减、软删除、缓存、画像）。
 提炼本身不归我们了 —— 在 mem0 的 `add(infer=True)` 内部。
 
 ## 九、设计权衡
 
 | 决策 | 原因 |
 |---|---|
-| Milvus 存向量 + SQLite 存画像/工作记忆 | 向量检索快、结构化状态需精确匹配，各司其职 |
+| Milvus 存向量 + SQLite 存画像/主题来源 | 向量检索快、结构化状态需精确匹配，各司其职 |
 | **不用 Mem0，自建提炼 + 直连 Milvus** | 见下方"为什么反过来" |
 | 相关度阈值 min_score 默认 0.75（作用在原始余弦） | 过滤低质量记忆，避免噪声污染 |
 | 阈值不因引入 BM25 而放宽 | 关键词救援有明确假阳性（见四节末尾），未经量化不启用 |
 | 时间衰减 + 软删除 | 旧记忆自动降权/隐藏，除非用户显式回溯 |
-| 10 轮摘要 + 跨会话工作记忆 | 前者控制单会话上下文窗口，后者解决换会话就断片 |
+| 10 轮摘要 | 控制单会话上下文窗口（跨会话那块曾经的补充已于 2026-09-12 删除） |
 | 三源搜索 fallback | 单个搜索 API 配额/网络不稳定时自动切换 |
 
 **为什么反过来（2026-09-11 的结论）**：原表格写的是"用 Mem0 而非手写，因为它成熟稳定"。

@@ -48,7 +48,7 @@ begin_turn（集中重置"按轮"通道 —— 一处归零，入口不用各记
    ↓
 summarize（≥10 轮时压缩历史）
    ↓
-load_memory（统一检索：Redis 问答缓存 → Milvus 混合检索 → 搜索缓存 → 注入工作记忆）
+load_memory（统一检索：Redis 问答缓存 → Milvus 混合检索 → 搜索缓存）
    ↓
 supervisor（安全门 + 路由到 7 类之一）
    ↓
@@ -58,7 +58,7 @@ reviewer（研究/科普/人物经评审：只出建议，不打回；其余路�
    ↓
 memory_postprocess（判断 skip/new/update + 提取画像）
    ↓
-profile_updater（写画像 + 更新跨会话工作记忆）
+profile_updater（写画像）
    ↓
 memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 ```
@@ -90,7 +90,6 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 
 | 层 | 存哪 | 取用方式 |
 |---|---|---|
-| 工作记忆 | SQLite `working_memory` | **每轮无条件注入**（补"换会话就断片"） |
 | 用户画像 | SQLite `user_profile` | 每轮注入 |
 | 长期记忆 | Milvus `starforge_memory` | 语义 + 中文 BM25 双路 RRF 融合检索 |
 | 主题来源 | SQLite `topic_sources` | 随主题详情显示一次 |
@@ -282,10 +281,11 @@ cd web && npm run smoke
 #    后端不在 8000 上时：SMOKE_BASE=http://127.0.0.1:<port>/ npm run smoke
 ```
 
-**测评为什么要关掉三个开关**（`eval/runner.py` 里逐条注明了原因）：
-记忆沉淀、跨会话工作记忆、L1/L3 语义缓存。前两个是写，第三个是读——
-它们都**跨题共享**，会让后面的题吃到前面同主题题的产物，结果就依赖题目顺序、
-不可复现。踩过两次坑：工作记忆存在 SQLite（`--clean-redis` 清不到），
+**测评为什么要关掉两个开关**（`eval/runner.py` 里逐条注明了原因）：
+记忆沉淀 + L1/L3 语义缓存。前者是写、后者是读，但都**跨题共享**，
+会让后面的题吃到前面同主题题的产物，结果就依赖题目顺序、不可复现。
+踩过两次坑，第一次是跨会话工作记忆（**那块 2026-09-12 已整体删除**）；
+第二次是下面这个：
 语义缓存在这轮**期间**被填进去（`--clean-redis` 也挡不住，它只在开跑前清一次）。
 
 ## 目录结构
@@ -297,7 +297,7 @@ src/starforge/
 ├── agents.py           各专家 agent 的构建（模型/工具/中间件/提示词）
 ├── store.py            Milvus 直连：集合 schema（中文 analyzer + BM25）+ 管理查询
 ├── astronomy.py        观星计算：Skyfield 定位 + 日落/月照（确定性）
-├── memory.py           记忆对外 API：Mem0 写入/检索 + 画像/工作记忆/衰减
+├── memory.py           记忆对外 API：Mem0 写入/检索 + 画像/衰减
 ├── textutil.py         生产与评测共用的文本工具（JSON 容错解析 / bigram / 来源抽取）
 ├── tools/              工具定义（搜索/抓取/NASA/观测）
 │   └── contract.py     工具失败契约：失败时统一返回哨兵

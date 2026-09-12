@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { memoryApi } from '../api'
-import type { MemoryProfile, MemoryTopic, StoredMemory, WorkingMemory } from '../types'
+import type { MemoryProfile, MemoryTopic, StoredMemory } from '../types'
 
 const emit = defineEmits<{ (e: 'close'): void }>()
 
 const loading = ref(true)
 const count = ref(0)
-const working = ref<WorkingMemory | null>(null)
 const profiles = ref<MemoryProfile[]>([])
 const topics = ref<MemoryTopic[]>([])
 interface OpenedTopic {
@@ -25,11 +24,10 @@ async function refresh() {
   error.value = ''
   try {
     // 并发取：这几项互不依赖，串行会让弹层白屏好几轮往返
-    const [c, w, p, t] = await Promise.all([
-      memoryApi.count(), memoryApi.working(), memoryApi.profiles(), memoryApi.topics(),
+    const [c, p, t] = await Promise.all([
+      memoryApi.count(), memoryApi.profiles(), memoryApi.topics(),
     ])
     count.value = c.memory_count ?? 0
-    working.value = w
     profiles.value = p.profiles ?? []
     topics.value = t.topics ?? []
   } catch (e) {
@@ -58,12 +56,6 @@ async function removeTopic(topic: string) {
   if (!confirm(`删除主题「${topic}」下的全部记忆？不可恢复。`)) return
   await memoryApi.deleteTopic(topic)
   opened.value = null
-  await refresh()
-}
-
-async function resetWorking() {
-  if (!confirm('清空跨会话工作记忆？长期记忆不受影响。')) return
-  await memoryApi.resetWorking()
   await refresh()
 }
 
@@ -126,20 +118,6 @@ onMounted(refresh)
         <!-- 概览 -->
         <template v-else>
           <section class="sec">
-            <h3 class="sec-title">跨会话工作记忆<span class="tag">每轮注入</span></h3>
-            <div v-if="working && (working.summary || working.open_topics.length)" class="working">
-              <p>{{ working.summary || '（无摘要）' }}</p>
-              <p v-if="working.open_topics.length" class="working-topics">
-                尚未聊完：{{ working.open_topics.join('、') }}
-              </p>
-            </div>
-            <p v-else class="hint">暂无。每轮问答结束后自动更新。</p>
-            <div class="row-actions">
-              <button class="ghost" @click="resetWorking">重置工作记忆</button>
-            </div>
-          </section>
-
-          <section class="sec">
             <h3 class="sec-title">用户画像</h3>
             <p v-if="!profiles.length" class="hint">
               暂无。用户主动提到家乡／兴趣等持久信息时才记录。
@@ -195,12 +173,6 @@ onMounted(refresh)
   background: var(--color-accent-subtle); color: var(--color-accent);
 }
 
-.working {
-  padding: 14px 18px; border-radius: var(--radius-md);
-  background: var(--color-accent-subtle); border-left: 3px solid var(--color-accent);
-  font-size: 14px; line-height: 1.7; color: var(--color-text);
-}
-.working-topics { margin-top: 8px; font-size: 13px; color: var(--color-text-dim); }
 
 .kv {
   display: flex; gap: 12px; padding: 9px 0;

@@ -129,13 +129,6 @@ export interface MemoryTopics { topics: MemoryTopic[]; total: number }
 export interface MemoryProfile { key: string; value: string }
 export interface MemoryProfiles { profiles: MemoryProfile[] }
 
-/** 跨会话工作记忆：每轮无条件注入，不依赖检索。 */
-export interface WorkingMemory {
-  summary: string
-  open_topics: string[]
-  updated_at: number
-}
-
 export interface StoredMemory {
   id: string
   text: string

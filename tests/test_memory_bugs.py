@@ -73,18 +73,6 @@ def test_memory_postprocess_skips_on_unparseable(monkeypatch):
         MA.AgentState(save_type=out["save_type"])) == "__end__"
 
 
-def test_llm_working_memory_raises_so_caller_falls_back(monkeypatch):
-    """工作记忆解析不出来 → 抛 ValueError，由 _working_memory_worker 转规则更新。
-
-    这里**不能**自己吞掉返回空 dict：空 summary 会被当成"这轮没有可记的"存进去，
-    把已有的工作记忆清空。抛出去才能走到 _rule_working_memory。
-    """
-    import pytest
-    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("没有 JSON。"))
-    with pytest.raises(ValueError):
-        MA._llm_working_memory({"summary": "之前", "open_topics": []}, "问", "答")
-
-
 # ── 缺陷 2（已随模块删除）：memory_save 从不传 sources ─────────────────────
 # `starforge/tools/memory_tools.py` 是 mem0 时代的工具封装，**没有任何代码注册它**
 # （agents.py 只挂 nasa/observe/web 三组工具），只有本文件为它写了这条测试——

@@ -1,5 +1,5 @@
 import type {
-  MemoryCount, MemoryProfiles, MemoryTopics, StreamFrame, TopicDetail, WorkingMemory,
+  MemoryCount, MemoryProfiles, MemoryTopics, StreamFrame, TopicDetail,
 } from './types'
 
 /**
@@ -77,10 +77,6 @@ export const memoryApi = {
   topics: () => getJson<MemoryTopics>('/api/memory/topics'),
   profiles: () => getJson<MemoryProfiles>('/api/memory/profiles'),
   topic: (t: string) => getJson<TopicDetail>('/api/memory/topic/' + encodeURIComponent(t)),
-  working: () => getJson<WorkingMemory>('/api/memory/working-memory'),
-  resetWorking: async () => {
-    await fetch('/api/memory/working-memory', { method: 'DELETE', headers: authHeaders() })
-  },
   deleteTopic: async (t: string) => {
     await fetch('/api/memory/delete/topic/' + encodeURIComponent(t),
                 { method: 'DELETE', headers: authHeaders() })

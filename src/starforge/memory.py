@@ -510,66 +510,24 @@ def load_profiles(user_id: str = USER_ID) -> list[dict]:
 
 
 # ============================================================
-# 跨会话工作记忆
+# 跨会话工作记忆 —— **2026-09-12 整块删除**
 # ============================================================
-# 与长期记忆的分工：
-#   长期记忆（Milvus）= 具体事实，**按相关性检索**，可能检索不到
-#   工作记忆（本表）  = 当前状态摘要，**每轮无条件注入**，不依赖检索
+# 它曾经存 `summary` + `open_topics`，每轮注入 system prompt，补的洞是：
+# 会话 A 聊完木星大红斑，会话 B 问"那它会消失吗"——原句里没有"木星"，
+# 语义检索必然命不中，而 thread 级摘要也是按会话隔离的。
 #
-# 补的是这个洞：会话 A 聊完木星大红斑，用户在会话 B 问"那它会消失吗"——
-# 原句里没有"木星"两个字，语义检索必然命不中，而 thread 级摘要也是按会话隔离的。
-# 工作记忆让新会话一开口就知道"刚才在聊什么"。
-
-def _get_working_db() -> sqlite3.Connection:
-    """工作记忆表（与 user_profile 同库，避免再多一个 db 文件）。"""
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS working_memory (
-            user_id     TEXT PRIMARY KEY,
-            summary     TEXT NOT NULL DEFAULT '',
-            open_topics TEXT NOT NULL DEFAULT '[]',
-            updated_at  REAL NOT NULL DEFAULT 0
-        )
-    """)
-    return conn
-
-
-def load_working_memory(user_id: str = USER_ID) -> dict:
-    """读工作记忆。**任何异常都返回空值，绝不抛**——它只是上下文增强，
-    坏了不该让问答中断。"""
-    empty = {"summary": "", "open_topics": [], "updated_at": 0.0}
-    try:
-        conn = _get_working_db()
-        row = conn.execute(
-            "SELECT summary, open_topics, updated_at FROM working_memory WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-        conn.close()
-    except Exception as exc:
-        logger.warning("工作记忆读取失败（降级为空）: %s", exc)
-        return empty
-    if not row:
-        return empty
-    try:
-        topics = json.loads(row[1]) if row[1] else []
-    except (json.JSONDecodeError, TypeError):
-        topics = []
-    return {
-        "summary": row[0] or "",
-        "open_topics": topics if isinstance(topics, list) else [],
-        "updated_at": row[2] or 0.0,
-    }
-
-
-def save_working_memory(summary: str, open_topics: list[str], user_id: str = USER_ID) -> None:
-    """覆盖式写入（每轮整体更新，不做增量）。"""
-    conn = _get_working_db()
-    conn.execute(
-        "REPLACE INTO working_memory (user_id, summary, open_topics, updated_at) VALUES (?, ?, ?, ?)",
-        (user_id, summary or "", json.dumps(open_topics or [], ensure_ascii=False), time.time()),
-    )
-    conn.commit()
-    conn.close()
+# **为什么删掉**（用户决定）：
+# 1. `open_topics` 是一张**待办清单**（维护提示词写着"尚未解决的问题列表"），
+#    模型看到就主动推销 —— 实测产出过"上次留的尾巴还挂着：…想接哪一条，
+#    我随时接着讲"这种句子。它是**陪伴型产品**的概念（可追溯到 giftia），
+#    在问答产品里是负资产；
+# 2. 它有实测的害处，不只是烦：残留的旧话题让模型**该联网时没联网**，
+#    测评的轨迹断言因此失败（原 test_working_memory_can_be_disabled 的注释）；
+# 3. 它补的那个洞很窄（"换个会话接着上一句问"），而 Milvus 长期记忆 +
+#    每会话摘要（`_history_text`）已经覆盖了绝大部分。
+#
+# SQLite 里的 `working_memory` 表**保留不动**（不 DROP）：删代码不该顺手毁数据。
+# 想清理的话手动 `DROP TABLE working_memory` 即可，那是个独立的决定。
 
 
 # ============================================================
@@ -630,7 +588,7 @@ def load_topic_sources(topic: str, scope: str | None = None) -> tuple[list[str],
     """读主题来源，返回 `(sources, updated_at)`。没有则 `([], 0.0)`。
 
     任何异常都返回空 —— 它只是展示信息，坏了不该让主题详情打不开
-    （对齐 load_working_memory 的风格）。
+    （坏读失败一律降级，绝不抛）。
     """
     try:
         conn = _get_topic_db()
@@ -682,21 +640,6 @@ def purge_scope_sources(scope: str) -> int:
     except Exception as exc:
         logger.warning("主题来源清理失败（沙箱可能残留 %s）: %s", scope, exc)
         return 0
-
-
-def format_working_memory(wm: dict) -> str:
-    """格式化成可注入 prompt 的文本。为空返回空串（不注入）。"""
-    if not wm:
-        return ""
-    parts = []
-    if wm.get("summary"):
-        parts.append(f"之前聊到：{wm['summary']}")
-    topics = [t for t in (wm.get("open_topics") or []) if t]
-    if topics:
-        parts.append("尚未聊完的话题：" + "、".join(topics[:6]))
-    if not parts:
-        return ""
-    return "【跨会话工作记忆】（来自你与用户之前的会话，始终参考）\n" + "\n".join(parts)
 
 
 def list_research(limit: int = 50) -> list[dict]:

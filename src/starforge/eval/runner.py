@@ -55,20 +55,13 @@ class EvalRunner:
         from langgraph.checkpoint.memory import InMemorySaver
         from starforge.cache import set_semantic_cache
         from starforge.middleware.logger import set_trajectory_recorder
-        from starforge.multiagent import (
-            build_multiagent, set_memory_persistence, set_working_memory,
-        )
+        from starforge.multiagent import build_multiagent, set_memory_persistence
 
         # 测评每题独立会话、跑完即弃，用内存 saver——不写持久化 Redis（避免大量 checkpoint 污染）
         graph = await build_multiagent(checkpointer=InMemorySaver())
         # 关闭记忆沉淀：防止测评答案写进长期记忆库（Milvus），否则下次同题会命中记忆、
         # 走"记忆版"不联网、导致轨迹断言失败（结果 flaky/失真）。测评结束恢复。
         set_memory_persistence(False)
-        # 同时关掉跨会话工作记忆：它是跨会话状态，会把"用户上次聊过什么"注入到每一道题里，
-        # 结果就取决于跑测评之前聊过什么——不可复现。实测踩到：工作记忆里残留着上一轮的
-        # 木星大红斑内容，而题目问的是黑洞星，模型收到无关的"之前聊到…"后没联网。
-        # 注意 `--clean-redis` 清不到它：工作记忆存在 SQLite。
-        set_working_memory(False)
         # 再关语义缓存（L1 qa:* + L3 semantic:*）：它同样是跨题共享的。
         # 实测踩到：第 1~3 题与第 11 题同主题，研究员的第一个搜索词就是**用户原句**
         # （提示词要求），与第 11 题问句相似度 0.767 > 0.7 → 命中 L3 缓存并注入
@@ -132,7 +125,6 @@ class EvalRunner:
             if self.on_result:
                 self.on_result(results)
         set_memory_persistence(True)  # 测评结束恢复记忆沉淀
-        set_working_memory(True)
         set_semantic_cache(True)
         return results
 

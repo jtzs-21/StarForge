@@ -44,6 +44,8 @@ cd web && npm run dev     # 终端 2：Vite 5173，/api 自动代理到 8000
 ```
 用户提问
    ↓
+begin_turn（集中重置"按轮"通道 —— 一处归零，入口不用各记一遍）
+   ↓
 summarize（≥10 轮时压缩历史）
    ↓
 load_memory（统一检索：Redis 问答缓存 → Milvus 混合检索 → 搜索缓存 → 注入工作记忆）
@@ -53,7 +55,9 @@ supervisor（安全门 + 路由到 7 类之一）
 专家：research / teach / person / observe / data / chat / refuse
    ↓
 evidence_gate（本轮回答有没有外部依据？确定性判定，无 LLM）
-   ↓
+   ↓ 有可执行修法且未超上限
+replan ──→ 回对应专家重跑（有界，MAX_REPLAN=2）
+   ↓ 否则
 reviewer（研究/科普/人物经评审：只出建议，不打回）
    ↓
 memory_postprocess（判断 skip/new/update + 提取画像；无证据则强制 skip）
@@ -65,6 +69,19 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 
 `refuse` 直接到 END（拒绝内容不沉淀记忆）。
 
+**两处编排设计照抄开源实现**（不是自己想的，出处见下面的注释与
+[docs/2026-09-12-stage-reference-driven.md](docs/2026-09-12-stage-reference-driven.md)）：
+
+- **`begin_turn` 集中重置**（照 open_deep_research 的 channel 设计）：按轮字段原先靠
+  每个入口各手写一遍，漏一个就跨轮残留（评审语串轮、工具轨迹串轮会让门控失效）。
+  现在只有这一处需要维护。同源引入 `override_reducer`
+  （`{"type":"override","value":…}` 整体覆盖，否则追加）。
+- **有界重规划**（照 Astro_Agent 的 reflexion）：失败信号先变成**可执行的修复项**；
+  **没有可执行修法就放弃**（基础设施故障重试无意义，不空转到上限）；
+  计数与判定写在**节点体内**，条件边只读决策 token
+  —— LangGraph 不会可靠持久化路由函数里的状态改动。
+  重跑时前端收 `reset` 帧、丢弃上一版正文（照 deer-flow 的"作废重来而非撤回"）。
+
 **证据门控**（`src/starforge/evidence.py`）断开的是一个自我强化环：
 
 ```
@@ -72,13 +89,32 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 走"禁用搜索"的记忆版 agent → 又产出无来源内容 → 又落库
 ```
 
-一次失败会把这个系统永久锁进"这类问题不再联网"的模式。门控只做两件确定性的事：
-判定 `evidence_ok`，以及**证据不足时不许沉淀**。它不重跑生成——重跑要重新联网
-（20~30 秒，用户等待翻倍），且已流出的 token 收不回。"判定成败"与"事后重试"是两件事。
+一次失败会把这个系统永久锁进"这类问题不再联网"的模式。门控本身只做两件确定性的事：
+判定 `evidence_ok`，以及**证据不足时不许沉淀**。"要不要重跑"交给 `replan` 节点
+（见上面的有界重规划）——两者分开是因为重跑有成本（重新联网 20~30 秒、用户等待翻倍），
+必须**有可执行的修法**才值得做。
 
 判定依据是**成功的**工具调用（失败的调用没取到数据，不算依据；见 `tools/contract.py`）
 或报告里真实列出的来源。只对 research / observe / data 门控：teach / person 允许讲既有
 知识，追究外部来源会把正常行为判成失败。
+
+### 引用核对（`src/starforge/citations.py`）
+
+门控只判断"有没有取过依据"，**引用核对**多问一句"报告里写的 URL 是不是真的来自本轮检索"。
+做法照抄两个独立实现（deer-flow 的 `receipt_verification.py` 把引用对回工具执行流水；
+Astro_Agent / StarWhisper 用集合差集），三方都是**纯确定性匹配**，不上 embedding、不上 LLM。
+
+两条判定，用词的强弱是刻意区分的（照抄 deer-flow 的措辞纪律：强肯定词留给硬门）：
+
+| 情形 | 处理 |
+|---|---|
+| 主张有来源、却**本轮一条检索记录都没有** | **硬拦**，不沉淀（这正是那个自我强化环的入口） |
+| 检索到了、只是有几条来源对不上本轮结果 | **只报数，不拦** |
+
+第二条为什么不拦：实测（2026-09-12）发现那些 URL **抓取返回 200、是真的**，
+只是模型凭既有知识写的。确定性代码区分不了"凭知识写的真来源"和"真编造"，
+据此定罪会误伤正确答案 —— 那比漏判更糟。措辞上也用 `resolved` / `unverified`，
+**不用 `verified` / `passed`**，因为"能对上出处"不等于"内容正确"。
 
 ### 记忆系统
 
@@ -112,6 +148,7 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 | `delta` | 回答正文 | 逐帧累加 |
 | `tool_result` | 工具跑完的结果（成功/失败 + 一行摘要） | 临时进度，逐条列出 |
 | `notice` | **附在回答末尾的说明**（如"本轮未取得外部来源"） | 随回答持久化，刷新仍在 |
+| `reset` | **作废已显示的正文、重新开始**（有界重规划触发了重写） | 清空当前气泡重来 |
 | `error` | 异常 | 追加到正文末尾 |
 
 `status` 与 `notice` 必须分开：`status` 只在尚无正文时展示（它说的是"还在等什么"），
@@ -141,16 +178,18 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 ```bash
 # 1. 单元测试（离线，秒级）
 python -m pytest -q
-#    228 个。Milvus 相关用例在服务不可达时自动跳过。
+#    270 个。Milvus 相关用例在服务不可达时自动跳过。
 
 # 2. 端到端测评（40 题，真实调用 agent + 搜索 + judge，约 1 小时）
 python -m starforge.eval.run --seed --clean-redis
 python -m starforge.eval.run --mock          # 离线验证判定引擎，秒级
 #    跑完在 eval-runs/<时间戳>/ 出 report.md 与 summary.json
 #    每题增量落盘：跑到一半被 Ctrl-C / 余额耗尽时，已跑完的题还在
-#    最近一次基线：36/40（90%），均分 0.938，INVALID 0
-#    四个失败全部是**路由**问题（person→teach、person→research、chat→research、
-#    data 没用 nasa_apod）；research / teach / observe / refuse 全通过。
+#    最近一次基线：39/40（97.5%），均分 0.975，INVALID 0，记忆污染 0
+#    唯一失败是 v2-chat-02：期望 chat（零工具）但路由到 research。
+#    那是**产品边界问题不是 bug** —— supervisor 提示词自己写着 chat 是
+#    "与太空无关的普通聊天"，而该题是太空问题，路由到 research 恰合定义。
+#    分路由：research/teach/person/observe/data/refuse 全通过，chat 1/2。
 
 # 3. 记忆质量度量（跑真实写入路径，给记忆质量打分）
 python -m starforge.eval.mem_run             # 默认每条 3 次取均值
@@ -175,9 +214,10 @@ cd web && npm run smoke
 ```
 src/starforge/
 ├── api.py              FastAPI 应用（含前端产物托管）
-├── multiagent.py       LangGraph 图：16 个节点 + 3 个路由函数 + 流式事件
+├── multiagent.py       LangGraph 图：18 个节点 + 路由函数 + 流式事件
 ├── agents.py           各专家 agent 的构建（模型/工具/中间件/提示词）
 ├── evidence.py         证据门控：回答有无外部依据（确定性，无 LLM）
+├── citations.py        引用核对：回答的 URL 对回本轮检索到的 URL
 ├── store.py            Milvus 直连：中文 analyzer + BM25 + 混合检索
 ├── extraction.py       记忆提炼：规则前置 → 保守 LLM → quote 校验
 ├── astronomy.py        观星计算：Skyfield 定位 + 日落/月照（确定性）
@@ -206,9 +246,13 @@ docs/                   改动记录、记忆系统、测评说明
 - **`RESCUE_BY_KEYWORD` 默认关闭**：关键词救援有明确假阳性，未经量化验证不启用。
 - **观测类回答多不沉淀**：观星指南结构上以时效数据为主，提炼阶段多被判为"不值得长期记住"。
   这与 30 天软删除的既有行为一致，但它是一个可见的行为差异。
-- **证据门控只拦不重试**：无来源的回答会被拦下不落库、并在末尾告知用户，但**不会自动
-  重跑**。要重跑得先解决"被否决那轮的 token 已经流给前端"（`checkpoint_ns` 能标识
-  第几次尝试，但收不回已发出的正文），这属于未做的工作。
+- **重规划最多 2 次**，且只有 research / observe / data 三条门控路由会触发；
+  失败原因是基础设施故障（搜索 key 缺失、provider 全挂）时**不重试** —— 重试也是同样结果。
+  代价是用户可能多等一轮（重新联网 20~30 秒）。
+- **`v2-chat-02` 是已知的产品边界，不是 bug**：期望 `chat`（零工具），实际路由到
+  `research` 并联网。supervisor 提示词自己写着 chat 是"与太空无关的普通聊天"，
+  而该题是太空问题 —— 路由到 research 恰合提示词的定义。**没有为了分数去改提示词**；
+  要改的话是产品决策（太空类开放式探讨要不要给带来源的严肃回答）。
 - **L1/L3 语义缓存是跨题共享的**：生产环境（同一用户 1 小时内问相关话题）这是想要的，
   但它会让 agent 认为"记忆已覆盖"从而跳过联网。测评已隔离，生产未加时效分级。
 - **评测集只有 40 题**。「研究类回答必须列来源」已覆盖（`must_have_sources`，

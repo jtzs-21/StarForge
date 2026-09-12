@@ -81,30 +81,50 @@ def tool_monitor(
         raise
 
 
+def usage_line(message) -> str | None:
+    """从一条模型响应里取出"用量 + 前缀缓存命中"这一行；取不到返回 None。
+
+    抽成纯函数是为了可测（`@after_model` 装饰后拿到的是中间件对象，不能直接调用）
+    —— 与 `safety.blocked_message()` 同一做法。
+
+    **两种用量形状都要读**（这是我踩过的 bug）：非流式（`ainvoke`）放在
+    `response_metadata["token_usage"]`；**流式（`astream`，也就是用户实际走的那条路）
+    只放在 `usage_metadata`**。一开始只读前者，本机直调 agent 时日志正常，
+    一上服务器就永远是空的 —— 而"用量可观测"恰恰是为了看真实流量。
+    """
+    um = getattr(message, "usage_metadata", None) or {}
+    if um:
+        prompt = um.get("input_tokens") or 0
+        hit = (um.get("input_token_details") or {}).get("cache_read") or 0
+        out = um.get("output_tokens") or 0
+    else:
+        usage = (getattr(message, "response_metadata", None) or {}).get("token_usage") or {}
+        prompt = usage.get("prompt_tokens") or 0
+        hit = usage.get("prompt_cache_hit_tokens") or 0
+        out = usage.get("completion_tokens") or 0
+    if not prompt:
+        return None
+    return (f"[usage] 输入 {prompt} tok，前缀缓存命中 {hit}（{hit / prompt * 100:.0f}%），"
+            f"输出 {out} tok")
+
+
 @after_model(name="usage_log")
 def usage_log(state: AgentState, runtime) -> None:
-    """记录每次模型调用的 token 用量，**特别是前缀缓存命中数**。
+    """记录每次模型调用的 token 用量，**特别是前缀缓存命中数**（只记日志，不改行为）。
 
     为什么值得单独记：计划里写着"缓存收益的声明必须先测再说"，而合成探针**不可靠** ——
     实测 255 token 的 prompt 达不到缓存的最小块粒度，换题时"可变内容放 system 里"
     与"system 固定"两种写法都是 0 命中，量不出差别。只有真实流量的数字能判断
-    该不该重构提示词顺序。
+    该不该重构提示词顺序（结论：实测命中约 71%，不该动）。
 
-    DeepSeek 把命中数放在 `response_metadata["token_usage"]["prompt_cache_hit_tokens"`
-    （`usage_metadata.input_token_details.cache_read` 同源）。拿不到就静默跳过 ——
-    换模型/换 provider 时不该因为这个日志把请求搞挂。
+    拿不到用量就静默跳过 —— 换模型/换 provider 时不该因为这个日志把请求搞挂。
     """
     msgs = state.get("messages") or []
-    last = msgs[-1] if msgs else None
-    meta = getattr(last, "response_metadata", None) or {}
-    usage = meta.get("token_usage") or {}
-    if not usage:
+    if not msgs:
         return None
-    prompt = usage.get("prompt_tokens") or 0
-    hit = usage.get("prompt_cache_hit_tokens") or 0
-    if prompt:
-        logger.info("[usage] 输入 %d tok，前缀缓存命中 %d（%.0f%%），输出 %d tok",
-                    prompt, hit, hit / prompt * 100, usage.get("completion_tokens") or 0)
+    line = usage_line(msgs[-1])
+    if line:
+        logger.info("%s", line)
     return None
 
 

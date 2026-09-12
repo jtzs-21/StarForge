@@ -105,7 +105,8 @@ def test_get_memory_ensures_collection_before_constructing(monkeypatch):
     import starforge.memory as M
 
     order: list[str] = []
-    monkeypatch.setattr(M, "_ensure_collection", lambda: order.append("ensure"))
+    monkeypatch.setattr(M, "_ensure_collection",
+                        lambda _client: order.append("ensure"))
     monkeypatch.setattr(M.Memory, "from_config",
                         staticmethod(lambda _cfg: (order.append("mem0"), object())[1]))
 
@@ -115,6 +116,28 @@ def test_get_memory_ensures_collection_before_constructing(monkeypatch):
     finally:
         M.reset_memory()
     assert order == ["ensure", "mem0"], f"建表没在 mem0 构造之前发生: {order}"
+
+
+def test_reset_memory_clears_ensured_cache(monkeypatch):
+    """`reset_memory()` 必须清掉 `_ensured`，否则沙箱会静默测错配置。
+
+    `_ensured` 记的是"这个集合名已经建过了"。沙箱退出时会 **drop 掉自己的集合**，
+    但名字还留在 `_ensured` 里 —— 同一个名字再次进沙箱时，`_ensure_collection`
+    会以为建过了而**跳过**，于是 mem0 懒建一个**不带中文 analyzer** 的表，
+    那一轮测评就测的是错的配置，而且不会有任何报错。
+
+    沙箱名通常带时间戳（`memq_{timestamp}`），但测试与调试里用的是固定名
+    （如 `memq_test_scope`），所以这条不是理论风险。
+    """
+    import starforge.memory as M
+
+    M._ensured.add("memq_some_fixed_name")
+    try:
+        M.reset_memory()
+        assert "memq_some_fixed_name" not in M._ensured, \
+            "reset_memory 没清 _ensured —— 同名沙箱再次进入时会跳过建表"
+    finally:
+        M._ensured.discard("memq_some_fixed_name")
 
 
 def test_search_returns_data_under_memory_key():

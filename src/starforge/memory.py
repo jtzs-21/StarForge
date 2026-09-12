@@ -93,29 +93,42 @@ _mem: Memory | None = None
 _mem_lock = threading.Lock()
 
 
-def _ensure_collection() -> None:
-    """**先于 mem0 建好集合**，保证 `text` 字段带中文 analyzer。
+# 已确认存在的集合名。每次写入都调 has_collection 要多一次网络往返，
+# 缓存下来；沙箱换了集合名会走新的 key，不会误判。
+_ensured: set[str] = set()
+_ensure_lock = threading.Lock()
 
-    这是全流程唯一覆盖"写入 + 检索"的入口，所以建表放这儿 —— 两个路径都先
-    经过 `_get_memory()`。
 
-    **为什么必须由我们建，不能让 mem0 懒建**：mem0 的 `create_col` 建 `text`
-    字段时只给 `enable_analyzer=True`、**不给 `analyzer_params`**
+def _ensure_collection(client) -> None:
+    """**由我们建表**，保证 `text` 字段带中文 analyzer（线程安全）。
+
+    **为什么不能让 mem0 建**：它的 `create_col` 建 `text` 字段时只给
+    `enable_analyzer=True`、**不给 `analyzer_params`**
     （`mem0/vector_stores/milvus.py:97`）→ Milvus 退回标准分词器 → 中文几乎
     不切词（"木星大红斑是木星上最大的反气旋风暴"是一个整 token）→ **BM25 恒为 0**。
+    而 mem0 的检索是 dense + BM25 融合，这一路哑了就只剩语义。
 
     而且**事后补不回来**：`analyzer_params` 建完之后不允许修改
     （`alter_collection_field` 报 `analyzer_params does not allow update`），
-    想换只能 drop 整个集合重建。
+    想换只能 drop 整个集合重建。所以必须**第一次就建对**。
 
-    这个失败**只在新环境（空 Milvus）上出现** —— 已有集合的部署一切正常，
-    冒烟和测评都测不出来。所以它必须有测试守着，见
-    `tests/test_store.py::test_collection_created_with_chinese_analyzer`。
+    这个失败**只在空 Milvus（全新部署）上出现** —— 已有集合的部署一切正常，
+    冒烟和 40 题测评全都测不出来，只在别人的机器上第一次跑时炸，而且不报错。
+    所以它必须有测试守着：`tests/test_mem0_compat.py::
+    test_get_memory_ensures_collection_before_constructing`（顺序）与
+    `tests/test_store.py::test_collection_created_with_chinese_analyzer`（分词器）。
 
-    幂等：集合已存在时 `create_collection` 直接返回。每个进程只在
-    `_get_memory()` 首次构造时调一次（`_mem` 有缓存），所以不构成额外往返。
+    调用点从 `save_research`（每次写入）挪到了 `_get_memory()`（每次构造实例）：
+    换回 mem0 后写入不再经过我们，`_get_memory()` 是**唯一同时覆盖写入与检索**
+    的入口。因此 `_ensured` 这个缓存现在每个进程最多命中一次，留着是为了
+    与沙箱换集合名的场景保持一致（沙箱会 `reset_memory()`，见它的说明）。
     """
-    store.create_collection(store.get_client(), COLLECTION)
+    if COLLECTION in _ensured:
+        return
+    with _ensure_lock:
+        if COLLECTION not in _ensured:
+            store.create_collection(client, COLLECTION)
+            _ensured.add(COLLECTION)
 
 
 def _get_memory() -> Memory:
@@ -125,7 +138,9 @@ def _get_memory() -> Memory:
         return _mem
     with _mem_lock:
         if _mem is None:      # 双检：等锁期间可能已被其他线程建好
-            _ensure_collection()
+            # 建表必须在构造 mem0 **之前**：它看到集合已存在就直接复用，
+            # 看到不存在就自己建一个不带中文 analyzer 的（见 _ensure_collection）
+            _ensure_collection(store.get_client())
             _mem = Memory.from_config({
                 "llm": {
                     "provider": "openai",
@@ -164,17 +179,24 @@ def reset_memory() -> None:
     **测评沙箱必须调它**：`Memory` 在构造时就把 `collection_name` 固定下来了，
     沙箱只改 `COLLECTION` 全局变量是**不生效**的 —— 不重置的话沙箱会一直写生产集合。
     这是最高危的失败模式（污染真实记忆库），所以 `memquality.sandbox` 进出都调。
+
+    顺带清掉 `_ensured`：它记的是"这个集合名已经建过了"，而沙箱退出时会
+    **drop 掉自己的集合**。不清的话，同一个集合名再次进入沙箱时
+    `_ensure_collection` 会以为建过了而跳过 —— 于是 mem0 懒建一个
+    **不带中文 analyzer** 的表，那轮测评就静默地测了错的配置。
+    （沙箱名通常带时间戳，但测试里用的是固定名，如 `memq_test_scope`。）
     """
     global _mem
-    with _mem_lock:
+    with _mem_lock, _ensure_lock:
         _mem = None
+        _ensured.clear()
 
-# 关键词救援开关（RESCUE_BY_KEYWORD）与 _ensure_collection 已随换 mem0 一并删除：
-# · 救援的判据是"该条进了我们自己 BM25 前 3"，而融合现在发生在 mem0 内部，
-#   拿不到那份排名（详见 search_research 的 docstring）；
-# · 建集合现在由 mem0 的 `create_col` 负责。
-# 注意：mem0 建集合时用的是**默认 analyzer**，而我们的集合带中文 analyzer。
-# 复用现有集合（而不是让它新建）正是为了保住中文分词 —— 见文件顶部说明。
+# 关键词救援开关（RESCUE_BY_KEYWORD）已随换 mem0 删除：它的判据是"该条进了
+# 我们自己 BM25 前 3"，而融合现在发生在 mem0 内部，拿不到那份排名
+# （详见 search_research 的 docstring）。
+#
+# `_ensure_collection` **不删** —— 它建的表带中文 analyzer，而 mem0 自己建的
+# 不带。见上面那个函数的说明。
 
 
 # ============================================================

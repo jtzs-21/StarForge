@@ -43,7 +43,14 @@
 因为读路径的形状没动，**前端、`schemas/memory.py`、`routers/memory.py` 全部不用改**。
 
 删掉的：`extraction.py` 整个模块（提炼交给 mem0）；`RESCUE_BY_KEYWORD`、
-`_ensure_collection`、`_user_filter`（本次改动造成的孤儿）。
+`_user_filter`（本次改动造成的孤儿）。
+> ⚠️ `_ensure_collection` **不该出现在这个名单里** —— 我当初把它当孤儿删了，
+> 而它是 `store.create_collection` 唯一的调用方。那条链是：**mem0 自建集合时
+> 不给 `analyzer_params`**（`mem0/vector_stores/milvus.py:97`）→ 中文不切词
+> → **BM25 恒为 0**；而 `analyzer_params` 建完之后**改不了**，只能 drop 重建。
+> 删掉它 = 全新部署上中文 BM25 静默失效。**已写回**，并从 `save_research`
+> （每次写入）挪到 `_get_memory()`（每次构造实例）—— 换回 mem0 后写入不再
+> 经过我们，那是唯一同时覆盖写入与检索的入口。
 `harvest_sources` 与来源抽取无关，搬到 `textutil.py`（两个消费方都还在）。
 
 > ### ⚠️ 更正：这里原本写"新增 `memory.replace_topic()`"，那个函数已删除

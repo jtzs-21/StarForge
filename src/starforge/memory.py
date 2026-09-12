@@ -115,6 +115,7 @@ def _get_memory() -> Memory:
                         "model": settings.embedding_model,
                         "api_key": settings.embedding_api_key,
                         "openai_base_url": settings.embedding_base_url,
+                        "embedding_dims": 1024,
                     },
                 },
                 "vector_store": {
@@ -180,38 +181,59 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
     - `infer=False`：逐字存原文，不做任何 LLM 改写。**测评的 mock 分支要用它**
       —— 那条路径专门用来验证 compression_ok 抓得住"兜底存原文"。
 
-    `content` 整段交给 mem0，**不再自行切分**：切分会让 mem0 在半个语境上提炼，
-    反而更容易抽出断章取义的条目。
+    **长文本先 `split_text` 切分**（原版行为）：每块单独交给 mem0 提炼，
+    RAG 定位更准。
+
+    **三道保险是从 `43da9e7^`（剥离 mem0 前那一版）原样搬回来的，不是新加的**：
+    重试 3 次 / 返回空则补存原文 / 写入后 flush。第一版换回 mem0 时我只搬了主调用、
+    把这三道丢了 —— 其中第二道是明确的"**保证记忆不丢**"，丢了等于把兜底阉掉。
 
     为什么必须返回条数：调用方（`multiagent._write_items`）要打**实数**。
     历史事故：embedding 失败时那条路径静默跳过，调用方照打「已沉淀 5 条」，
     而数据库里 0 条 —— 日志在骗人，排查时完全走错方向。所以这里返回 mem0
     真正写成功的条数，而不是我们"打算写"的条数。
     """
-    texts = content if isinstance(content, list) else [content]
+    texts = content if isinstance(content, list) else split_text(content)
     mem = _get_memory()
-    written, failed = 0, 0
+    written = 0
     for raw in texts:
         text = (raw or "").strip()
         if not text:
             continue
-        try:
-            res = mem.add(
-                text,
-                user_id=user_id,
-                metadata={"topic": topic},
-                infer=infer,
-                prompt=_EXTRACT_INSTRUCTIONS,
-            )
-        except Exception as exc:
-            failed += 1
-            logger.warning("记忆写入失败，跳过该段: %s", exc)
-            continue
-        results = res.get("results", []) if isinstance(res, dict) else []
-        written += len(results)
-    if failed:
-        # 部分失败不抛异常（一段存不进去不该让整次沉淀失败），但要让人看得见
-        logger.warning("本次沉淀有 %d 段写入失败", failed)
+        for attempt in range(3):  # 网络抖动重试（连接 DeepSeek/DashScope 偶发失败）
+            try:
+                result = mem.add(
+                    text,
+                    user_id=user_id,
+                    metadata={"topic": topic},
+                    infer=infer,
+                    prompt=_EXTRACT_INSTRUCTIONS,
+                )
+                # 兜底：LLM 偶发返回空 memory（没提取出事实）导致 add 静默不写入时，
+                # 用 infer=False 直接存原文，**保证记忆不丢**。
+                # 原版无条件补存（不判断 infer）；照抄，别自作聪明加条件。
+                if not (result or {}).get("results"):
+                    result = mem.add(
+                        text,
+                        user_id=user_id,
+                        metadata={"topic": topic},
+                        infer=False,
+                    )
+                written += len((result or {}).get("results") or [])
+                break  # 写入成功，跳出重试
+            except Exception as exc:
+                if attempt == 2:  # 3 次都失败才放弃
+                    logger.warning("记忆写入失败（已重试3次）: %s", exc)
+                    raise
+                logger.warning("记忆写入第%d次失败，2秒后重试: %s", attempt + 1, exc)
+                time.sleep(2)
+
+    # 用 Mem0 自己的 client flush，确保写入落盘、立即可见
+    # （我们自己的 store.get_client() flush 不到 Mem0 的写入管道）
+    try:
+        mem.vector_store.client.flush(COLLECTION)
+    except Exception as exc:
+        logger.warning("记忆 flush 失败（数据已写入，不影响正确性）: %s", exc)
 
     # 写入顺序：记忆 → 来源 → 缓存失效。**顺序决定爆炸半径**：
     # · 放在记忆之前：来源写失败会连整次记忆沉淀一起丢掉；
@@ -228,36 +250,26 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
     return written
 
 
-def replace_topic(topic: str, content: str, sources: list[str] | None = None,
-                  user_id: str = USER_ID) -> int:
-    """覆盖更新一个主题：写进新内容，成功后才清掉旧条目。返回实写条数。
+# 注：这里曾经有个 `replace_topic()`（写新的、再按 id 删旧的），**已删除**。
+# 它还原的是"剥离 mem0 那段时期"的做法，不是 mem0 时代的做法 —— 见
+# multiagent._memory_updater_worker 的说明。mem0 时代更新记忆**不删任何东西**。
 
-    **顺序不能反。** 先 `delete_research` 再写，会在提炼或写入失败时白丢数据；
-    而"先提炼拿到条目、再决定删不删"也不行 —— 换回 mem0 之后，提炼与写入是
-    同一次 `add()` 调用内的两个阶段，从外面拆不开（这正是 `infer=True` 的语义）。
 
-    所以改成：**先记下旧的 id → 写新的 → 确实写进去了才按 id 删旧的**。
-    一条都没写进去（mem0 判定无可沉淀内容，或全段写入失败）时，旧记忆原样保留
-    —— 与换 mem0 之前的行为一致。
-
-    用 `delete_by_ids` 而不是按主题表达式删：此时新条目已经在库里，
-    按主题删会把刚写进去的一起删掉。按 id 删天然免疫这个问题，也免疫引号注入。
+def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> list[str]:
     """
-    old_ids = [m["id"] for m in list_by_topic(topic).get("memories", []) if m.get("id")]
-    written = save_research(topic, content, sources=sources, user_id=user_id)
-    if not written:
-        logger.info("[memory] 覆盖更新未写入新内容（主题「%s」），旧记忆原样保留", topic)
-        return 0
-    if old_ids:
-        try:
-            deleted = store.delete_by_ids(store.get_client(), COLLECTION, old_ids)
-            logger.info("[memory] 覆盖更新：新写 %d 条，清掉 %d 条旧条目（主题「%s」）",
-                        written, deleted, topic)
-        except Exception as exc:
-            # 旧条目没删掉不致命（新内容已经在库里，最坏是多留了几条旧的），
-            # 但要留痕：它是"越积越多"这个老问题的复发信号。
-            logger.warning("覆盖更新时清理旧条目失败（新内容已写入，可能残留旧条目）: %s", exc)
-    return written
+    把长文本切成适合向量化的块（标准 RAG 切分）。
+
+    为什么切分？
+    - 长文档压成一个向量会"语义模糊"（什么都像，什么都不突出）
+    - 切成小块后，每块有自己的向量，检索精度更高
+    """
+    from langchain_text_splitters import RecursiveCharacterTextSplitter
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        length_function=len,
+    )
+    return splitter.split_text(text)
 
 
 # 时间衰减配置
@@ -283,30 +295,31 @@ def search_research(
     min_score: float = 0.75,
     user_id: str = USER_ID,
 ) -> list[dict]:
-    """语义 + 中文 BM25 检索（mem0 `search()` 内部做融合）。
+    """按语义相似度返回相关记忆（mem0 `search()` 取数，后处理沿用原版）。
 
-    返回：[{"entity": {"topic","text","sources","semantic_score"}, "score": RRF}, ...]
+    返回：[{"entity": {"topic","text","sources","semantic_score"}, "score"}, ...]
 
-    **两个分数是不同语义，不能混用**：
-    - `entity.semantic_score` 是**原始余弦相似度**（0~1）。`load_memory_node` 用
-      `semantic_score >= 0.7` 判断 memory_high，那是余弦语义的阈值；
-    - `score` 是 mem0 的融合分，只用于排序。
+    **两个字段是同一个值**（都是纯语义分）—— 原版就有意如此：
+    "保证调用方看哪个字段都是同一分数"，消除双分数带来的误用。
+    `load_memory_node` 用 `semantic_score >= 0.7` 判断 memory_high，那是余弦阈值。
 
-    **`min_score=0.75` 这个阈值不需要重标定**：mem0 的 Milvus store 在 COSINE
-    度量下直接用 `distance` 当 score（`milvus.py:195-198`，只有 L2 才做
-    `1/(1+d)` 转换），所以 `score_details.semantic_score` 与我们原先算的
-    `entity.semantic_score` 是**同一个量**。传 `threshold=0.0` 让 mem0
-    不做预过滤，阈值判断完全由下面这段接手，避免两套阈值互相干扰。
+    **`min_score=0.75` 不用重标定**：mem0 的 Milvus store 在 COSINE 度量下
+    直接用 `distance` 当 score（`milvus.py:195-198`，只有 L2 才做 `1/(1+d)` 转换），
+    所以 `score_details.semantic_score` 与原版算的是**同一个量**。
 
-    规则（与原实现一致，未放宽）：
+    规则（与原版一致）：
     1. 相关度阈值：semantic_score < min_score 丢弃
     2. 时间衰减：超过 30 天，分数乘 0.98^(超出天数)
     3. 软删除：超过 30 天默认不返回（include_old=True 时返回，用于用户显式问历史）
 
-    **`RESCUE_BY_KEYWORD` 已随之删除**：它靠"该条进了我们自己的 BM25 前 3"做判据，
-    而融合现在发生在 mem0 内部、拿不到那份排名。它本来就是默认关闭且**从未通过
-    实测**的（见原注释：实测有把"今晚能看到什么"误捞黑洞记忆的假阳性）。
-    要用这个想法得改从 `score_details` 里的 BM25 分量重建，属另一件事。
+    **与原版的两处差异**（其余逐行相同）：
+    - 缓存键多带 `user_id`：同句话在不同身份下结果不同，共键会互相命中对方的记忆
+      （缺陷 5，有 `test_search_cache_key_includes_user_id` 守着）；
+    - `top_k=` 而非 `limit=`：原版那行被 mem0 的 `**kwargs` 静默吞掉，从未生效。
+
+    **`RESCUE_BY_KEYWORD` 已删除**：它的判据是"该条进了我们自己的 BM25 前 3"，
+    而融合现在发生在 mem0 内部、拿不到那份排名。它本来就默认关闭且从未通过实测
+    （实测有把"今晚能看到什么"误捞黑洞记忆的假阳性）。
     """
     # 缓存键必须带 user_id：同一句话在不同身份下结果不同，共键会互相命中对方的记忆
     key = f"mem:{user_id}:{query}:{limit}:{include_old}:{min_score}"
@@ -315,46 +328,51 @@ def search_research(
         return cached
 
     mem = _get_memory()
-    wide = max(limit * 4, 20)
-    try:
-        # top_k 是 v2 的参数名（不是 limit —— `limit=` 会落进 **kwargs 被静默吞掉）；
-        # threshold=0.0 表示不做预过滤，见上面 docstring。
-        hits = mem.search(
-            query,
-            top_k=wide,
-            filters={"user_id": user_id},
-            threshold=0.0,
-            explain=True,
-        )
-    except Exception as exc:  # 检索挂了不该让问答中断（agent 会走联网兜底）
-        logger.warning("记忆检索失败，降级为无记忆: %s", exc)
-        return []
+    # 3 次重试是原版就有的（网络抖动时不让问答中断）—— **别删**。
+    # 唯一与原版不同的是参数名：原版写 `limit=max(limit * 3, 10)`，被 mem0 的
+    # `**kwargs` 静默吞掉（v2 里叫 `top_k`），那行"超量召回"从未生效过。
+    # 这里把原意落实成 `top_k=`，倍数沿用原版的 3 倍、下限 10。
+    for attempt in range(3):
+        try:
+            hits = mem.search(
+                query,
+                top_k=max(limit * 3, 10),
+                filters={"user_id": user_id},
+                explain=True,
+            )
+            results = hits.get("results", []) if isinstance(hits, dict) else (hits or [])
+            break
+        except Exception as exc:
+            if attempt == 2:  # 3 次都失败才降级，不让主流程问答中断（agent 走联网兜底）
+                logger.warning("记忆检索失败（重试3次仍失败），降级为无记忆: %s", exc)
+                return []
+            logger.warning("记忆检索第%d次失败，2秒后重试: %s", attempt + 1, exc)
+            time.sleep(2)
 
-    results = hits.get("results", []) if isinstance(hits, dict) else (hits or [])
     out = []
     for h in results:
         if not isinstance(h, dict):
             continue
         meta = h.get("metadata") or {}
-        # score_details 里的语义分优先；没有就退回 mem0 的融合分（量纲不同，
-        # 但至少不至于让整条消失——降级路径，不是常态）
-        semantic = (h.get("score_details") or {}).get("semantic_score")
-        if semantic is None:
-            semantic = float(h.get("score") or 0.0)
-        if semantic < min_score:
+        # **统一用「纯语义分」当分数**（原版如此）：mem0 的融合分对中文不友好，
+        # 与不相关的分数区分不开。`score_details.semantic_score` 是原始余弦，
+        # 取不到时退回融合分兜底（降级路径）。
+        semantic = (h.get("score_details") or {}).get("semantic_score", h.get("score", 0))
+        if semantic < min_score:  # 相关度阈值：语义分低于阈值不相关，丢弃
             continue
         age = _age_days(h.get("created_at") or meta.get("created_at"))
         if age > DECAY_DAYS and not include_old:  # 软删除：旧记忆默认不返回
             continue
-        decay = (1 - DECAY_RATE) ** (age - DECAY_DAYS) if age > DECAY_DAYS else 1.0
+        if age > DECAY_DAYS:  # 时间衰减：旧记忆权重下降
+            semantic *= (1 - DECAY_RATE) ** (age - DECAY_DAYS)
         out.append({
             "entity": {
                 "topic": meta.get("topic", ""),
                 "text": h.get("memory", ""),
                 "sources": meta.get("sources", []),
-                "semantic_score": semantic * decay,
+                "semantic_score": semantic,
             },
-            "score": float(h.get("score") or 0.0) * decay,
+            "score": semantic,   # 与原版一致：两个字段同一个值，调用方看哪个都对
         })
     out.sort(key=lambda x: x["score"], reverse=True)
     result = out[:limit]

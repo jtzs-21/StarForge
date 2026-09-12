@@ -136,24 +136,31 @@ def test_search_uses_top_k_not_limit(monkeypatch):
     assert len(fake.calls) == 1, f"应当只查一次: {fake.calls}"
     call = fake.calls[0]
     assert "top_k" in call, f"没用 top_k（limit= 会被静默吞掉）: {call}"
-    assert call["top_k"] >= 5, f"top_k 没把超量召回的余量带上: {call}"
+    # 超量召回的倍数沿用原版的 `max(limit * 3, 10)`
+    assert call["top_k"] == max(5 * 3, 10), f"top_k 的余量与原版不一致: {call}"
     assert call.get("filters") == {"user_id": "u1"}, f"没带用户隔离: {call}"
     assert call.get("explain") is True, "explain=True 才拿得到 score_details.semantic_score"
 
 
-def test_search_does_not_let_mem0_apply_its_own_threshold(monkeypatch):
-    """`threshold=0.0`：让 mem0 别按它自己的默认阈值（0.1）抢先过滤。
+def test_search_retries_before_giving_up(monkeypatch):
+    """检索必须重试 3 次才降级为空 —— 原版就有的行为，别删。
 
-    阈值判断必须只有一处（下面那段 min_score 后处理）。两处阈值叠加会让人
-    在调 min_score 时发现"改了没反应"，而原因在另一个组件里。
+    网络抖动（连 embedding / 向量库偶发失败）时直接放弃，会让一次本来能答的
+    问答退化成"没有记忆"，进而去联网。重试是廉价的。
     """
-    fake = _FakeMem()
+    fake = _FakeMem(raises=RuntimeError("抖动"))
     M = _search_patch(monkeypatch, fake)
-    M.search_research("木星大红斑", user_id="u1")
-    assert fake.calls[0].get("threshold") == 0.0, f"mem0 会抢先按默认 0.1 过滤: {fake.calls[0]}"
+    monkeypatch.setattr(M.time, "sleep", lambda _s: None)   # 别真等 4 秒
+    assert M.search_research("木星大红斑", user_id="u1") == []
+    assert len(fake.calls) == 3, f"应当重试 3 次，实际 {len(fake.calls)} 次"
 
 
 def test_search_degrades_to_empty_when_mem0_raises(monkeypatch):
+    """检索层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。
+
+    agent 检索不到记忆会走联网兜底，所以空结果是安全的；
+    抛异常会让整次问答失败 —— 记忆只是增强，不该有这种权力。
+    """
     """检索层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。
 
     agent 检索不到记忆会走联网兜底，所以空结果是安全的；

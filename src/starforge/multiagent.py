@@ -59,7 +59,6 @@ from starforge.memory import (
     format_working_memory,
     load_profiles,
     load_working_memory,
-    replace_topic,
     save_profile,
     save_research,
     save_working_memory,
@@ -536,12 +535,21 @@ def memory_updater_node(state: AgentState) -> dict:
 
 
 def _memory_updater_worker(state: dict) -> None:
-    """覆盖更新：新内容写进去了，才清掉旧条目。
+    """更新记忆：**不删旧的**，用同一个 topic 再沉淀一次，交给 mem0 去重。
 
-    "先提炼、拿到条目再决定删不删"这个做法在换回 mem0 之后**做不到了** ——
-    提炼与写入是 `add(infer=True)` 内部的两个阶段，从外面拆不开。
-    所以改走 `replace_topic`：它先记下旧 id、写新的、确实写进去了才按 id 删旧的。
-    顺序反了（先删后写）会在写入失败时白丢数据，这是不可接受的。
+    这是 mem0 时代的做法，2026-09-12 恢复。当时的 `memory_save` 工具本体只有一句
+    `save_research(topic, content)`（见 `43da9e7^:tools/memory_tools.py`）——
+    updater agent 的提示词虽然说"覆盖存入"，机制上就是**再 add 一次**，
+    "更新"语义由 mem0 自己的两步实现：
+      ① Phase 1 向量检索取已有记忆喂给提炼 LLM（语义级去重参考）
+      ② 写入前 md5 逐字去重 + 提示词里的 `No Within-Response Duplication`
+
+    中间那段"剥离 mem0 直连 Milvus"的时期**没有这两层**，所以只能
+    `delete_research(topic)` 再重写（见 `43da9e7`）—— 那是**替代方案**，不是原始行为。
+    换回 mem0 后就不需要它了，删掉反而少一次"删错了不可逆"的风险。
+
+    保留这里而不是并进 creator：图上的 new/update 分流仍在，
+    区别只在 topic 取哪个（update 优先用命中记忆的旧主题）。
     """
     if not _MEMORY_PERSIST:  # 测评等场景：不沉淀记忆库
         return
@@ -549,8 +557,7 @@ def _memory_updater_worker(state: dict) -> None:
         answer = state.get("answer", "")
         topic = state.get("old_topic") or state.get("topic") \
             or derive_topic(answer, state.get("request", ""))
-        replace_topic(topic, answer, sources=harvest_sources(answer),
-                      user_id=state.get("user_id") or USER_ID)
+        _write_items(state, topic, answer)
     except Exception as exc:
         logger.warning("记忆更新失败（后台）: %s", exc)
 

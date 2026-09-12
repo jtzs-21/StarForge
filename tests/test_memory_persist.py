@@ -96,40 +96,40 @@ def test_creator_worker_forwards_harvested_sources(monkeypatch):
     assert "银河呈淡雾状乳白色带" in seen.get("content", ""), "没有把整段回答传下去"
 
 
-def test_updater_keeps_old_memory_when_nothing_written(monkeypatch):
-    """一条新内容都没写进去时**不得删除旧记忆** —— 先删后写会把数据白丢。
+def test_updater_never_deletes_old_memories(monkeypatch):
+    """更新记忆**不删任何东西** —— 交给 mem0 自己去重。
 
-    这个安全属性现在住在 `memory.replace_topic` 里（见它的 docstring）：
-    先记下旧 id → 写新的 → 确实写进去了才按 id 删旧的。
+    这是 mem0 时代的做法：当时 `memory_save` 工具本体只有
+    `save_research(topic, content)`（`43da9e7^:tools/memory_tools.py`），
+    updater agent 的提示词虽然说"覆盖存入"，机制上只是**用同一个 topic 再 add 一次**。
+    "更新"语义由 mem0 自己的两层实现：
+      ① Phase 1 向量检索取已有记忆、喂给提炼 LLM 做语义去重参考
+      ② 写入前 md5 逐字去重
+
+    `delete_research(topic)` 是**中间那段"剥离 mem0 直连 Milvus"时期**才有的
+    —— 那时没有去重层，只能先删后写防止越积越多。**那是替代方案，不是原始行为。**
+
+    > 2026-09-12 就犯过这个错：把剥离期的做法当成原始行为，加了个
+    > `memory.replace_topic()`（写新的再按 id 删旧的）。查 git 后确认
+    > mem0 时代根本不删，该函数已删除。这条测试就是防止它再被加回来。
     """
-    deleted = {"n": 0}
-    monkeypatch.setattr(M, "list_by_topic",
-                        lambda t, limit=100: {"memories": [{"id": "old1"}, {"id": "old2"}]})
-    monkeypatch.setattr(M, "save_research", lambda *a, **k: 0)      # 一条都没写进去
-    monkeypatch.setattr(M.store, "get_client", lambda: _Client())
+    calls = {"saved": 0, "deleted": 0}
+    monkeypatch.setattr(ma, "save_research",
+                        lambda *a, **k: (calls.update(saved=calls["saved"] + 1), 1)[1])
+    # 三条删除路径全盯住：领域函数 + store 的两个删除原语。
+    # 只盯一个的话，将来换个方式删（比如绕过 delete_research 直接用 store）就漏了。
+    monkeypatch.setattr(M, "delete_research",
+                        lambda t: (calls.update(deleted=calls["deleted"] + 1), 0)[1])
     monkeypatch.setattr(M.store, "delete_by_ids",
-                        lambda *a, **k: (deleted.update(n=deleted["n"] + 1), 0)[1])
+                        lambda *a, **k: (calls.update(deleted=calls["deleted"] + 1), 0)[1])
+    monkeypatch.setattr(M.store, "delete_by_expr",
+                        lambda *a, **k: (calls.update(deleted=calls["deleted"] + 1), 0)[1])
 
-    assert M.replace_topic("木星大红斑", "闲聊一句") == 0
-    assert deleted["n"] == 0, "没写进新内容却删了旧记忆"
+    ma._MEMORY_PERSIST = True
+    ma._memory_updater_worker({"answer": "新内容", "old_topic": "木星大红斑", "user_id": "u1"})
 
-
-def test_updater_clears_old_only_after_new_is_written(monkeypatch):
-    """写进去了才清旧的，且**按 id 清**（不是按主题表达式）。
-
-    按主题表达式删会连刚写进去的一起删掉 —— 这是换 mem0 时最容易踩的坑，
-    因为 `replace_topic` 里"写"与"删"紧挨着。
-    """
-    seen = {}
-    monkeypatch.setattr(M, "list_by_topic",
-                        lambda t, limit=100: {"memories": [{"id": "old1"}, {"id": "old2"}]})
-    monkeypatch.setattr(M, "save_research", lambda *a, **k: 2)
-    monkeypatch.setattr(M.store, "get_client", lambda: _Client())
-    monkeypatch.setattr(M.store, "delete_by_ids",
-                        lambda _c, _n, ids: (seen.update(ids=list(ids)), 2)[1])
-
-    assert M.replace_topic("木星大红斑", "新的回答") == 2
-    assert seen.get("ids") == ["old1", "old2"], "应当只按旧 id 删，不能按主题表达式删"
+    assert calls["saved"] == 1, "更新路径没写记忆"
+    assert calls["deleted"] == 0, "更新路径删了旧记忆 —— mem0 时代不删，靠它自己去重"
 
 
 def test_profile_updater_skips_when_off(monkeypatch):

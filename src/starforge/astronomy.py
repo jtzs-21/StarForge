@@ -11,7 +11,7 @@ from datetime import timedelta, datetime, timezone as dt_timezone
 
 import httpx
 from skyfield.api import load, wgs84
-from skyfield.almanac import moon_phase
+from skyfield.almanac import fraction_illuminated
 from skyfield.starlib import Star
 
 logger = logging.getLogger("starforge")
@@ -51,14 +51,20 @@ _STARS = {
 
 _DIRS = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
 
-# 月照比例 → 月光干扰提示
+# 月照比例（被照亮的比例，0=新月、1=满月）→ 月光干扰提示。
+# 区间按**真实月照**单调递增划分，名称不区分盈/亏（提示的是月光干扰，
+# 与月亮处于盈还是亏无关）。
+#
+# 原先用的是 moon_phase().degrees / 360 —— 那是**相位角**（0=新月、180=满月），
+# 不是月照比例。实测（2026-01/02 逐日对质 Skyfield fraction_illuminated）
+# 结论几乎是反的：满月夜（真实月照 1.000）被标成"盈凸月/月光较亮"、显示"月照 50%"，
+# 而全月最暗的 01-17（真实月照 0.034）被标成"满月前后（月光强烈，暗天体难以观测）"。
 _MOON_PHASES = [
     (0.03, "新月（几乎无月光，观星最佳）"),
-    (0.25, "娥眉月（月光微弱）"),
-    (0.5, "上弦月（月光中等，暗天体受影响）"),
-    (0.75, "盈凸月（月光较亮）"),
-    (0.97, "满月前后（月光强烈，暗天体难以观测）"),
-    (1.01, "月相异常"),
+    (0.35, "娥眉月或残月（月光较弱）"),
+    (0.65, "弦月（月光中等，暗天体受影响）"),
+    (0.97, "凸月（月光较亮）"),
+    (1.01, "满月（月光强烈，暗天体难以观测）"),
 ]
 
 
@@ -71,6 +77,18 @@ def _moon_phase_text(fraction: float) -> str:
         if fraction <= th:
             return text
     return "月相异常"
+
+
+def _visible_run(rows: list[tuple[int, float, float]], start: int) -> tuple[int, int]:
+    """从 start 起连续可见（高度角 > 0）到第几个采样点。返回 (start, end)。
+
+    抽成纯函数是为了能测：原先的"可见时长"直接在 plan_observation 里算，
+    依赖 datetime.now()，没法对一个具体的夜晚做断言。
+    """
+    end = start
+    while end + 1 < len(rows) and rows[end + 1][1] > 0:
+        end += 1
+    return start, end
 
 
 def _resolve_body(name: str):
@@ -186,9 +204,10 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
         if visible_since is None and alt.degrees > 0 and after_sunset:
             visible_since = h
 
-    # 月相（月光干扰）：moon_phase 返回 0-360°（0=新月 180=满月），÷360 得月照比例
+    # 月照比例 = 被照亮的比例（0=新月、1=满月）。用 fraction_illuminated，
+    # 不能用 moon_phase().degrees/360（那是相位角，含义不同，见 _MOON_PHASES 注释）。
     try:
-        phase_frac = moon_phase(_eph, _ts.from_datetime(now_dt)).degrees / 360.0
+        phase_frac = fraction_illuminated(_eph, "moon", _ts.from_datetime(now_dt))
         moon_txt = f"月相：{_moon_phase_text(phase_frac)}（月照 {phase_frac:.0%}）"
     except Exception:
         moon_txt = "月相：暂无法计算"
@@ -210,10 +229,21 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
     local = datetime.now(dt_timezone.utc) + timedelta(hours=h, seconds=tz_offset)
     local_txt = f"（当地时间约 {local:%m-%d %H:%M}）"
     trend_txt = "目标正在上升，观测条件会越来越好。" if rising else "目标正在下落，请尽快观测，别错过窗口。"
+    # 可见时长 = 从首次可见起**连续**可见的小时数。
+    # 原先写的是 hours_ahead - visible_since（从首次可见到窗口结束），
+    # 对一个中途落下的目标会高报：凌晨 2 点升起、5 点落下的目标，
+    # 12 小时窗口下会被说成"可见约 10 小时"。
     if visible_since is None:
         visible_txt = "可见时长：仅在当前时段可见"
     else:
-        visible_txt = f"可见时长：约 {hours_ahead - visible_since} 小时（从约 {visible_since} 小时后开始）"
+        _, end = _visible_run(rows, visible_since)
+        if end == visible_since:
+            visible_txt = f"可见时长：不足 1 小时（从约 {visible_since} 小时后开始）"
+        elif end == len(rows) - 1:
+            # 一直到窗口末尾都还在地平线上：这是下界，不是总时长（再往后没算）
+            visible_txt = f"可见时长：≥ {end - visible_since} 小时（窗口结束时仍在可见范围，从约 {visible_since} 小时后开始）"
+        else:
+            visible_txt = f"可见时长：约 {end - visible_since} 小时（从约 {visible_since} 小时后开始，之后落下）"
 
     sunset_txt = ""
     if sunset_utc is not None:

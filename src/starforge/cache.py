@@ -21,6 +21,30 @@ from starforge.config import settings
 
 logger = logging.getLogger(__name__)
 
+# 语义层（qa:* / semantic:*）总开关。
+# **测评必须关掉**，理由与 set_working_memory 同源：这两层缓存是**跨题目共享**的，
+# 会让后面的题吃到前面同主题题的产物，结果依赖题目顺序、不可复现。
+# 实测踩到（这是第二次踩同一个坑，第一次是工作记忆）：
+#   测评跑到第 11 题 v2-teach-01（韦布望远镜"黑洞星"讲故事）时**零工具调用**、
+#   轨迹断言失败。根因不是模型偷懒：第 1~3 题是同一主题，而研究员的提示词要求
+#   "第一次 query 必须用用户的原始问题"，于是它的搜索词就是用户原句；
+#   该搜索词与第 11 题问句相似度 0.767（>0.7），命中 L3 搜索结果缓存并注入
+#   "以下是此前搜索到的资料（含来源）"，而 teach 提示词第 0 条写着
+#   "若长期记忆已覆盖这个概念…不要调用搜索工具" —— 模型于是照做。
+# `--clean-redis` 不够：它只在开跑前清一次，缓存是在这轮**期间**被填进去的。
+_SEMANTIC_CACHE = True
+
+
+def set_semantic_cache(enabled: bool) -> None:
+    """开关语义缓存（L1 qa:* + L3 semantic:*，读写都关）。
+
+    测评等需要题目相互独立的场景传 False。生产环境保持开启——
+    同一个用户 1 小时内问相关问题时复用搜索结果是想要的。
+    """
+    global _SEMANTIC_CACHE
+    _SEMANTIC_CACHE = enabled
+
+
 _r = None  # None=未初始化，False=不可用，Redis=可用
 # 懒加载需加锁：LangGraph 同步节点跑在工作线程，后台记忆线程是另一个线程，
 # 无锁时可能各自建连接（多连接并非致命，但会重复握手、且 _r=False 的降级判断会互相覆盖）
@@ -146,6 +170,8 @@ def semantic_get(query: str, threshold: float = 0.7):
 
     线性扫描所有语义缓存条目（数据量小，几十条内可接受）。Redis 不可用时返回 None。
     """
+    if not _SEMANTIC_CACHE:
+        return None
     r = _get_redis()
     if r is None:
         return None
@@ -167,6 +193,8 @@ def semantic_get(query: str, threshold: float = 0.7):
 
 def semantic_set(query: str, result: str, ttl: int) -> None:
     """写入一条语义缓存：query 的 embedding + 结果。Redis 不可用或失败时静默忽略。"""
+    if not _SEMANTIC_CACHE:
+        return
     r = _get_redis()
     if r is None:
         return
@@ -196,6 +224,8 @@ def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old
     topics：这条缓存依赖的主题列表（用于 save_research 后按主题精确失效，
     避免更新一个主题误伤所有其他问题的缓存）。
     """
+    if not _SEMANTIC_CACHE:
+        return
     r = _get_redis()
     if r is None:
         return
@@ -246,6 +276,8 @@ def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
 
     返回 {"memory_text", "old_memory", "old_topic"}。
     """
+    if not _SEMANTIC_CACHE:
+        return None
     r = _get_redis()
     if r is None:
         return None

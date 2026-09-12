@@ -53,6 +53,7 @@ class EvalRunner:
 
     async def _run_real(self, cases: list[EvalCase]) -> list[dict]:
         from langgraph.checkpoint.memory import InMemorySaver
+        from starforge.cache import set_semantic_cache
         from starforge.middleware.logger import set_trajectory_recorder
         from starforge.multiagent import (
             build_multiagent, set_memory_persistence, set_working_memory,
@@ -68,6 +69,13 @@ class EvalRunner:
         # 木星大红斑内容，而题目问的是黑洞星，模型收到无关的"之前聊到…"后没联网。
         # 注意 `--clean-redis` 清不到它：工作记忆存在 SQLite。
         set_working_memory(False)
+        # 再关语义缓存（L1 qa:* + L3 semantic:*）：它同样是跨题共享的。
+        # 实测踩到：第 1~3 题与第 11 题同主题，研究员的第一个搜索词就是**用户原句**
+        # （提示词要求），与第 11 题问句相似度 0.767 > 0.7 → 命中 L3 缓存并注入
+        # "以下是此前搜索到的资料"，而 teach 提示词写着"记忆已覆盖就别搜索" →
+        # 第 11 题零工具调用、轨迹断言失败。`--clean-redis` 挡不住（只在开跑前清一次，
+        # 缓存是在这轮期间被填进去的）。
+        set_semantic_cache(False)
         results = []
         for i, case in enumerate(cases, 1):
             recorder = []
@@ -125,6 +133,7 @@ class EvalRunner:
                 self.on_result(results)
         set_memory_persistence(True)  # 测评结束恢复记忆沉淀
         set_working_memory(True)
+        set_semantic_cache(True)
         return results
 
     # ── 构造结果 dict（report / persist 共用） ──

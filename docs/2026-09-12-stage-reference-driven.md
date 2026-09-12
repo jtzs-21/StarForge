@@ -196,3 +196,46 @@ deer-flow 有我们完全没有的一环：**断开策略**。`on_disconnect: Li
 | `src/starforge/routers/ask.py` | `ask_stream` 加 `request: Request` 形参；`gen()` 里每个事件后轮询 `is_disconnected()`，断开则 break 并记日志；`StreamingResponse` 补 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no` |
 | `src/starforge/middleware/logger.py` | 新增 `usage_log`（`@after_model`）：记 `prompt_tokens` / `prompt_cache_hit_tokens` / `completion_tokens`；字段缺失静默返回 |
 | `src/starforge/agents.py` | `_build_middleware` 的基础链加入 `usage_log` |
+
+## 十、第四个参考：giftia（查它"多步流程怎么在流式下处理"）
+
+起因是阶段 2c（并行扇出）的顾虑：参考实现（open_deep_research）的并行研究员
+**不流式给用户** —— 静默跑完 N 个子任务、再由终稿节点流式输出。我们现在的做法是
+研究员直接流式出字，改成扇出会让用户先干等。所以去查 giftia（我们前端的设计参照）
+在这件事上怎么做。
+
+**结论：giftia 是流式的**，格式与我们几乎同构：
+- 前端 `fetch` + `res.body.getReader()` 手写 SSE（不用 EventSource，因为要 POST + 自定义头）
+- 后端 FastAPI `StreamingResponse(media_type="text/event-stream")`，token 来自
+  `llm.stream()` → `asyncio.Queue` → SSE
+- 帧格式：**只有 `data:` 行、没有 `event:` 名**，类型放在负载的 `type` 字段里
+  （`status|token|reply|done|error`）—— 与我们的扁平键（`status|delta|tool_result|notice|reset`）同一思路
+
+**它处理"多步流程 + 流式"的做法（这是我们要的答案）**：4 节点 LangGraph，
+但界面上只有**两条粗粒度状态文案**：
+
+```
+进度气泡「正在感受你的情绪并回忆…」   ← 覆盖前两步
+   ↓ 而这两步是 asyncio.gather 并行跑的
+进度气泡「正在组织语言…」             ← 覆盖第三步
+   ↓ 首个 token 到达 → 进度气泡消失，回复气泡逐字长出来
+```
+
+中间步骤的产物（情感分析 JSON、检索到的记忆）**一概不下发**，只注入 prompt 与日志。
+
+→ 这解掉了"扇出会让用户干等"的顾虑：我们现在的 UX 本来就有"状态行阶段"
+（搜索时用户看到的只有"🔍 正在联网搜索…"），扇出只是把这段变长并多一条状态文案。
+
+**它的一个代价（我们不要学）**：SSE 路径其实**没跑那份编译好的图** ——
+`run_emotion_workflow_streaming` 是手写旁路（手动 `asyncio.gather` 调节点 + 直接
+`llm.stream()`），`graph.compile()` 的产物只在**非流式**函数里 `invoke`。
+也就是说图结构更像设计文档。我们的 `graph.astream` 直接就能流，不需要这一层旁路。
+
+### 结论：阶段 2c **不做**
+
+理由是三条，都不是"嫌麻烦"：
+1. research 已经 10/10 通过 —— 扇出不是在修缺陷，是在加能力（属投机改动）
+2. 我们**已经有工具级并行**：模型一次发多个搜索词时，LangGraph 的 ToolNode 本来就是
+   并行执行的（今天那个"同一 query 并行搜 4 次烧配额"的 bug 正来自这里）
+3. 风险在提示词：让 supervisor 产出子主题要改它的输出格式，而 person 那次的改动
+   已经证明**提示词一动路由就可能变**

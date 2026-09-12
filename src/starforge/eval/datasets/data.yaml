@@ -20,13 +20,18 @@
 
 - id: "v2-data-02"
   name: "NASA 在我生日那天拍到了什么（历史 APOD）"
-  input: "我生日那天，NASA 的'每日天文图'刚好拍到的是哪一片宇宙？能帮我找出来看看吗？"
+  # **题面必须带上日期**。原先问的是"我生日那天"却不给日期，而 nasa_apod(date)
+  # 需要的正是这个日期 —— 模型唯一的"通过方式"是瞎编一个生日。
+  # 实测（2026-09-12 基线）模型给了完全正确的回答：指出 APOD 每天一张图、
+  # 没有日期无法定位，请用户补充生日，还说明了 1995-06-16 的起始日。
+  # 那是对的，却因为"未使用 nasa_apod"被判失败 —— 是题错了，不是模型错了。
+  input: "我生日是 1998 年 3 月 15 日，那天 NASA 的'每日天文图'拍到的是哪一片宇宙？能帮我找出来看看吗？"
   expected_route: "data"
   stage: "neutral"
   expects_memory_high: null
   category: "common"
-  note: "历史某日 APOD（用户生日）；nasa_apod 需按日期取历史图。"
-  rationale: "历史 APOD 请求（指定日期）→ 必用 nasa_apod（required_any）。"
+  note: "历史某日 APOD（指定日期）；nasa_apod 需按日期取历史图。"
+  rationale: "历史 APOD 请求（给定了日期）→ 必用 nasa_apod（required_any）。"
   expected:
     required_any: ["nasa_apod"]
     allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]

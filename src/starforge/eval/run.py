@@ -77,7 +77,19 @@ def persist(run_dir: Path, meta: dict, cases: list[dict]) -> None:
         by_route[r]["total"] += 1
         if c["status"] == "PASS":
             by_route[r]["pass"] += 1
+    # **污染可见**：stage="neutral" 的题是"冷库题"（预期没命中记忆），跑了却 memory_high=True，
+    # 说明长期记忆库里有同主题内容 —— 它来自**生产使用或其他轮次**，不是本轮。
+    # `set_memory_persistence(False)` 只挡本轮写入，挡不住这些；而这类命中会让专家走
+    # **禁用搜索**的记忆版 agent，行为与冷库题完全不同（实测：一道 research 题因此零工具、
+    # 零来源）。报告里列出来，别让它静默改变结论。
+    contaminated = [c["case"]["id"] for c in cases
+                    if c["case"].get("stage") == "neutral" and c.get("memory_high")]
+    if contaminated:
+        logger.warning("冷库题被长期记忆污染 %d 道（结果仍有效但行为已偏离冷库场景）：%s",
+                       len(contaminated), "、".join(contaminated))
+
     summary = {
+        "contaminated_by_memory": contaminated,
         "total": len(cases), "pass": passed, "fail": failed, "invalid": invalid,
         "pass_rate": round(passed / len(cases), 3) if cases else 0.0,
         "avg_score": round(sum(c["score"] for c in cases) / len(cases), 3) if cases else 0.0,

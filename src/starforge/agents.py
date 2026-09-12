@@ -28,6 +28,39 @@ def _build_llm() -> ChatDeepSeek:
 
 SEARCH_LIMIT = 6  # 每次问答最多允许的搜索类工具调用次数
 
+# 下面三段是**搜索版**（enable_search=True）的提示词片段，提成常量是为了可测：
+# 编译后的 agent 取不到提示词文本，而"搜索版不许留'记忆够就别搜'的出口"这条
+# 不变量必须钉住（它曾经被违反：memory_hits=0 的题一次工具都没调）。
+# 见 tests/test_agent_variants.py。
+#
+# 为什么搜索版**不能**有那个出口：这两个变体是按 memory_high 二选一的
+# （multiagent.researcher_node / science_teacher_node / celebrity_node），
+# 搜索版只在"长期记忆**没有**充分覆盖"时被使用 —— 再告诉它"若记忆已覆盖就别搜"
+# 是自相矛盾的，模型会据此误判记忆够了而不搜。
+_RESEARCH_SEARCH_NOTE = (
+    "## 搜索决策\n"
+    "本次已判定长期记忆**未充分覆盖**该问题，**必须先调用 search_web 取到真实资料**，"
+    "不要凭自己的知识直接作答。\n"
+    "**第一次调用 search_web 的 query 必须用用户的原始问题（不要改写）**，"
+    "之后可补充更具体的搜索词，再用搜索工具收集真实资料，"
+    "达到工具调用最大限制后，依据已经搜索到的内容回答用户问题，"
+)
+_TEACH_SEARCH_FLOW = (
+    "0. 本次已判定长期记忆**未充分覆盖**这个概念，**必须先调用 search_web 取到真实资料**，"
+    "不要凭自己的知识直接讲。**第一次 query 用用户的原始问题（不要改写）**，"
+    "再搜准确资料（原理/数据/最新认知），摘要不够用 fetch_web_page 抓原文\n"
+)
+_CELEB_SEARCH_FLOW = (
+    "0. 本次已判定长期记忆**未充分覆盖**这位人物，**必须先调用 search_web 取到真实资料**，"
+    "不要凭自己的知识直接介绍。**第一次 query 用用户的原始问题（不要改写）**，"
+    "再搜这位人物（生平/关键成就/代表贡献），信息不足用 fetch_web_page 抓原文\n"
+)
+# 搜索版里**不许出现**的措辞（都是"记忆够就别搜"的出口）。测试对着它断言。
+SEARCH_VARIANT_FORBIDDEN = (
+    "不要调用搜索工具", "不要联网搜索", "直接基于长期记忆回答",
+    "直接基于记忆讲故事", "直接基于记忆介绍",
+)
+
 
 def _build_middleware(enable_search: bool, route: str):
     """构建中间件链。搜索版 agent 加工具调用次数限制（防无限搜索拖慢响应）。"""
@@ -47,15 +80,7 @@ def build_researcher(enable_search: bool = True):
     """构建研究员 agent。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
     tools = [search_web, fetch_web_page] if enable_search else []
-    search_note = (
-        "## 搜索决策（动手前先判断）\n"
-        "- 若问题要最新/实时信息（新闻、最新进展、实时数据、当前状态）→ 搜索\n"
-        "- 若长期记忆中已充分覆盖该问题且非时效性（静态知识、已研究过的主题）→ 直接用长期记忆回答，不要调用搜索工具\n"
-        "- 记忆不足、需要确认最新数据、或问题指向最新动态 → 搜索\n"
-        "确定需要搜索时：**第一次调用 search_web 的 query 必须用用户的原始问题（不要改写）**，"
-        "之后可补充更具体的搜索词，再用搜索工具收集真实资料，"
-        "达到工具调用最大限制后，依据已经搜索到的内容回答用户问题，"
-    ) if enable_search else (
+    search_note = _RESEARCH_SEARCH_NOTE if enable_search else (
         "长期记忆已充分覆盖该主题，直接基于长期记忆组织回答，不要联网搜索；"
         "来源一律标注'长期记忆'或省略。禁止编造任何具体来源"
         "（如'XX大学档案''XX媒体'等），记忆库里没有的具体来源绝不虚构。"
@@ -151,10 +176,7 @@ def build_science_teacher(enable_search: bool = True):
     """构建科普讲师。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
     tools = [search_web, fetch_web_page] if enable_search else []
-    flow = (
-        "0. 先判断：若长期记忆已覆盖这个概念且非时效性 → 直接基于记忆讲故事，不要调用搜索工具；\n"
-        "   若需最新资料或记忆不足 → 先用 search_web 搜索，**第一次 query 用用户的原始问题（不要改写）**，再搜准确资料（原理/数据/最新认知），摘要不够用 fetch_web_page 抓原文\n"
-    ) if enable_search else (
+    flow = _TEACH_SEARCH_FLOW if enable_search else (
         "0. 长期记忆已充分覆盖这个概念，直接基于记忆讲故事，不要联网搜索。\n"
         "不要编造来源；来源一律标注'长期记忆'或省略，禁止虚构具体机构/文献/媒体。\n"
     )
@@ -182,10 +204,7 @@ def build_celebrity(enable_search: bool = True):
     """构建名人传记 agent。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
     tools = [search_web, fetch_web_page] if enable_search else []
-    flow = (
-        "0. 先判断：若长期记忆已覆盖这位人物且非时效性 → 直接基于记忆介绍，不要调用搜索工具；\n"
-        "   若记忆不足 → 先用 search_web 搜索，**第一次 query 用用户的原始问题（不要改写）**，再搜这位人物（生平/关键成就/代表贡献），信息不足用 fetch_web_page 抓原文\n"
-    ) if enable_search else (
+    flow = _CELEB_SEARCH_FLOW if enable_search else (
         "0. 长期记忆已充分覆盖这位人物，直接基于记忆介绍，不要联网搜索。\n"
         "来源一律标注'长期记忆'或省略，禁止编造任何具体来源"
         "（如'XX大学档案''XX纪录片'等），记忆库里没有的来源绝不虚构。\n"

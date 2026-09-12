@@ -12,10 +12,21 @@ export interface Session {
   ts?: number
 }
 
-/** SSE 帧。服务端每次 yield 一个，前端据此区分"进度提示"与"正文"。 */
+/**
+ * SSE 帧。服务端每次 yield 一个。
+ *
+ * 三种帧的区别是**生命周期**，不是措辞：
+ * - status：临时进度（"正在联网搜索…"）。只在尚无正文时展示，正文一开始就被丢弃，
+ *   因为它描述的是"还在等什么"，等到了就没意义了。
+ * - delta：回答正文，逐帧累加。
+ * - notice：**附在回答末尾的说明**（如"本轮未取得外部来源"）。必须保留 ——
+ *   它描述的是这条回答本身的性质，正文流完之后才产生，用 status 会被前端静默丢掉。
+ * - error：异常，追加到正文末尾。
+ */
 export interface StreamFrame {
   status?: string
   delta?: string
+  notice?: string
   error?: string
 }
 

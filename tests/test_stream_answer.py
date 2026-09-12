@@ -25,15 +25,16 @@ class _Msg:
 class _FakeGraph:
     """只实现 stream_answer 用到的两个方法。"""
 
-    def __init__(self, events):
+    def __init__(self, events, final=None):
         self._events = events
+        self._final = final or {}
 
     async def astream(self, *a, **kw):
         for e in self._events:
             yield e
 
     async def aget_state(self, config):
-        return type("S", (), {"values": {}})()
+        return type("S", (), {"values": self._final})()
 
 
 def _sub(content, node="researcher"):
@@ -46,9 +47,9 @@ def _main(content, node):
     return ((), (_Msg(content=content), {"langgraph_node": node}))
 
 
-async def _collect(events):
+async def _collect(events, final=None):
     out = []
-    async for ev in stream_answer("问题", thread_id="t", graph=_FakeGraph(events)):
+    async for ev in stream_answer("问题", thread_id="t", graph=_FakeGraph(events, final)):
         out.append(ev)
     return out
 
@@ -152,3 +153,40 @@ def test_same_tool_call_status_only_once():
         (("researcher:run-1",), (_Msg(content="", tool_call_chunks=[c]), {})) for c in chunks
     ]))
     assert sum(1 for ev in events if "搜索" in (ev.get("status") or "")) == 1, f"{events}"
+
+
+# ── 末尾说明：必须是 notice，不能是 status ─────────────────────────────────
+
+def test_evidence_caveat_is_a_notice_not_a_status():
+    """证据不足的说明必须用 notice 帧 —— 用 status 会被前端静默丢掉。
+
+    前端的 status 只在"尚无正文"时展示（见 web/src/store.ts），因为 status 说的是
+    "还在等什么"，正文一出现它就没意义了。而这条警告**总是发生在正文之后**
+    （要等图跑完才知道 evidence_ok），所以用 status 等于用户永远看不到。
+    """
+    events = asyncio.run(_collect([_sub("正文")], final={"evidence_ok": False}))
+    notices = [ev["notice"] for ev in events if ev.get("notice")]
+    assert notices, f"没有 notice 帧: {events}"
+    assert "来源" in notices[0]
+    assert not any("来源" in (ev.get("status") or "") for ev in events), \
+        "混进了 status 帧（前端会丢弃）"
+
+
+def test_no_caveat_when_evidence_ok():
+    """证据充分时不该多一句话 —— 常态路径上不能平白多出警告。"""
+    events = asyncio.run(_collect([_sub("正文")], final={"evidence_ok": True}))
+    assert not [ev for ev in events if ev.get("notice")]
+
+
+def test_caveat_comes_after_all_deltas():
+    """说明必须排在正文之后，否则会被后续 delta 挤到中间。"""
+    events = asyncio.run(_collect([_sub("正"), _sub("文")], final={"evidence_ok": False}))
+    kinds = ["delta" if ev.get("delta") else "notice" for ev in events
+             if ev.get("delta") or ev.get("notice")]
+    assert kinds == ["delta", "delta", "notice"], f"帧顺序不对: {kinds}"
+
+
+def test_caveat_does_not_break_missing_state():
+    """读不到图状态（异常）时不该冒出警告 —— 宁可不提示，不能误报。"""
+    events = asyncio.run(_collect([_sub("正文")], final={}))
+    assert not [ev for ev in events if ev.get("notice")]

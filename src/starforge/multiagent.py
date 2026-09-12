@@ -1000,10 +1000,12 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     except Exception as exc:
         logger.warning("读取评审结果失败（评语将不展示）: %s", exc)
         _final = {}
-    # 证据门控与评审一样在图里跑完才知道结果，故流结束后补一条 status。
+    # 证据门控与评审一样在图里跑完才知道结果，故流结束后补一条 notice。
+    # 必须用 notice 而不是 status：前端的 status 只在"尚无正文"时展示（进度提示），
+    # 正文一开始就不再接受 —— 而这条警告恰恰总是发生在正文之后，用 status 会被静默丢掉。
     # 如实告知而非静默：用户看到的是"没有来源"这件事本身，不是一句安慰。
     if _final.get("evidence_ok") is False:
-        yield {"status": "⚠️ 本轮回答未取得外部来源，已跳过记忆沉淀"}
+        yield {"notice": "本轮回答未取得外部来源（未调用数据工具、也未列出任何来源），已跳过记忆沉淀"}
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:
         yield {"delta": _tail}

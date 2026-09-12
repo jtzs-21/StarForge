@@ -136,7 +136,12 @@ export async function ask(text: string, appendUser = true): Promise<void> {
       if (f.delta) {
         state.hasContent = true
         s.messages[idx].content += f.delta
+      } else if (f.notice) {
+        // notice 附在正文末尾并随之持久化（它描述的是这条回答本身，不是进度）
+        state.hasContent = true
+        s.messages[idx].content += '\n\n> ⚠️ ' + f.notice
       } else if (f.status && !state.hasContent) {
+        // 只在尚无正文时展示：status 说的是"还在等什么"，等到正文出现它就没意义了
         state.status = f.status
       } else if (f.error) {
         state.hasContent = true

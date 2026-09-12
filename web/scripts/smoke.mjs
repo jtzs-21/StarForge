@@ -112,6 +112,49 @@ async function main() {
     await page.waitForFunction(() => !document.querySelector('.modal-card'), { timeout: 5000 })
     check('弹层可关闭', !(await page.$('.modal-card')))
 
+    // ── 流式帧的渲染（零模型成本）──
+    // 拦掉 /api/ask/stream，喂一个合成的 SSE 流。这样能验证真实渲染路径，
+    // 又不用真的调模型 —— smoke 的前提是"不发消息不烧额度"。
+    //
+    // 这里验的是一条真实存在过的缺陷：`notice` 帧（附在回答末尾的说明）如果
+    // 走 status 通道，会被 store 的 `!hasContent` 判断静默丢掉，用户永远看不到。
+    await page.setRequestInterception(true)
+    page.on('request', req => {
+      if (!req.url().includes('/api/ask/stream')) return req.continue()
+      const frames = [
+        { status: '正在分析你的问题…' },
+        { status: '🔍 正在联网搜索…' },
+        { delta: '木星大红斑' },
+        { delta: '是一个反气旋风暴。' },
+        { notice: '本轮回答未取得外部来源，已跳过记忆沉淀' },
+      ]
+      req.respond({
+        status: 200,
+        contentType: 'text/event-stream',
+        body: frames.map(f => 'data: ' + JSON.stringify(f) + '\n\n').join(''),
+      })
+    })
+
+    await page.type('.composer-input', '木星大红斑')
+    await page.click('.send-btn')
+    await page.waitForFunction(
+      () => document.querySelector('.assistant .bubble')?.textContent?.includes('反气旋'),
+      { timeout: 10000 },
+    )
+    const reply = await text(page, '.assistant .bubble')
+    check('流式正文已渲染', reply?.includes('木星大红斑是一个反气旋风暴。') === true, reply?.slice(0, 40))
+    check('notice 帧渲染在正文后', reply?.includes('本轮回答未取得外部来源') === true,
+          'notice 被丢弃了（这正是它不能用 status 通道的原因）')
+    check('notice 排在正文之后',
+          (reply?.indexOf('反气旋') ?? -1) < (reply?.indexOf('未取得外部来源') ?? -1))
+
+    // 刷新后仍在：notice 要随消息一起持久化，不能只活在流式过程中
+    await page.reload({ waitUntil: 'networkidle0' })
+    const after = await page.$eval('.assistant .bubble', el => el.textContent ?? '').catch(() => '')
+    check('notice 刷新后仍保留', after.includes('未取得外部来源'))
+    await page.screenshot({ path: resolve(SHOT_DIR, '05-notice.png') })
+
+    await page.setRequestInterception(false)
     check('无 JS 运行时报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
 
     // ── 窄屏 ──

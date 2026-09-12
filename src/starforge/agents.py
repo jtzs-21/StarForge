@@ -10,7 +10,7 @@ from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain_deepseek import ChatDeepSeek
 
 from starforge.config import settings
-from starforge.middleware.logger import make_model_log, tool_monitor
+from starforge.middleware.logger import make_model_log, tool_monitor, usage_log
 from starforge.middleware.safety import safety_middleware
 from starforge.tools.nasa_tools import nasa_apod, nasa_neo
 from starforge.tools.observe_tools import observe_sky
@@ -64,7 +64,7 @@ SEARCH_VARIANT_FORBIDDEN = (
 
 def _build_middleware(enable_search: bool, route: str):
     """构建中间件链。搜索版 agent 加工具调用次数限制（防无限搜索拖慢响应）。"""
-    base = [safety_middleware, tool_monitor, make_model_log(route)]
+    base = [safety_middleware, tool_monitor, usage_log, make_model_log(route)]
     if not enable_search:
         return base
     # exit_behavior="continue"：超限后 block 该工具并注入"调用超限"错误，让模型

@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from langchain.agents.middleware import AgentState, before_model, wrap_tool_call
+from langchain.agents.middleware import AgentState, after_model, before_model, wrap_tool_call
 from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
@@ -79,6 +79,33 @@ def tool_monitor(
     except Exception as exc:
         logger.error("[tool] %s | %s 调用异常: %s", tool_name, args_preview, exc)
         raise
+
+
+@after_model(name="usage_log")
+def usage_log(state: AgentState, runtime) -> None:
+    """记录每次模型调用的 token 用量，**特别是前缀缓存命中数**。
+
+    为什么值得单独记：计划里写着"缓存收益的声明必须先测再说"，而合成探针**不可靠** ——
+    实测 255 token 的 prompt 达不到缓存的最小块粒度，换题时"可变内容放 system 里"
+    与"system 固定"两种写法都是 0 命中，量不出差别。只有真实流量的数字能判断
+    该不该重构提示词顺序。
+
+    DeepSeek 把命中数放在 `response_metadata["token_usage"]["prompt_cache_hit_tokens"`
+    （`usage_metadata.input_token_details.cache_read` 同源）。拿不到就静默跳过 ——
+    换模型/换 provider 时不该因为这个日志把请求搞挂。
+    """
+    msgs = state.get("messages") or []
+    last = msgs[-1] if msgs else None
+    meta = getattr(last, "response_metadata", None) or {}
+    usage = meta.get("token_usage") or {}
+    if not usage:
+        return None
+    prompt = usage.get("prompt_tokens") or 0
+    hit = usage.get("prompt_cache_hit_tokens") or 0
+    if prompt:
+        logger.info("[usage] 输入 %d tok，前缀缓存命中 %d（%.0f%%），输出 %d tok",
+                    prompt, hit, hit / prompt * 100, usage.get("completion_tokens") or 0)
+    return None
 
 
 def make_model_log(route: str):

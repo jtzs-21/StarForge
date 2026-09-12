@@ -52,6 +52,17 @@ def test_instruction_for_gated_routes():
         assert "搜索" in ins or "数据工具" in ins, f"{route} 的修复项不可执行: {ins}"
 
 
+def test_instruction_gives_a_compliant_exit():
+    """修复项里必须给一条**合规的退路**（照 Astro_Agent 的 withheld_sentences）。
+
+    不给退路时，模型只有两个选择：硬着头皮编，或者什么都不说。
+    给一句现成的"未获取"句式，它才敢如实说没取到 —— 这是"让它别编"最省事的一招。
+    """
+    ins = _replan_instruction(_state(next="research"))
+    assert "不要编造" in ins, f"修复项没禁止编造: {ins}"
+    assert "未能检索到" in ins, f"修复项没给现成的如实说法: {ins}"
+
+
 # ── 节点：计数与决策都写在体内 ────────────────────────────────────────────
 
 def test_replan_node_increments_and_decides():

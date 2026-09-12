@@ -86,6 +86,37 @@ def test_add_accepts_prompt_and_infer():
     assert "metadata" in params, "add 没有 metadata 参数了 —— topic 存不进去"
 
 
+# ── 建表必须走在我们这边，且早于 mem0 ─────────────────────────────────────
+
+def test_get_memory_ensures_collection_before_constructing(monkeypatch):
+    """`_get_memory()` 必须**先建表**、再构造 mem0。
+
+    为什么顺序要紧：mem0 的 `create_col` 建 `text` 字段时只给
+    `enable_analyzer=True`、**不给 `analyzer_params`**
+    （`mem0/vector_stores/milvus.py:97`）→ 中文不切词 → BM25 恒为 0。
+    而且 `analyzer_params` 建完之后**不允许修改**（`alter_collection_field`
+    明确拒绝），只能 drop 整个集合重建 —— 所以必须一次建对。
+
+    **这个 bug 只在空 Milvus（全新部署）上出现**：已有集合的部署、
+    冒烟、40 题测评全都测不出来 —— mem0 看到集合已存在会直接复用。
+    2026-09-12 真的漏过一次（删 `_ensure_collection` 时把它唯一的调用方
+    一起删了），这条测试就是那次留下的。
+    """
+    import starforge.memory as M
+
+    order: list[str] = []
+    monkeypatch.setattr(M, "_ensure_collection", lambda: order.append("ensure"))
+    monkeypatch.setattr(M.Memory, "from_config",
+                        staticmethod(lambda _cfg: (order.append("mem0"), object())[1]))
+
+    M.reset_memory()
+    try:
+        M._get_memory()
+    finally:
+        M.reset_memory()
+    assert order == ["ensure", "mem0"], f"建表没在 mem0 构造之前发生: {order}"
+
+
 def test_search_returns_data_under_memory_key():
     """结果正文的键是 `memory`，来自 payload 的 `data`。
 

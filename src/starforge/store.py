@@ -41,15 +41,12 @@
 """
 import logging
 import threading
-import uuid
 
 from pymilvus import (
-    AnnSearchRequest,
     DataType,
     Function,
     FunctionType,
     MilvusClient,
-    RRFRanker,
 )
 
 from starforge.config import settings
@@ -135,91 +132,12 @@ def verify_analyzer(client: MilvusClient, name: str = COLLECTION_DEFAULT,
     return list(client.run_analyzer(sample, collection_name=name, field_name="text").tokens)
 
 
-def embed(text: str) -> list[float]:
-    """取文本向量（与记忆系统其余部分共用一个 DashScope 客户端）。"""
-    from starforge.cache import _embed
-    return _embed(text)
-
-
-def new_id() -> str:
-    return uuid.uuid4().hex
-
-
-def insert_rows(client: MilvusClient, name: str, rows: list[dict]) -> int:
-    """插入记忆行。rows 每项：{"id", "text", "vectors", "metadata"}。
-
-    不要往 dict 里放 `sparse`：它是 BM25 函数的输出字段，手动提供会报
-    `DataNotMatchException: Attempt to insert an unexpected function output field`。
-    """
-    if not rows:
-        return 0
-    res = client.insert(collection_name=name, data=rows)
-    return int(res.get("insert_count", 0))
-
-
-def hybrid_search(client: MilvusClient, name: str, query: str, vector: list[float],
-                  limit: int, expr: str | None = None) -> list[dict]:
-    """语义 + BM25 双路召回，用 Milvus 内置 RRFRanker(60) 按**排名**融合。
-
-    为什么用 RRF 而不是分数加权：两路分数量纲完全不同（余弦 0~1 vs BM25
-    可以到 3+），加权需要归一化，而中文 BM25 的分数分布极不稳定——
-    我们此前放弃混合检索正是因为"分数融合"在中文上失效。RRF 只看排名，绕开这个问题。
-
-    实测的两个坑：
-    - `AnnSearchRequest` 的 `param` 在 pymilvus 2.5.18 是**必填位置参数**
-      （文档示例省略了它，照抄会 TypeError）；传 `{}` 或 `{"metric_type": "BM25"}` 都行
-    - `hybrid_search(filter=...)` 这个 kwarg 会被**静默忽略**（不报错、返回全量）。
-      过滤表达式必须写在**每一个** AnnSearchRequest 的 `expr` 上
-
-    另：`output_fields` 不能包含 `sparse`（BM25 生成的稀疏向量不可输出）。
-    """
-    wide = max(limit * 4, 20)
-    # expr 必须在构造时传（实测 `AnnSearchRequest.expr` 是只读属性，赋值报
-    # "property 'expr' has no setter"）。两路都要带：只写一路会让另一路逃过过滤，
-    # RRF 融合后仍然把全量结果带回来。
-    kw = {"expr": expr} if expr else {}
-    dense = AnnSearchRequest(data=[vector], anns_field="vectors",
-                             param={"metric_type": "COSINE"}, limit=wide, **kw)
-    sparse = AnnSearchRequest(data=[query], anns_field="sparse", param={}, limit=wide, **kw)
-    res = client.hybrid_search(
-        collection_name=name, reqs=[dense, sparse], ranker=RRFRanker(60),
-        limit=limit, output_fields=["text", "metadata"],
-        # 写入后立刻检索需要显式一致性：默认 Bounded staleness 有可见性延迟，
-        # 实测刚插入就查会返回空数组
-        consistency_level="Strong",
-    )
-    return list(res[0]) if res else []
-
-
-def search_dense(client: MilvusClient, name: str, vector: list[float],
-                 limit: int, expr: str | None = None) -> list[dict]:
-    """语义检索，返回原始**余弦相似度**在 `distance` 上。
-
-    注意用 `search_params=` 而不是 `param=`（传 `param=` 会报
-    "got multiple values for argument 'param'"）。
-    """
-    kw = {"filter": expr} if expr else {}
-    res = client.search(
-        collection_name=name, data=[vector], anns_field="vectors",
-        search_params={"metric_type": "COSINE"}, limit=limit,
-        output_fields=["text", "metadata"], consistency_level="Strong", **kw,
-    )
-    return list(res[0]) if res else []
-
-
-def search_sparse(client: MilvusClient, name: str, query: str,
-                  limit: int, expr: str | None = None) -> list[dict]:
-    """BM25 全文检索，返回 BM25 得分在 `distance` 上（量级常在 3~12，不是 0~1）。
-
-    `data` 传**原始文本**而不是向量——BM25 分支由 Milvus 服务端用该文本查询稀疏索引。
-    """
-    kw = {"filter": expr} if expr else {}
-    res = client.search(
-        collection_name=name, data=[query], anns_field="sparse",
-        search_params={}, limit=limit,
-        output_fields=["text", "metadata"], consistency_level="Strong", **kw,
-    )
-    return list(res[0]) if res else []
+# 注：这里曾有一批自己实现检索/写入的函数（`embed`/`new_id`/`insert_rows`/
+# `hybrid_search`/`search_dense`/`search_sparse`），**2026-09-12 已删除** ——
+# mem0 换回来之后，记忆的写入与检索全归它，这些函数零调用。
+# 它们的 docstring 里记着几条 Milvus 实测校正（如 `hybrid_search(filter=...)`
+# 被静默忽略、`search_params=` 不能写成 `param=`），需要时从 git 历史取回。
+# 本模块现在只负责两件事：**把集合建对** + **管理类查询**。
 
 
 def query_rows(client: MilvusClient, name: str, expr: str = "",
@@ -232,14 +150,6 @@ def query_rows(client: MilvusClient, name: str, expr: str = "",
         output_fields=["id", "text", "metadata"],
         limit=limit, offset=offset, consistency_level="Strong",
     )
-
-
-def delete_by_ids(client: MilvusClient, name: str, ids: list[str]) -> int:
-    """按主键删除。比起拼 filter 表达式，这是**结构上免疫注入**的删法。"""
-    if not ids:
-        return 0
-    res = client.delete(collection_name=name, ids=ids)
-    return int(res.get("delete_count", 0))
 
 
 def delete_by_expr(client: MilvusClient, name: str, expr: str) -> int:

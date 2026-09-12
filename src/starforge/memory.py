@@ -93,6 +93,31 @@ _mem: Memory | None = None
 _mem_lock = threading.Lock()
 
 
+def _ensure_collection() -> None:
+    """**先于 mem0 建好集合**，保证 `text` 字段带中文 analyzer。
+
+    这是全流程唯一覆盖"写入 + 检索"的入口，所以建表放这儿 —— 两个路径都先
+    经过 `_get_memory()`。
+
+    **为什么必须由我们建，不能让 mem0 懒建**：mem0 的 `create_col` 建 `text`
+    字段时只给 `enable_analyzer=True`、**不给 `analyzer_params`**
+    （`mem0/vector_stores/milvus.py:97`）→ Milvus 退回标准分词器 → 中文几乎
+    不切词（"木星大红斑是木星上最大的反气旋风暴"是一个整 token）→ **BM25 恒为 0**。
+
+    而且**事后补不回来**：`analyzer_params` 建完之后不允许修改
+    （`alter_collection_field` 报 `analyzer_params does not allow update`），
+    想换只能 drop 整个集合重建。
+
+    这个失败**只在新环境（空 Milvus）上出现** —— 已有集合的部署一切正常，
+    冒烟和测评都测不出来。所以它必须有测试守着，见
+    `tests/test_store.py::test_collection_created_with_chinese_analyzer`。
+
+    幂等：集合已存在时 `create_collection` 直接返回。每个进程只在
+    `_get_memory()` 首次构造时调一次（`_mem` 有缓存），所以不构成额外往返。
+    """
+    store.create_collection(store.get_client(), COLLECTION)
+
+
 def _get_memory() -> Memory:
     """懒加载 Mem0（连接 Milvus + 阿里云 embedding + DeepSeek 提取）。线程安全。"""
     global _mem
@@ -100,6 +125,7 @@ def _get_memory() -> Memory:
         return _mem
     with _mem_lock:
         if _mem is None:      # 双检：等锁期间可能已被其他线程建好
+            _ensure_collection()
             _mem = Memory.from_config({
                 "llm": {
                     "provider": "openai",

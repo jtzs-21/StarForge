@@ -116,12 +116,10 @@ def test_updater_never_deletes_old_memories(monkeypatch):
     calls = {"saved": 0, "deleted": 0}
     monkeypatch.setattr(ma, "save_research",
                         lambda *a, **k: (calls.update(saved=calls["saved"] + 1), 1)[1])
-    # 三条删除路径全盯住：领域函数 + store 的两个删除原语。
+    # 两条删除路径全盯住：领域函数 + store 的删除原语。
     # 只盯一个的话，将来换个方式删（比如绕过 delete_research 直接用 store）就漏了。
     monkeypatch.setattr(M, "delete_research",
                         lambda t: (calls.update(deleted=calls["deleted"] + 1), 0)[1])
-    monkeypatch.setattr(M.store, "delete_by_ids",
-                        lambda *a, **k: (calls.update(deleted=calls["deleted"] + 1), 0)[1])
     monkeypatch.setattr(M.store, "delete_by_expr",
                         lambda *a, **k: (calls.update(deleted=calls["deleted"] + 1), 0)[1])
 

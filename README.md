@@ -95,6 +95,12 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 `store.py` 逐字存原文进 Milvus。**不使用 Mem0**——原因见 [docs/memory-system.md](docs/memory-system.md) 第九节。
 写入还要过证据门控（见上），无外部依据的回答不进库。
 
+这套改写有量化验证（`eval/mem_run.py`，4 条 fixture × 3 次取均值）：
+**0.663 → 0.915**，四个 fixture 均提升，语言漂移 4/12 → 0/12，平均 recall 0.711 → 0.875。
+存档 `eval-runs/baseline-memq2` 与 `eval-runs/after-all`（都是 `mode=real, repeat=3, judge=True`，
+条件一致才可比 —— judge 不可用时权重会重新归一）。详见
+[docs/2026-09-11-changes.md](docs/2026-09-11-changes.md) 第三节。
+
 ### 流式协议
 
 `/api/ask/stream` 推强类型帧，按**生命周期**分而不是措辞分

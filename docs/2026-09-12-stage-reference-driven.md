@@ -157,3 +157,42 @@ def verify(answer: str, retrieved: list[str]) -> CitationVerdict
 - **记忆过期策略**：Astro_Agent **完全没有** TTL/衰减（报告明确说明）；StarWhisper 只有提示词规范。我们现有的 30 天软删除反而比它完整。
 - **前缀缓存**：仍未测。
 - 全量 40 题重跑还没做（新节点与引用核对改变了 research 路径的行为，需要重测基线）。
+
+## 八、补充两项（同一轮，随后完成）
+
+### 8.1 客户端断开时中断本轮（照 deer-flow）
+
+deer-flow 有我们完全没有的一环：**断开策略**。`on_disconnect: Literal["cancel","continue"]`
+作为请求级参数落库，SSE 生成器在 finally 里按它决定要不要取消 run，
+且 creator 流与 observer 流分流（否则只读凭证的观察者关掉连接就能取消别人的 run）。
+
+我们原先什么都不做：用户关掉页面后 agent 会把这一轮跑完 —— 一次研究要联网十几秒、
+烧真实额度，而没人会看到结果。改动：
+- 每个事件后轮询 `await request.is_disconnected()`（照它的做法：轮询而不是等 task 抛异常），
+  断开就 break —— 跳出会让 `stream_answer` 的异步生成器关闭，把取消传播进 `graph.astream`
+- 响应头补 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no`（后者是关键：
+  不关掉 nginx 响应缓冲，SSE 会被攒成一批才发，流式就没了）
+
+### 8.2 前缀缓存：用真实数据结掉，**结论是不改**
+
+计划里写着"缓存收益的声明必须先测再说"，我先前一直没测。
+
+**合成探针不可靠**：255 token 的 prompt 达不到缓存最小块粒度，
+"可变内容放 system 里"与"system 固定"两种写法换题时都是 0 命中，量不出差别。
+
+所以改成让它可观测：新增 `usage_log` 中间件（`@after_model`，只记日志不改行为），
+记录 `prompt_tokens` 与 `prompt_cache_hit_tokens`
+（DeepSeek 放在 `response_metadata["token_usage"]` 下）。
+
+**第一个真实数字**：一次真实研究员调用 `输入 901 tok，前缀缓存命中 640（71%）`。
+→ 前缀缓存本来就在工作、命中不低；**"固定指令放最前"那条不该做**
+（最多再争 29%，而重构提示词会动模型行为、让基线失去可比性）。
+这一项以**实测**结掉，而不是以推理。
+
+## 九、改动清单（补充两项）
+
+| 文件 | 改了什么 |
+|---|---|
+| `src/starforge/routers/ask.py` | `ask_stream` 加 `request: Request` 形参；`gen()` 里每个事件后轮询 `is_disconnected()`，断开则 break 并记日志；`StreamingResponse` 补 `Cache-Control: no-cache` 与 `X-Accel-Buffering: no` |
+| `src/starforge/middleware/logger.py` | 新增 `usage_log`（`@after_model`）：记 `prompt_tokens` / `prompt_cache_hit_tokens` / `completion_tokens`；字段缺失静默返回 |
+| `src/starforge/agents.py` | `_build_middleware` 的基础链加入 `usage_log` |

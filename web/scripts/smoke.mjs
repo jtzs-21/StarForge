@@ -84,6 +84,15 @@ async function main() {
     check('欢迎语渲染', (await text(page, '.welcome-title'))?.includes('仰望星空') === true)
     check('输入框存在', !!(await page.$('.composer-input')))
     check('发送按钮初始禁用', await page.$eval('.send-btn', el => el.disabled))
+
+    // 层叠：星空层必须是 .app-layout 的**兄弟**。
+    // 放进里面去的话，它是"定位元素 + z-index:0"，而侧栏/聊天区是静态元素 ——
+    // 同一个层叠上下文里定位元素画在静态元素之上，星空会盖住整个界面。
+    // 这个坑真踩过：底部状态条量得到框、elementFromPoint 也命中它，
+    // 就是一个像素都不画；而"文字在不在 DOM 里"的断言照样全绿。
+    check('星空层在布局之外（否则会盖住界面）',
+          (await page.$$eval('.app-layout .sky', els => els.length)) === 0 &&
+          (await page.$$eval('.sky', els => els.length)) === 1)
     await page.screenshot({ path: resolve(SHOT_DIR, '01-welcome.png') })
 
     // ── 记忆库弹层 ──
@@ -141,8 +150,13 @@ async function main() {
       const frames = [
         { status: '正在分析你的问题…' },
         { status: '🔍 正在联网搜索…' },
+        // 用量与工具耗时：底部状态条的数据来源。喂进去是为了让"帧 → 状态条"这段
+        // 接线也被测到 —— 它曾经整条不可见（星空层画在了界面之上），而当时的
+        // 断言只查文字在不在 DOM 里，全绿通过。见下面那条层叠断言。
+        { usage: { input: 1000, output: 120, cache_read: 750, gen_ms: 2000 } },
         { tool_result: { name: 'search_web', label: '联网搜索', ok: true, summary: '找到 2 条资料' } },
         { tool_result: { name: 'fetch_web_page', label: '读取网页', ok: false, summary: '失败' } },
+        { tool_time: 1500 },
         { delta: '木星大红斑' },
         { delta: '是一个反气旋风暴。' },
         { notice: '本轮回答未取得外部来源，已跳过记忆沉淀' },
@@ -198,6 +212,16 @@ async function main() {
     const after = await page.$eval('.assistant .bubble', el => el.textContent ?? '').catch(() => '')
     check('notice 刷新后仍保留', after.includes('未取得外部来源'))
     await page.screenshot({ path: resolve(SHOT_DIR, '06-notice.png') })
+
+    // ── 底部状态条 ──
+    // 喂进去的用量是 750/1000，所以命中率必须是 75%：这条断言同时覆盖了
+    // "usage 帧被 store 累加"和"StatsBar 把比例算对"两段接线。
+    const bar = await text(page, '.stats-bar')
+    check('状态条算对缓存命中率', bar?.includes('75%') === true, bar?.replace(/\s+/g, ' '))
+    check('状态条显示输入/输出用量',
+          bar?.includes('1.0K') === true && bar?.includes('输出 tok') === true,
+          bar?.replace(/\s+/g, ' '))
+    check('刷新后用量统计仍在（随会话持久化）', bar?.includes('缓存命中') === true)
 
     check('无 JS 运行时报错', consoleErrors.length === 0, consoleErrors.slice(0, 2).join(' | '))
 

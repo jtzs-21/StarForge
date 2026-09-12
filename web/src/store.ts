@@ -1,5 +1,6 @@
 import { computed, reactive } from 'vue'
 import { askStream, deleteThread } from './api'
+import { emptyStats } from './types'
 import type { Session, ToolResult } from './types'
 
 const LS_KEY = 'starforge_sessions'
@@ -11,9 +12,16 @@ export function mkId(): string {
   return crypto.randomUUID?.() ?? 'web-' + Date.now()
 }
 
+/**
+ * 读本地会话，并补齐 `stats`。
+ *
+ * 必须补齐：老版本存下的会话没有这个字段，而状态条每次都读它 ——
+ * 不补的话打开旧会话就是 `undefined.turns` 报错，整个页面白屏。
+ */
 function load(): Session[] {
   try {
-    return (JSON.parse(localStorage.getItem(LS_KEY) || '[]') as Session[]) ?? []
+    const raw = (JSON.parse(localStorage.getItem(LS_KEY) || '[]') as Session[]) ?? []
+    return raw.map(s => ({ ...s, stats: { ...emptyStats(), ...s.stats } }))
   } catch {
     return []
   }
@@ -68,7 +76,7 @@ function persist(): void {
 function ensureSession(): Session {
   let s = state.sessions.find(x => x.id === state.curId)
   if (!s) {
-    s = { id: state.curId, messages: [], ts: Date.now() }
+    s = { id: state.curId, messages: [], ts: Date.now(), stats: emptyStats() }
     state.sessions.unshift(s)
   }
   return s
@@ -132,6 +140,13 @@ export async function ask(text: string, appendUser = true): Promise<void> {
   state.status = '正在分析你的问题…'
   state.toolLines = []
 
+  // 本轮计时：首 token 等待从**请求发出的那一刻**算起（含检索/路由），
+  // 那才是用户实际等的时间 —— 从第一个字算起会把最煎熬的那段排除掉。
+  const st = s.stats
+  const t0 = performance.now()
+  let ttftSeen = false
+  st.turns++
+
   // 先占位再更新：占位消息也要经 reactive 代理读写，
   // 直接改本地原始对象不会触发视图更新（reactive 是 Proxy，不追踪原对象）。
   const idx = s.messages.length
@@ -140,6 +155,16 @@ export async function ask(text: string, appendUser = true): Promise<void> {
   abortC = new AbortController()
   try {
     for await (const f of askStream(text, s.id, abortC.signal)) {
+      // 用量是**已经花掉的钱**，即使这一版正文随后被 reset 作废，账也已经记下 ——
+      // 作废重规划是真实成本，抹掉它等于把重试的代价藏起来。
+      if (f.usage) {
+        st.steps++
+        st.inTok += f.usage.input
+        st.outTok += f.usage.output
+        st.cacheRead += f.usage.cache_read
+        st.genMs += f.usage.gen_ms
+        continue
+      }
       if (f.reset) {
         // 重规划：上一版作废。清空已显示的内容与工具行，从零重来。
         s.messages[idx].content = ''
@@ -147,14 +172,24 @@ export async function ask(text: string, appendUser = true): Promise<void> {
         state.hasContent = false
         state.status = f.reset
       } else if (f.delta) {
+        if (!ttftSeen) {          // 只记首个正文帧：均值要的是"多久见到第一个字"
+          ttftSeen = true
+          st.ttftMs += performance.now() - t0
+          st.ttftN++
+        }
         state.hasContent = true
         s.messages[idx].content += f.delta
       } else if (f.notice) {
         // notice 附在正文末尾并随之持久化（它描述的是这条回答本身，不是进度）
         state.hasContent = true
         s.messages[idx].content += '\n\n> ⚠️ ' + f.notice
+      } else if (f.tool_time !== undefined) {
+        // 一批工具的总耗时（服务端按批算好了才发，并行不会重复计）
+        st.toolMs += f.tool_time
       } else if (f.tool_result) {
         state.status = ''      // 有具体结果了，把上位那句"正在搜…"撤掉
+        st.steps++
+        st.toolCalls++
         state.toolLines.push(f.tool_result)
       } else if (f.status && !state.hasContent) {
         // 只在尚无正文时展示：status 说的是"还在等什么"，等到正文出现它就没意义了

@@ -10,6 +10,52 @@ export interface Session {
   id: string
   messages: Message[]
   ts?: number
+  /** 本会话累计的用量与耗时（底部状态条的数据来源），随会话一起持久化 */
+  stats: UsageStats
+}
+
+/**
+ * 一次模型调用的用量。服务端在**带用量那一块**（内容为空）上发出。
+ *
+ * `cache_read` 是前缀缓存命中数 —— 它决定了输入的实际单价，
+ * 也是状态条上唯一一个"不看就不知道钱花在哪"的数。
+ */
+export interface Usage {
+  input: number
+  output: number
+  cache_read: number
+  /** 该次调用的**生成**耗时（首块 token → 用量块），不含检索与工具 */
+  gen_ms: number
+}
+
+/**
+ * 会话累计统计。
+ *
+ * 时间口径是刻意分开的：`genMs` 只算模型生成，`toolMs` 只算工具执行，
+ * 两者相加**不等于**会话时长（检索、路由、等待都在这之外）。
+ * 合成一个"总耗时"会好看，但那样任何一项超标都定位不到 —— 分开才有用。
+ */
+export interface UsageStats {
+  /** 已问过的轮数 */
+  turns: number
+  /** 步数 = 模型调用 + 工具调用 */
+  steps: number
+  /** 首 token 等待：累计毫秒与样本数（只有真的出字的轮次计入） */
+  ttftMs: number
+  ttftN: number
+  genMs: number
+  inTok: number
+  outTok: number
+  cacheRead: number
+  toolCalls: number
+  toolMs: number
+}
+
+export function emptyStats(): UsageStats {
+  return {
+    turns: 0, steps: 0, ttftMs: 0, ttftN: 0,
+    genMs: 0, inTok: 0, outTok: 0, cacheRead: 0, toolCalls: 0, toolMs: 0,
+  }
 }
 
 /**
@@ -24,6 +70,11 @@ export interface Session {
  * - tool_result：某个工具**跑完之后**的结果（成功/失败 + 一行摘要）。与 status 分开，
  *   是因为"正在搜"和"搜到了没有"是两件事：原先只有前者，搜索失败在界面上完全不可见，
  *   用户只看到一个没有来源的回答，看不出是搜索挂了。与 status 一样是临时进度，不持久化。
+ * - usage：一次模型调用的用量。**推送时机与正文无关**（agent 可能调好几次模型），
+ *   所以既不是进度也不是正文 —— 它是"这次回答花了多少"的账，逐次累加。
+ * - tool_time：**一批**工具跑完的总耗时（毫秒）。一批 = 一次模型调用同时派发出的
+ *   那几个工具，所以并行只算一次。与 tool_result 分开是因为它是**账**不是进度：
+ *   逐个工具报耗时再相加，会把并行的那几个重复计好几遍。
  * - error：异常，追加到正文末尾。
  */
 export interface StreamFrame {
@@ -36,6 +87,8 @@ export interface StreamFrame {
   reset?: string
   notice?: string
   tool_result?: ToolResult
+  usage?: Usage
+  tool_time?: number
   error?: string
 }
 

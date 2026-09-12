@@ -207,7 +207,7 @@ onMounted(refresh)
 .row-actions { display: flex; gap: 10px; margin-top: 16px; }
 .ghost {
   padding: 8px 16px; border-radius: var(--radius-md);
-  border: 1px solid var(--color-border); background: var(--color-surface);
+  border: 1px solid var(--color-border); background: transparent;
   font-size: 13px; font-weight: 600; color: var(--color-text-dim);
   transition: border-color 0.16s, color 0.16s;
 }

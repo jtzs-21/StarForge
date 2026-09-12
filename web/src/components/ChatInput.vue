@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, ref } from 'vue'
+import StatsBar from './StatsBar.vue'
 import { ask, canRetry, retry, state, stop } from '../store'
 
 const text = ref('')
@@ -51,16 +52,18 @@ function onKeydown(e: KeyboardEvent) {
         <button v-else class="send-btn" :disabled="!text.trim()" @click="submit">发送</button>
       </div>
     </div>
-    <p class="composer-hint">每轮最多 6 次工具调用 · 会话上下文自动保留 · 回答均标注来源</p>
+    <StatsBar />
   </footer>
 </template>
 
 <style scoped>
-.composer { padding: 14px 32px 16px; background: var(--color-bg); flex-shrink: 0; }
+.composer { padding: 14px 32px 12px; background: transparent; flex-shrink: 0; }
 
 .composer-box {
   display: flex; align-items: flex-end; gap: 10px;
-  background: var(--color-surface);
+  background: var(--color-glass);
+  backdrop-filter: blur(18px) saturate(1.15);
+  -webkit-backdrop-filter: blur(18px) saturate(1.15);
   border: 1.5px solid var(--color-border);
   border-radius: var(--radius-xl);
   padding: 8px 8px 8px 18px;
@@ -69,7 +72,7 @@ function onKeydown(e: KeyboardEvent) {
 }
 .composer-box:focus-within {
   border-color: var(--color-accent);
-  box-shadow: 0 0 0 3px var(--color-accent-subtle);
+  box-shadow: 0 0 0 3px var(--color-accent-subtle), var(--glow-accent);
 }
 
 .composer-input {
@@ -83,25 +86,30 @@ function onKeydown(e: KeyboardEvent) {
 
 .send-btn {
   padding: 10px 22px; border-radius: var(--radius-lg);
-  background: var(--color-accent); color: #fff;
+  /* 蓝→青的星云渐变，悬停时把渐变推过去一点 —— 按钮有一点点"活"的感觉，
+     但位移很小，不抢眼 */
+  background: linear-gradient(120deg, var(--color-accent) 0%, var(--color-nebula-1) 50%, var(--color-accent) 100%);
+  background-size: 200% 100%;
+  background-position: 0% 50%;
+  color: var(--color-accent-contrast);
   font-size: 14px; font-weight: 600;
-  box-shadow: 0 2px 8px var(--color-accent-glow);
-  transition: background 0.16s var(--ease-out), transform 0.16s var(--ease-out);
+  box-shadow: 0 2px 12px var(--color-accent-glow);
+  transition: background-position 0.5s var(--ease-out), transform 0.16s var(--ease-out),
+              box-shadow 0.2s var(--ease-out);
 }
-.send-btn:hover:not(:disabled) { background: var(--color-accent-hover); transform: translateY(-1px); }
+.send-btn:hover:not(:disabled) {
+  background-position: 100% 50%;
+  transform: translateY(-1px);
+  box-shadow: 0 4px 20px var(--color-accent-glow);
+}
 .send-btn:active:not(:disabled) { transform: translateY(0) scale(0.98); }
 .send-btn:disabled { opacity: 0.42; cursor: not-allowed; box-shadow: none; }
 
 .ghost-btn {
   padding: 10px 18px; border-radius: var(--radius-lg);
-  border: 1px solid var(--color-border); background: var(--color-surface);
+  border: 1px solid var(--color-border); background: transparent;
   font-size: 14px; font-weight: 600; color: var(--color-text-dim);
   transition: border-color 0.16s, color 0.16s;
 }
 .ghost-btn:hover { border-color: var(--color-accent); color: var(--color-accent); }
-
-.composer-hint {
-  margin-top: 9px; text-align: center;
-  font-size: 11.5px; color: var(--color-text-muted);
-}
 </style>

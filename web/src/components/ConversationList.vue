@@ -107,9 +107,14 @@ async function onDelete(id: string, ev: Event) {
 .brand-mark {
   width: 38px; height: 38px; border-radius: var(--radius-md);
   display: flex; align-items: center; justify-content: center;
-  background: linear-gradient(135deg, #E8A87C, var(--color-accent));
-  color: #fff; box-shadow: 0 2px 8px var(--color-accent-glow);
+  background: linear-gradient(135deg, var(--color-nebula-1), var(--color-accent) 55%, var(--color-nebula-2));
+  color: var(--color-accent-contrast);
   flex-shrink: 0;
+  animation: brandGlow 5.5s ease-in-out infinite;
+}
+@keyframes brandGlow {
+  0%, 100% { box-shadow: 0 0 12px rgba(91, 141, 239, 0.25); }
+  50%      { box-shadow: 0 0 22px rgba(108, 92, 231, 0.45); }
 }
 .brand-name { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
 .brand-sub { font-size: 11.5px; color: var(--color-text-muted); font-weight: 500; }
@@ -139,9 +144,10 @@ async function onDelete(id: string, ev: Event) {
 .search-input {
   width: 100%; height: 34px; border: 1px solid var(--color-border);
   border-radius: var(--radius-sm); padding: 0 10px 0 30px;
-  font-size: 13px; color: var(--color-text); background: var(--color-surface);
-  outline: none; transition: border-color 0.2s;
+  font-size: 13px; color: var(--color-text); background: var(--color-glass);
+  outline: none; transition: border-color 0.2s, box-shadow 0.2s;
 }
+.search-input:focus { box-shadow: 0 0 0 3px var(--color-accent-subtle); }
 .search-input:focus { border-color: var(--color-accent); }
 .search-input::placeholder { color: var(--color-text-muted); }
 
@@ -149,12 +155,26 @@ async function onDelete(id: string, ev: Event) {
 .empty { text-align: center; padding: 24px 16px; font-size: 13px; color: var(--color-text-muted); }
 
 .item {
+  position: relative;
   display: flex; align-items: center; gap: 4px;
   padding: 3px 4px; border-radius: var(--radius-sm);
   transition: background 0.12s; cursor: pointer;
 }
 .item:hover { background: var(--color-surface-hover); }
 .item.active { background: var(--color-accent-subtle); }
+/* 当前会话左侧一小段发光竖条：比整行变色更轻，扫一眼就能定位 */
+.item.active::before {
+  content: ''; position: absolute; left: -6px; top: 50%;
+  width: 2px; height: 18px; margin-top: -9px;
+  border-radius: 2px;
+  background: var(--color-accent);
+  box-shadow: 0 0 8px var(--color-accent);
+  animation: barIn 0.28s var(--ease-spring) both;
+}
+@keyframes barIn {
+  from { transform: scaleY(0.2); opacity: 0; }
+  to   { transform: scaleY(1); opacity: 1; }
+}
 .item-title {
   flex: 1; display: flex; align-items: center; gap: 6px;
   text-align: left; font-size: 13.5px; color: var(--color-text);
@@ -178,10 +198,11 @@ async function onDelete(id: string, ev: Event) {
 .foot-btn {
   width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px;
   padding: 10px; border-radius: var(--radius-md);
-  border: 1px solid var(--color-border); background: var(--color-surface);
+  border: 1px solid var(--color-border); background: var(--color-glass);
   font-size: 13px; font-weight: 600; color: var(--color-text-dim);
-  transition: border-color 0.16s, color 0.16s, background 0.16s;
+  transition: border-color 0.16s, color 0.16s, background 0.16s, box-shadow 0.2s;
 }
+.foot-btn:hover { box-shadow: var(--glow-accent); }
 .foot-btn:hover {
   border-color: var(--color-accent); color: var(--color-accent);
   background: var(--color-accent-subtle);

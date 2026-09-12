@@ -3,6 +3,7 @@ import logging
 import operator
 import re
 import threading
+import time
 from typing import Annotated
 
 from starforge.config import settings
@@ -1136,6 +1137,24 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 重规划检测：每个专家节点当前执行到第几"版"，以及这一版有没有发过正文
     _cur_run: dict[str, str] = {}
     _emitted_runs: dict[str, bool] = {}
+    # 耗时统计（前端底部状态条用）。按**执行路径**分键计时：
+    # 模型调用的起点是这一版执行的第一块 token，终点是带用量那一块；
+    # 工具一跑完就把起点清掉，下一次模型调用重新计时 —— 不这样做的话，
+    # agent 里"模型→工具→模型"的第二轮会把工具耗时算进模型耗时里。
+    _t_model: dict[str, float] = {}   # 本次模型调用起点（首块 token 到达时刻）
+    _t_tool: dict[str, float] = {}    # **这一批**工具的派发时刻（= 模型出完用量那块）
+    # 这一批工具里最长的那个的耗时。实测一次模型调用会**同时**派发多个工具
+    # （一次研究里 10 次工具调用只对应 7 次模型调用），所以：
+    #   · 逐个计时再相加 → 并行的那几个各报一份，凭空翻几倍；
+    #   · 只记第一个 → 其余全是 0（第一版就是这么写的，实测 10 次里 7 次是 0）。
+    # 取"这一批从派发到最后一个返回"的墙钟时间：并行自然地只算一次，
+    # 这也正是用户实际等待的那段。
+    _t_tool_span: dict[str, int] = {}
+
+    def _take_tool_span(key: str) -> int:
+        """结掉这一批工具的耗时（取走即清空，不会重复计入）。"""
+        _t_tool.pop(key, None)
+        return _t_tool_span.pop(key, 0)
     # 先推一个初态：确认 SSE 已连上，覆盖 supervisor/记忆检索/专家首 token 前那段"无输出空白期"，
     # 让前端不至于以为卡住。后续由工具调用/正文事件细化。
     yield {"status": "正在分析你的问题…"}
@@ -1151,6 +1170,33 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             inner = event[1]
             msg = inner[0]
             meta = inner[1] if len(inner) > 1 else {}
+
+            # ── 用量（必须先于下面所有过滤，见 _t_model 的说明）──
+            # 带用量的那一块**内容是空的**，会被下面两处"内容为空就跳过"静默滤掉 ——
+            # `usage_log` 中间件踩过同一个形状的坑（流式用量只在 usage_metadata 里）。
+            _key = str(path[0]) if path else ""   # 计时键：一次执行的 token 归一组
+            _um = getattr(msg, "usage_metadata", None)
+            if _um and _um.get("input_tokens") and not (
+                "memory_creator" in _key or "memory_updater" in _key
+            ):
+                # 记忆子 Agent 的用量不计入：那是后台沉淀的开销，不是这次回答的
+                _t0 = _t_model.pop(_key, None)
+                # 又轮到模型说话了 → 上一次调用之后派发的那批工具已经全部返回，结账
+                _span = _take_tool_span(_key)
+                if _span:
+                    yield {"tool_time": _span}
+                _t_tool[_key] = time.monotonic()   # 这一批工具从这里起算
+                yield {"usage": {
+                    "input": _um.get("input_tokens") or 0,
+                    "output": _um.get("output_tokens") or 0,
+                    "cache_read": (_um.get("input_token_details") or {}).get("cache_read") or 0,
+                    "gen_ms": int((time.monotonic() - _t0) * 1000) if _t0 else 0,
+                }}
+                # 不 continue：个别 provider 会把用量挂在**有正文**的那一块上，
+                # 提前跳出会吞掉正文里的字。
+            elif getattr(msg, "type", "") != "tool":
+                # 工具消息不参与计时（否则下一轮模型耗时会把工具耗时算进去）
+                _t_model.setdefault(_key, time.monotonic())
 
             if path:  # 子图消息
                 path_str = str(path)
@@ -1179,6 +1225,12 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     if name:
                         content = getattr(msg, "content", "") or ""
                         ok = not is_failure(content)
+                        # 记下这一批里最慢的那个（不在这里发帧：一批还没跑完，
+                        # 现在报出去会把并行的几个重复计一遍）
+                        _t_start = _t_tool.get(_key)
+                        if _t_start is not None:
+                            _ms = int((time.monotonic() - _t_start) * 1000)
+                            _t_tool_span[_key] = max(_t_tool_span.get(_key, 0), _ms)
                         yield {"tool_result": {
                             "name": name,
                             "label": _TOOL_LABEL.get(name, name),
@@ -1216,6 +1268,12 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     yield {"delta": c}
         except Exception:
             continue  # 单条事件异常不影响整体
+    # 收尾：最后一批工具的耗时。正常路径上它已经被下一次模型调用的用量帧结掉了，
+    # 只有"工具跑完这轮就结束"（撞上递归上限之类）时才会剩在这里。
+    for _k in list(_t_tool_span):
+        _span = _take_tool_span(_k)
+        if _span:
+            yield {"tool_time": _span}
     # 评审在研究之后才跑，故评审建议无法边流边拼——流结束后从图状态读取，单独追加。
     # 仅未通过时附加；其余路由（chat/teach/...）不经 reviewer，字段已重置为空。
     # 必须用 aget_state：生产图挂 AsyncRedisSaver，同步 get_state 会抛

@@ -1,36 +1,52 @@
 /* ═══ 设计系统 ═══
-   参照 Giftia（frontend/src/index.css）的 token 与语汇：暖色浅底、圆角卡片、
-   柔和阴影、克制的强调色。token 名保持一致，便于对照。
-   要换主题只改这一处 :root 即可，组件里不写死任何颜色。 */
+   token 名沿用 Giftia（frontend/src/index.css）的那一套，只是**取值**换成了深空：
+   一个 :root 就能换掉整站皮肤，组件里不写死任何颜色。
+
+   太空主题不是"底色刷黑"，是三件事一起做才有那个味道：
+   1. 背景是**真的在动**的星空（Starfield.vue，纯 CSS 层，不是一张贴图）；
+   2. 面板是**半透明玻璃**（`--color-glass*` + backdrop-filter），
+      星空要能透过面板看见 —— 否则黑底和深灰底看起来没区别；
+   3. 强调色来自星云（蓝紫青），暖橙只留给告警。
+   第 2 条是关键：面板做成不透明的话，星空就只剩侧边一条缝，白做。 */
 :root {
-  --color-bg: #F9F6F2;
-  --color-sidebar: #F3EDE6;
-  --color-surface: #FFFFFF;
-  --color-surface-hover: #F7F3ED;
-  --color-text: #2D2420;
-  --color-text-dim: #7A6E64;
-  --color-text-muted: #B0A59A;
-  --color-accent: #D4785C;
-  --color-accent-hover: #C0684C;
-  --color-accent-subtle: rgba(212, 120, 92, 0.08);
-  --color-accent-glow: rgba(212, 120, 92, 0.16);
-  --color-user-bubble: #EDE4D8;
-  --color-assistant-bubble: #FFFCF9;
-  --color-border: #E8E0D6;
-  --color-danger: #C94A4A;
-  --color-danger-hover: #B03A3A;
-  --color-danger-bg: rgba(201, 74, 74, 0.08);
-  --color-success: #5A9E6F;
+  --color-bg: #070A14;
+  --color-sidebar: rgba(10, 15, 28, 0.72);
+  --color-surface: #101728;
+  --color-surface-hover: #16203A;
+  --color-glass: rgba(16, 23, 40, 0.66);
+  --color-glass-strong: rgba(9, 13, 26, 0.86);
+  --color-text: #E8EEF9;
+  --color-text-dim: #93A0B8;
+  --color-text-muted: #5C6880;
+  --color-accent: #5B8DEF;
+  --color-accent-hover: #7BA6FF;
+  --color-accent-subtle: rgba(91, 141, 239, 0.12);
+  --color-accent-glow: rgba(91, 141, 239, 0.35);
+  --color-accent-contrast: #FFFFFF;
+  /* 星云双色：头像/按钮的渐变、标题的微光都取自这两个 */
+  --color-nebula-1: #6C5CE7;
+  --color-nebula-2: #22D3EE;
+  --color-user-bubble: rgba(30, 48, 88, 0.78);
+  --color-assistant-bubble: rgba(14, 22, 38, 0.72);
+  --color-border: #1C2740;
+  --color-border-soft: rgba(91, 141, 239, 0.16);
+  --color-code-bg: #0A1120;
+  --color-danger: #F07178;
+  --color-danger-hover: #FF8A90;
+  --color-danger-bg: rgba(240, 113, 120, 0.12);
+  --color-success: #5FD39A;
   --radius-sm: 8px;
   --radius-md: 14px;
   --radius-lg: 20px;
   --radius-xl: 28px;
   --radius-full: 9999px;
-  --shadow-xs: 0 1px 2px rgba(45, 36, 32, 0.04);
-  --shadow-sm: 0 1px 3px rgba(45, 36, 32, 0.06), 0 1px 2px rgba(45, 36, 32, 0.04);
-  --shadow-md: 0 4px 12px rgba(45, 36, 32, 0.06), 0 2px 4px rgba(45, 36, 32, 0.04);
-  --shadow-lg: 0 8px 24px rgba(45, 36, 32, 0.08), 0 2px 8px rgba(45, 36, 32, 0.04);
-  --shadow-xl: 0 16px 40px rgba(45, 36, 32, 0.1), 0 4px 12px rgba(45, 36, 32, 0.06);
+  /* 深色底上阴影本来就看不见，真正起作用的是描边与辉光 —— 阴影留作层次，不承担信息 */
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 8px 28px rgba(0, 0, 0, 0.5);
+  --shadow-xl: 0 18px 48px rgba(0, 0, 0, 0.62);
+  --glow-accent: 0 0 24px rgba(91, 141, 239, 0.28);
   --font-body: 'Segoe UI', 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
   --font-mono: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
   --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
@@ -61,7 +77,10 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
 ::-webkit-scrollbar-thumb:hover { background: var(--color-text-muted); }
 
 /* ── 布局 ── */
-.app-layout { display: flex; height: 100vh; overflow: hidden; }
+/* 必须显式抬到星空之上：Starfield 是 fixed + z-index:0 的定位元素，
+   而定位元素在绘制顺序上**高于**未定位的兄弟节点 —— 不加这条，
+   整片星空会盖在界面之上，把内容糊掉。 */
+.app-layout { position: relative; z-index: 1; display: flex; height: 100vh; overflow: hidden; }
 
 .sidebar {
   width: 300px;
@@ -71,6 +90,8 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  backdrop-filter: blur(18px) saturate(1.15);
+  -webkit-backdrop-filter: blur(18px) saturate(1.15);
 }
 
 .chat-area {
@@ -78,7 +99,8 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
   display: flex;
   flex-direction: column;
   min-width: 0;
-  background: var(--color-bg);
+  /* 透明：这一层是看星空的主要窗口（侧栏与顶栏是毛玻璃，星空只能透过去一点） */
+  background: transparent;
 }
 
 @media (max-width: 768px) {
@@ -92,14 +114,17 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
 /* ── 弹层（通用） ── */
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 200;
-  background: rgba(45, 36, 32, 0.32);
+  background: rgba(3, 6, 14, 0.66);
   display: flex; align-items: center; justify-content: center;
   padding: 24px;
   animation: fadeIn 0.16s var(--ease-out);
 }
 
 .modal-card {
-  background: var(--color-surface);
+  background: var(--color-glass-strong);
+  backdrop-filter: blur(24px) saturate(1.2);
+  -webkit-backdrop-filter: blur(24px) saturate(1.2);
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-xl);
   width: min(680px, 100%);
@@ -114,4 +139,17 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
 @keyframes modalIn {
   from { opacity: 0; transform: translateY(16px) scale(0.98); }
   to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* ── 动效偏好 ──
+   这一版动画比原先多得多（星空漂移、闪烁、流光、轨道）。
+   前庭敏感的用户会因为这些被动运动感到不适，系统里那个开关就是为他们设的 ——
+   尊重它不是可选项。关掉之后界面依然完整：星空还在，只是不再动。 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
 }

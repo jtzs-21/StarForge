@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { escapeHtml, renderMarkdown } from '../utils/markdown'
 import type { Message } from '../types'
 
-const props = defineProps<{ message: Message }>()
+const props = defineProps<{ message: Message; streaming?: boolean }>()
 
 /**
  * 渲染规则按角色分开：
@@ -28,7 +28,7 @@ const html = computed(() => {
         <path d="M3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z" />
       </svg>
     </div>
-    <div class="bubble" v-html="html" />
+    <div class="bubble" :class="{ 'is-streaming': streaming }" v-html="html" />
   </div>
 </template>
 
@@ -39,15 +39,20 @@ const html = computed(() => {
   gap: 10px;
   padding: 0 32px;
   margin: 10px 0;
+  animation: msgIn 0.42s var(--ease-spring) both;
+}
+@keyframes msgIn {
+  from { opacity: 0; transform: translateY(10px); }
+  to   { opacity: 1; transform: translateY(0); }
 }
 .msg.user { justify-content: flex-end; }
 
 .avatar {
   width: 34px; height: 34px; border-radius: 50%;
-  background: linear-gradient(135deg, #E8A87C, var(--color-accent));
-  color: #fff; flex-shrink: 0;
+  background: linear-gradient(135deg, var(--color-nebula-2), var(--color-accent));
+  color: var(--color-accent-contrast); flex-shrink: 0;
   display: flex; align-items: center; justify-content: center;
-  box-shadow: 0 2px 8px var(--color-accent-glow);
+  box-shadow: 0 0 16px var(--color-accent-glow);
 }
 
 .bubble {
@@ -60,16 +65,29 @@ const html = computed(() => {
 }
 .user .bubble {
   background: var(--color-user-bubble);
+  border: 1px solid var(--color-border-soft);
   border-radius: var(--radius-lg);
   border-bottom-right-radius: 4px;
   color: var(--color-text);
 }
 .assistant .bubble {
   background: var(--color-assistant-bubble);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   border-bottom-left-radius: 4px;
   color: var(--color-text);
+}
+/* 正在生成的那一条：描边泛一点蓝光，好让"还在写"和"写完了"一眼可分。
+   只给最后一条加 —— 历史消息不该跟着闪。 */
+.assistant .bubble.is-streaming {
+  border-color: var(--color-border-soft);
+  animation: bubbleGlow 2.8s ease-in-out infinite;
+}
+@keyframes bubbleGlow {
+  0%, 100% { box-shadow: var(--shadow-sm), 0 0 0 rgba(91, 141, 239, 0); }
+  50%      { box-shadow: var(--shadow-sm), 0 0 22px rgba(91, 141, 239, 0.28); }
 }
 
 /* Markdown 排版 */
@@ -94,7 +112,7 @@ const html = computed(() => {
   padding: 1px 6px; border-radius: 6px;
 }
 .bubble :deep(pre) {
-  background: #FBF7F2; border: 1px solid var(--color-border);
+  background: var(--color-code-bg); border: 1px solid var(--color-border);
   border-radius: var(--radius-md); padding: 12px 14px;
   overflow-x: auto; margin: 10px 0;
 }

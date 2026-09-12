@@ -96,7 +96,17 @@ def main() -> int:
     if args.limit:
         cases = cases[: args.limit]
 
-    runner = EvalRunner(mock=args.mock)
+    out = Path(args.out) if args.out else Path(__file__).parent / "eval-runs" / datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+    meta = {
+        "started_at": datetime.now().isoformat(),
+        "mode": "real" if not args.mock else "mock", "num_cases": len(cases),
+        "ids": ids, "limit": args.limit, "seeded": args.seed, "clean_redis": args.clean_redis,
+    }
+    runner = EvalRunner(
+        mock=args.mock,
+        # 每题落一次盘：跑到一半被 Ctrl-C / 余额耗尽 / 网络断掉时，已跑完的题还在。
+        on_result=None if args.mock else (lambda rs: persist(out, meta, rs)),
+    )
 
     if args.mock:
         # 离线：不初始化 graph，不碰 Milvus/Redis，纯判定
@@ -113,17 +123,10 @@ def main() -> int:
     if args.seed:
         seed_memories()
 
-    logger.info("开始真实测评：%d 题", len(cases))
+    logger.info("开始真实测评：%d 题（结果目录 %s，每题增量落盘）", len(cases), out)
     results = runner.run(cases)
 
-    out = Path(args.out) if args.out else Path(__file__).parent / "eval-runs" / datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
-    meta = {
-        "started_at": datetime.now().isoformat(),
-        "mode": "real", "num_cases": len(cases),
-        "ids": ids, "limit": args.limit, "seeded": args.seed, "clean_redis": args.clean_redis,
-    }
-    persist(out, meta, results)
-
+    persist(out, meta, results)  # 收尾再写一次（含 summary/avg）
     render_report(results, out / "report.md")
     if args.detail:
         render_detail(results)

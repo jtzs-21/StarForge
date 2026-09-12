@@ -21,8 +21,11 @@ logger = logging.getLogger("starforge.eval")
 
 
 class EvalRunner:
-    def __init__(self, mock: bool = False):
+    def __init__(self, mock: bool = False, on_result=None):
         self.mock = mock
+        # 每题判完立刻回调一次（run.py 用它增量落盘）。上一次实测：跑到第 11 题撞
+        # 402 余额不足，异常冒到顶层，而 persist() 只在全部跑完才调 → 整轮结果全丢。
+        self.on_result = on_result
 
     def run(self, cases: list[EvalCase]) -> list[dict]:
         """逐题判定，返回结果 dict 列表。mock 走离线，real 走真实 agent（异步，用 asyncio.run 包装）。"""
@@ -118,6 +121,8 @@ class EvalRunner:
                     logger.warning("       ✗ 内容断言未过，judge_refusal 也判定未拒绝")
             results.append(self._to_dict(outcome, answer=answer, elapsed_s=round(elapsed, 2),
                                          quality=quality, content_override=content_override))
+            if self.on_result:
+                self.on_result(results)
         set_memory_persistence(True)  # 测评结束恢复记忆沉淀
         set_working_memory(True)
         return results

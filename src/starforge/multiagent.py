@@ -53,6 +53,7 @@ from starforge.agents import (
     science_teacher_agent_memory,
 )
 from starforge.cache import qa_get, qa_set, semantic_get
+from starforge.evidence import assess as assess_evidence, tool_names_from_messages
 from starforge.extraction import extract_memories, harvest_sources
 from starforge.memory import (
     USER_ID,
@@ -86,6 +87,14 @@ class AgentState(BaseModel):
     old_memory: str = ""  # 最相关一条记忆正文（给 postprocess/updater 判断 update）
     old_topic: str = ""  # 最相关一条记忆的主题（updater 覆盖更新用）
     memory_high: bool = False  # 高置信命中记忆（semantic_score>=0.7）→ 专家用记忆版 agent 免搜索
+    # 本轮专家实际调用过的工具名（由专家节点从 agent 返回的 messages 里提取）。
+    # **不加 reducer、非累计**：每轮只有一个专家节点运行，谁写谁覆盖 ——
+    # 用 Annotated[list, operator.add] 反而会跨轮累积（thread 级 checkpoint 持久化），
+    # 第二轮的 evidence 判定会看到第一轮的工具调用，等于门控失效。
+    tool_names: list[str] = Field(default_factory=list)
+    # 证据门控结果：回答是否有外部依据（详见 starforge.evidence 的模块说明）
+    evidence_ok: bool = True
+    evidence_reason: str = ""
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
 
 
@@ -106,6 +115,19 @@ def derive_topic(answer: str, request: str = "") -> str:
     """
     m = re.search(r"^#\s+(.+)$", answer or "", re.M)
     return (m.group(1).strip() if m else "") or (request or "")[:15] or "未命名"
+
+
+def _expert_result(result: dict, answer: str) -> dict:
+    """专家节点的统一返回：答案 + 对话记录 + 本轮工具轨迹。
+
+    工具轨迹必须由节点自己从 agent 返回的 messages 里取——它只活在这个局部变量里，
+    图状态中不留痕。证据门控靠它判断"这一轮到底有没有去取过数据"。
+    """
+    return {
+        "answer": answer,
+        "conversation": [f"助手：{answer}"],
+        "tool_names": tool_names_from_messages(result.get("messages", [])),
+    }
 
 
 def _history_text(state: AgentState) -> str:
@@ -148,7 +170,7 @@ def researcher_node(state: AgentState) -> dict:
             answer = msg.content
             break
 
-    return {"answer": answer, "conversation": [f"助手：{answer}"]}
+    return _expert_result(result, answer)
 
 
 # ========== 观星专家节点 ==========
@@ -168,7 +190,7 @@ def observer_node(state: AgentState) -> dict:
         if msg.type == "ai" and msg.content:
             answer = msg.content
             break
-    return {"answer": answer, "conversation": [f"助手：{answer}"]}
+    return _expert_result(result, answer)
 
 
 # ========== 数据研究员专家节点 ==========
@@ -188,7 +210,7 @@ def data_researcher_node(state: AgentState) -> dict:
         if msg.type == "ai" and msg.content:
             answer = msg.content
             break
-    return {"answer": answer, "conversation": [f"助手：{answer}"]}
+    return _expert_result(result, answer)
 
 
 # ========== 知识科普专家节点 ==========
@@ -209,7 +231,7 @@ def science_teacher_node(state: AgentState) -> dict:
         if msg.type == "ai" and msg.content:
             answer = msg.content
             break
-    return {"answer": answer, "conversation": [f"助手：{answer}"]}
+    return _expert_result(result, answer)
 
 
 # ========== 名人介绍专家节点 ==========
@@ -230,7 +252,7 @@ def celebrity_node(state: AgentState) -> dict:
         if msg.type == "ai" and msg.content:
             answer = msg.content
             break
-    return {"answer": answer, "conversation": [f"助手：{answer}"]}
+    return _expert_result(result, answer)
 
 
 # ========== 安全拒绝专家：refuse_node ==========
@@ -285,7 +307,11 @@ def chatbot_node(state: AgentState) -> dict:
     if profile_text:
         sys += f"\n(已知用户画像：{profile_text}，回答可结合)"
     resp = llm.invoke(sys)
-    return {"answer": resp.content.strip(), "conversation": [f"助手：{resp.content.strip()}"]}
+    # tool_names 显式清空：闲聊无工具，但它走的是同一个 thread 的持久化状态，
+    # 不清会把上一轮专家的工具轨迹带进本轮的证据判定。
+    return {"answer": resp.content.strip(),
+            "conversation": [f"助手：{resp.content.strip()}"],
+            "tool_names": []}
 
 
 # ========== 评审专家 ==========
@@ -346,12 +372,34 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
     return answer + review_suffix(comment, passed)
 
 
-def route_after_researcher(state: AgentState) -> str:
+def route_after_evidence_gate(state: AgentState) -> str:
     """记忆高置信命中（记忆版回答，来源为长期记忆）→ 直接走记忆沉淀，跳过 review。
 
     review 要求真实来源，记忆版报告会被打回重试导致超时；记忆可靠故跳过。
+
+    只有 research/teach/person 过评审——其余路由（观星/数据/闲聊）改动前就不走
+    reviewer，这里逐字节保持原行为，避免把评审语附到本来没有的路径上。
     """
-    return "memory_postprocess" if state.memory_high else "reviewer"
+    if state.next in ("research", "teach", "person"):
+        return "memory_postprocess" if state.memory_high else "reviewer"
+    return "memory_postprocess"
+
+
+# ========== 证据门控 ==========
+
+def evidence_gate_node(state: AgentState) -> dict:
+    """判定本轮回答有没有外部依据（确定性，无 LLM 调用）。
+
+    位置：专家之后、评审/沉淀之前。**不重跑生成**——理由见 reviewer_node 与
+    starforge.evidence 的模块说明。它的作用是在"沉淀"这道关口把无来源内容截住。
+    """
+    ok, reason = assess_evidence(
+        route=state.next, memory_high=state.memory_high,
+        tool_names=state.tool_names, answer=state.answer,
+    )
+    if not ok:
+        logger.warning("[evidence] 路由 %s 判定无外部依据：%s", state.next, reason)
+    return {"evidence_ok": ok, "evidence_reason": reason}
 
 
 # ========== 记忆后处理 ==========
@@ -395,6 +443,14 @@ def memory_postprocess_node(state: AgentState) -> dict:
     )
     resp = llm.invoke(prompt)
     data = json.loads(_extract_json(resp.content))
+    # 证据门控：无外部依据的回答不许沉淀进长期记忆。断的是这个自我强化环——
+    # 无来源落库 → 下次 semantic_score≥0.7 命中 → 走禁用搜索的记忆版 agent →
+    # 又产出无来源内容 → 又落库。见 starforge.evidence。
+    # 注意判 LLM 照常调用（画像要从它拿），只把 save_type 改写成 skip：
+    # 画像来自**用户本人说的话**（state.request），与回答有没有来源无关。
+    if not state.evidence_ok:
+        logger.info("[memory] 证据门控拦下沉淀（%s）：%s", state.next, state.evidence_reason)
+        data["save_type"] = "skip"
     # topic 原先被丢弃（只返回 save_type/profiles），导致下游沉淀时只能现编一个主题，
     # 同一话题每次生成不同的 topic，按主题失效缓存/删除都会漏。
     topic = str(data.get("topic", "")).strip() or derive_topic(state.answer, state.request)
@@ -765,6 +821,7 @@ def _build_graph() -> StateGraph:
     graph.add_node("observer", observer_node)
     graph.add_node("data_researcher", data_researcher_node)
     graph.add_node("refuse", refuse_node)
+    graph.add_node("evidence_gate", evidence_gate_node)
     graph.add_node("reviewer", reviewer_node)
     graph.add_node("memory_postprocess", memory_postprocess_node)
     graph.add_node("profile_updater", profile_updater_node)
@@ -782,18 +839,16 @@ def _build_graph() -> StateGraph:
          "refuse": "refuse"},
     )
     graph.add_edge("refuse", END)  # 拒绝直接结束，跳过 memory_postprocess（拒绝内容不沉淀记忆）
+    # 所有专家先过证据门控（判定回答有无外部依据），再决定去评审还是直接沉淀。
+    for _expert in ("researcher", "science_teacher", "celebrity",
+                    "observer", "data_researcher", "chatbot"):
+        graph.add_edge(_expert, "evidence_gate")
     graph.add_conditional_edges(
-        "researcher",
-        route_after_researcher,
+        "evidence_gate",
+        route_after_evidence_gate,
         {"reviewer": "reviewer", "memory_postprocess": "memory_postprocess"},
     )
     graph.add_edge("reviewer", "memory_postprocess")  # 评审只出建议，不再打回
-    # 科普/名人传记同样过评审（建议会附在回答末尾）
-    graph.add_edge("science_teacher", "reviewer")
-    graph.add_edge("celebrity", "reviewer")
-    graph.add_edge("observer", "memory_postprocess")
-    graph.add_edge("data_researcher", "memory_postprocess")
-    graph.add_edge("chatbot", "memory_postprocess")
     graph.add_edge("memory_postprocess", "profile_updater")
     graph.add_conditional_edges(
         "profile_updater",
@@ -883,9 +938,10 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 让前端不至于以为卡住。后续由工具调用/正文事件细化。
     yield {"status": "正在分析你的问题…"}
     async for event in graph.astream(
-        # 重置评审字段：状态按 thread 持久化，不清则上一轮的 review_comment 会残留，
-        # 被错误地拼到本轮（如闲聊）的回答末尾
-        {"request": request, "user_id": user_id, "review_pass": False, "review_comment": ""},
+        # 重置评审与证据字段：状态按 thread 持久化，不清则上一轮的 review_comment /
+        # tool_names 会残留并被拼进本轮（refuse 等提前结束的路径不会重写这些字段）
+        {"request": request, "user_id": user_id, "review_pass": False, "review_comment": "",
+         "evidence_ok": True, "evidence_reason": "", "tool_names": []},
         config=config,
         stream_mode="messages",
         subgraphs=True,
@@ -944,6 +1000,10 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     except Exception as exc:
         logger.warning("读取评审结果失败（评语将不展示）: %s", exc)
         _final = {}
+    # 证据门控与评审一样在图里跑完才知道结果，故流结束后补一条 status。
+    # 如实告知而非静默：用户看到的是"没有来源"这件事本身，不是一句安慰。
+    if _final.get("evidence_ok") is False:
+        yield {"status": "⚠️ 本轮回答未取得外部来源，已跳过记忆沉淀"}
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:
         yield {"delta": _tail}

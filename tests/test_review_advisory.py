@@ -198,17 +198,32 @@ def test_teach_and_person_go_through_reviewer():
 
 
 async def _assert_edges():
+    """专家 → reviewer 的路径断言。
+
+    阶段 2 引入了 evidence_gate，专家不再直连 reviewer，而是
+    `专家 → evidence_gate →(条件边) reviewer`。断言随之移到新接缝上——
+    **验证的是同一件事**（teach/person 会过评审、observe/data/chat 不过），
+    只是路径多了一跳。条件边的目标显式列在这里，等价于原先的直连断言。
+    """
     from langgraph.checkpoint.memory import InMemorySaver
 
     from starforge.multiagent import build_multiagent
 
     g = await build_multiagent(checkpointer=InMemorySaver())
     edges = [(e.source, e.target) for e in g.get_graph().edges]
-    for node in ("science_teacher", "celebrity"):
-        assert (node, "reviewer") in edges, f"{node} 未接入评审"
-    # 不经评审的路由仍应直连，避免无谓的额外 LLM 调用
-    for node in ("observer", "data_researcher", "chatbot"):
-        assert (node, "memory_postprocess") in edges, f"{node} 不应接评审"
+    for node in ("researcher", "science_teacher", "celebrity"):
+        assert (node, "evidence_gate") in edges, f"{node} 未接入证据门控"
+    # 条件边的两个目标：reviewer 与 memory_postprocess 都要在（否则会丢一条分支）
+    targets = {t for s, t in edges if s == "evidence_gate"}
+    assert targets == {"reviewer", "memory_postprocess"}, f"evidence_gate 分支不对: {targets}"
+    # 不经评审的路由改由路由函数决定（见 route_after_evidence_gate），用行为断言它
+    from starforge.multiagent import AgentState, route_after_evidence_gate
+    for route in ("observe", "data", "chat"):
+        s = AgentState(request="x", next=route)
+        assert route_after_evidence_gate(s) == "memory_postprocess", f"{route} 不该接评审"
+    for route in ("research", "teach", "person"):
+        s = AgentState(request="x", next=route)
+        assert route_after_evidence_gate(s) == "reviewer", f"{route} 应接评审"
     # reviewer 的出边唯一，且无回边（无打回）
     assert [t for s, t in edges if s == "reviewer"] == ["memory_postprocess"]
 

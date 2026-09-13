@@ -24,7 +24,6 @@ class Settings(BaseSettings):
     embedding_model: str = ""
     milvus_uri: str = "http://localhost:19530"
     nasa_api_key: str = ""
-    log_level: str = "INFO"
     redis_url: str = "redis://localhost:6379"
     # LLM-as-judge（测评回答质量用，独立于被测 agent 的 DeepSeek，避免自测偏好）
     # 用 MiMo-v2.5：支持关闭思考（thinking.type=disabled）+ response_format=json_object，
@@ -36,7 +35,7 @@ class Settings(BaseSettings):
     user_id: str = "starforge"
     # API 鉴权 token：留空=不启用鉴权（本地裸跑）；非空=除 /health 外的请求需带
     # Authorization: Bearer <token>。公网/演示暴露时务必设置。
-    api_token: str = ""
+    api_token: str = ""   #防陌生脚本和爬虫烧你的模型/搜索配额。
     # CORS 允许来源，逗号分隔；"*"=全放行（本地/演示默认）。
     cors_origins: str = "*"
     # 网页抓取超时（秒）。之前多源 403/timeout 让 eval 每题拖 15s+，默认收紧到 10。

@@ -78,13 +78,10 @@ class AgentState(BaseModel):
 
 
 def override_reducer(current, new):
-    """允许**整体覆盖**的累计 reducer（照搬 open_deep_research 的做法）。
+    """允许**整体覆盖**的累计 reducer。
 
-    传 `{"type": "override", "value": [...]}` 就整体替换，否则按追加合并。
-    同一个通道既能追加、又能一次性清空，于是"本轮上下文"和"跨轮历史"可以拆成
-    两个通道，不需要在外面写任何清理逻辑。
-
-    本项目的实际用法见 `begin_turn_node`：每轮要归零的通道都走 override。
+    传 `{"type": "override", "value": [...]}` 就整体替换，否则按追加合并 ——
+    于是"本轮上下文"与"跨轮历史"能拆成两个通道。用法见 `begin_turn_node`。
     """
     if isinstance(new, dict) and new.get("type") == "override":
         return new.get("value", new)
@@ -92,19 +89,11 @@ def override_reducer(current, new):
 
 
 def begin_turn_node(state: AgentState) -> dict:
-    """**每轮开始时集中重置"按轮"的通道。**
+    """每轮开始时集中重置"按轮"的通道。
 
-    为什么值得单独一个节点：这些字段每轮都必须归零，而原先的做法是
-    **每个入口各手写一遍**（`/api/ask` 与 `stream_answer` 的初始输入里那一串
-    `review_pass/review_comment/...`）。今天已经两次因为漏加字段而踩到
-    跨轮残留 —— 评审语串到下一轮、工具轨迹串到下一轮。
-
-    集中到图里之后：加一个字段只用改这一处，入口不需要知道有哪些字段。
-    这是 open_deep_research 把"本轮上下文"与"跨轮历史"分成两个通道的同一思路
-    （它用 `{"type": "override", ...}` 哨兵，见 `override_reducer`）。
-
-    **必须在 state 里清，不能在路由函数里清** —— LangGraph 不会可靠地持久化
-    路由函数里的状态改动（Astro_Agent 踩过并写进注释），所以重置放在节点体内。
+    集中在这里而不是各入口手写一遍：加字段只改这一处（漏加会导致跨轮残留 ——
+    评审语、工具轨迹都串过）。**必须在节点体内清，不能在路由函数里清** ——
+    LangGraph 不会可靠地持久化路由函数里的状态改动。
     """
     return {
         "next": "",
@@ -121,8 +110,7 @@ def begin_turn_node(state: AgentState) -> dict:
 def derive_topic(answer: str, request: str = "") -> str:
     """推导记忆主题：答案的首个一级标题 → 问题前 15 字 → 固定名。
 
-    两级兜底的理由：memory_postprocess 的 LLM 偶尔不给 topic，而主题是
-    沉淀和"按主题覆盖更新"的主键——不能为空。
+    LLM 偶尔不给 topic，而主题是沉淀与"按主题更新"的主键，不能为空。
     """
     m = re.search(r"^#\s+(.+)$", answer or "", re.M)
     return (m.group(1).strip() if m else "") or (request or "")[:15] or "未命名"
@@ -153,19 +141,10 @@ def researcher_node(state: AgentState) -> dict:
     profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
     memory_text = state.memory_text or "（无相关记忆）"
 
-    # ⚠️ 这里**必须**显式拼列表。原先写的是
-    #     ("画像：\n" + profile_text + "\n") if profile_text else "" "以下是…" f"{memory_text}" …
-    # 而 `A if 条件 else B` 的 else 分支会把**后面整串相邻字符串字面量**都吞进去：
-    # 于是 profile 非空时（**有画像的用户，也就是绝大多数真实用户**）系统提示词
-    # 只剩下一行画像 —— 长期记忆、"必须联网"的指令、**对话历史**、重规划说明
-    # 全部被静默丢掉，而且不报任何错。
-    #
-    # 症状：用户看完一屏天文图后追问"补充一下"，研究员拿到的只有这四个字，
-    # 于是回"我这边没有看到你想补充的上文内容"。实测确认过 —— Redis 里的
-    # checkpoint 显示这一轮 route=research、conversation 里历史齐全，
-    # 而模型确实什么都没看到，问题就出在这行拼接上。
-    #
-    # 拼列表之后，条件分支在结构上就不可能影响别的内容。
+    # ⚠️ 必须显式拼列表：早先写成 `A if 条件 else B` 紧接相邻字符串字面量，而 else
+    # 分支会把后面整串字面量都吞进去 —— profile 非空时（绝大多数真实用户）系统
+    # 提示词只剩一行画像，记忆、联网指令、对话历史全被静默丢掉。拼列表之后，
+    # 条件分支在结构上就不可能影响别的内容。
     sys_parts = []
     if profile_text:
         sys_parts.append(f"以下是与用户相关的画像（L3），回答时结合：\n{profile_text}\n")
@@ -175,8 +154,8 @@ def researcher_node(state: AgentState) -> dict:
         "注意：如果用户问的是最新动态（含'最新/2026/最近'等时效词），"
         "必须用搜索工具获取最新信息，不能只依赖记忆。"
     )
-    # 历史统一走 _history_text：它带 state.summary（对话被压缩后的那段摘要），
-    # 而原先这里拼的是裸 conversation，会漏掉摘要 —— 另外四个专家都用这个 helper。
+    # 历史统一走 _history_text：它带 state.summary（压缩后的对话摘要），
+    # 裸 conversation 会漏掉摘要。四个专家都用这个 helper。
     sys_parts.append(_history_text(state))
 
     # 高置信命中记忆（memory_high）→ 用记忆回答版 agent（无搜索工具，强制不联网）
@@ -348,12 +327,9 @@ _REVIEW_CRITERIA = {
 def reviewer_node(state: AgentState) -> dict:
     """评审专家：只出建议，不打回。服务于 research/teach/person 三条路由。
 
-    原先评审不通过会打回研究员重跑，但重跑有两项代价：
-    1. 研究员会重新联网（20~30s），用户等待翻倍；
-    2. stream_mode="messages" 流的是每次 LLM 调用的 token，被否决那一轮的正文
-       已发出、收不回，前端会把多轮回答串进同一气泡（框架也无法按 node/tag
-       区分同名节点的重跑）。详见 [[review-advisory-only]]。
-    故评审降级为建议：结果记入日志 + 未通过时附在回答末尾，回答照常沉淀记忆。
+    不打回的原因：重跑会让研究员重新联网（20~30s），而且 `stream_mode="messages"`
+    流的是每次 LLM 调用的 token —— 被否决那轮的正文已发出、收不回，前端会把多轮
+    回答串进同一气泡。所以评审只记日志 + 未通过时附在回答末尾，回答照常沉淀。
     """
     llm = _build_llm()
     prompt = (
@@ -400,11 +376,9 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
 def route_after_expert(state: AgentState) -> str:
     """专家跑完之后的去向。
 
-    记忆高置信命中（记忆版回答，来源为长期记忆）→ 直接走记忆沉淀，跳过 review。
-    review 要求真实来源，记忆版报告会被打回重试导致超时；记忆可靠故跳过。
-
-    只有 research/teach/person 过评审——其余路由（观星/数据/闲聊）不走 reviewer，
-    直接沉淀。这是**逐字节保持的原有行为**，避免把评审语附到本来没有的路径上。
+    记忆高置信命中（memory_high）→ 跳过 review 直接沉淀：review 要求真实来源，
+    记忆版报告会被打回重试导致超时。只有 research/teach/person 过评审，其余
+    路由（观星/数据/闲聊）直接沉淀。
     """
     if state.next in ("research", "teach", "person"):
         return "memory_postprocess" if state.memory_high else "reviewer"
@@ -454,8 +428,7 @@ def memory_postprocess_node(state: AgentState) -> dict:
     data = extract_json(resp.content)
     if data is None:
         # 解析失败 → skip：**决策不明时保守不写**（写错比漏写难发现得多）。
-        # 但必须留痕 —— 原先 skip 这条路径**一行日志都不打**，2026-09-12 排查
-        # 「冥王星那条为什么没进记忆库」时，只能去 Redis 里挖 checkpoint 才看出来。
+        # 但必须留痕 —— 这条路径原先一行日志都不打，排查时无从下手。
         logger.warning("[memory] 决策输出无法解析为 JSON（%s），按 skip 保守处理", state.next)
         data = {}
     # topic 原先被丢弃（只返回 save_type/profiles），导致下游沉淀时只能现编一个主题，
@@ -480,19 +453,15 @@ def memory_creator_node(state: AgentState) -> dict:
 
 
 def _run_memory_agent(agent, instruction: str, topic: str, answer: str) -> None:
-    """跑记忆 agent（压缩/合并），落库与"实写条数"日志由 `memory_save` 工具负责。
+    """跑记忆 agent（压缩/合并）。落库与"实写条数"日志由 `memory_save` 工具负责。
 
-    **为什么中间要有一个 agent**：它是**压缩层**。把长回答直接交给 `save_research`
-    的话，`split_text` 会切成 6~7 块、每块单独喂给 mem0 的 `add(infer=True)`，
-    而 mem0 的提示词写着 "When in doubt, extract" —— 实测**一个问题沉淀了 44 条**，
-    混着 Markdown 标题（`## 🔍 主要发现`）和来源 URL 行。原版没这个问题，
-    就是因为长回答先被这个 agent 压成一小段摘要，`save_research` 拿到的是短文本。
-    （详见 `agents.build_memory_creator` 的说明。）
+    中间要有一个 agent 是因为它是**压缩层**：长回答直接交给 `save_research`，
+    `split_text` 会切成 6~7 块分别喂给 mem0 的 `add(infer=True)`，而 mem0 的提示词
+    是穷举偏向（"When in doubt, extract"）—— 会把一个问题沉淀成几十条，混着
+    Markdown 标题和来源 URL 行。先压成一小段摘要就没有这个问题。
 
-    **条数日志不在这里打**：真实条数是 `save_research` 的返回值，只有
-    `memory_save` 工具拿得到。历史事故（2026-09-12 太阳耀斑）是"写入静默失败、
-    调用方照打已沉淀 5 条、数据库里 0 条"——**宁可不说，也不要谎报**，
-    所以这层不再声明条数，由真正写入的那层说。
+    条数日志不在这里打：真实条数是 `save_research` 的返回值，只有 `memory_save`
+    拿得到 —— 这层声明条数只会谎报（曾有写入失败却照打"已沉淀 5 条"的事故）。
     """
     agent.invoke({"messages": [{"role": "user", "content": instruction}]})
     # 来源仍在**主题级**（阶段 7）：agent 只压缩正文，不负责出处。
@@ -532,19 +501,12 @@ def memory_updater_node(state: AgentState) -> dict:
 def _memory_updater_worker(state: dict) -> None:
     """更新记忆：**不删旧的**，用同一个 topic 再沉淀一次，交给 mem0 去重。
 
-    这是 mem0 时代的做法，2026-09-12 恢复。当时的 `memory_save` 工具本体只有一句
-    `save_research(topic, content)`（见 `43da9e7^:tools/memory_tools.py`）——
-    updater agent 的提示词虽然说"覆盖存入"，机制上就是**再 add 一次**，
-    "更新"语义由 mem0 自己的两步实现：
-      ① Phase 1 向量检索取已有记忆喂给提炼 LLM（语义级去重参考）
-      ② 写入前 md5 逐字去重 + 提示词里的 `No Within-Response Duplication`
+    机制上就是"再 add 一次"，"更新"语义由 mem0 自己实现：① 向量检索取已有记忆
+    喂给提炼 LLM 做语义级去重；② 写入前 md5 逐字去重。所以不需要先删后写 ——
+    那反而多一次"删错了不可逆"的风险。
 
-    中间那段"剥离 mem0 直连 Milvus"的时期**没有这两层**，所以只能
-    `delete_research(topic)` 再重写（见 `43da9e7`）—— 那是**替代方案**，不是原始行为。
-    换回 mem0 后就不需要它了，删掉反而少一次"删错了不可逆"的风险。
-
-    保留这里而不是并进 creator：图上的 new/update 分流仍在，
-    区别只在 topic 取哪个（update 优先用命中记忆的旧主题）。
+    与 creator 分开是因为图上的 new/update 分流仍在，区别只在 topic 怎么取
+    （update 优先用命中记忆的旧主题）。
     """
     if not _MEMORY_PERSIST:  # 测评等场景：不沉淀记忆库
         return
@@ -611,44 +573,37 @@ def summarize_node(state: AgentState) -> dict:
 # ========== 统一记忆加载 ==========
 
 def load_memory_node(state: AgentState) -> dict:
-    """统一加载长期记忆：四级缓存流水线（Redis 记忆 → Milvus → 搜索结果缓存 → 联网）。
+    """统一加载长期记忆：三级缓存 + 联网。
 
-    L1 Redis 问答缓存：跨会话高频相似问题直接命中，省 Milvus 检索。
+    L1 Redis 问答缓存：跨会话的高频相似问题直接命中，省 Milvus 检索。
     L2 Milvus 记忆检索：命中写回 L1，注入供 agent 判断"记忆是否覆盖"。
-    L3 搜索结果缓存：用用户问题匹配 search_web 语义缓存，命中则注入搜索结果（含来源），
-       让 agent 免于重复联网。
-    L4 联网：由 agent 搜索决策处理（agents.py：记忆覆盖则不搜）。
+    L3 搜索结果缓存：用用户问题匹配 search_web 的语义缓存，命中则注入结果（含来源）。
+    L4 联网：由 agent 的搜索决策处理（agents.py：记忆覆盖则不搜）。
 
-    放在 supervisor 之前：路由到哪个专家都有记忆，不会"分到不查记忆的节点就失忆"。
+    放在 supervisor 之前，保证路由到哪个专家都有记忆。
     """
     request = state.request
-    # ① L1：Redis 问答缓存（跨会话高频问题直接命中，省 Milvus）
-    #存的是从milvus提取的结果
+    # ① L1：Redis 问答缓存
     cached = qa_get(state.user_id, request)
     if cached:
         memory_text = cached.get("memory_text", "")
         old_memory = cached.get("old_memory", "")
         old_topic = cached.get("old_topic", "")
-        memory_hits = 1   #表示命中缓存
-        high_score = 0.8  # 缓存命中有记忆，视为高置信
+        memory_hits = 1       # 命中缓存
+        high_score = 0.8      # 缓存命中有记忆，视为高置信
     else:
-        # ② L2：Milvus 记忆检索（宽松阈值 0.6：统一用 semantic_score，相关 0.7-0.85 / 不相关 0.29-0.35，
-        #    区分干净；高置信判定 memory_high 用 semantic_score ≥0.7 把关）
-        #先检查问题中是否包含“过去时间”关键词，决定是否包含旧记忆
+        # ② L2：Milvus 记忆检索。问题含"过去时间"词时才带上旧记忆
         _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
         memories = search_research(request, include_old=_asks_old, min_score=0.75, user_id=state.user_id)
-        #若第一次检索无结果，但问题包含“回忆”类关键词，则强制 include_old=True 再次检索（放宽时间范围）
+        # 无结果但含"回忆"类词 → 放宽时间范围再查一次
         if not memories and any(w in request for w in ("问过", "记得", "回忆", "以前", "之前", "有没", "是否")):
             memories = search_research(request, min_score=0.75, include_old=True, user_id=state.user_id)
         memory_text = "\n".join(f"- {m['entity'].get('text', '')}" for m in memories) if memories else ""
-        #取第一条记忆的 entity 字典，提取 text 和 topic，并用记忆数量作为命中次数。
+        # 取第一条的 text/topic，命中条数即 memory_hits
         old = memories[0]["entity"] if memories else {}
         old_memory, old_topic, memory_hits = old.get("text", ""), old.get("topic", ""), len(memories)
-        # 取第一条记忆的 semantic_score，若没有则回退到 score，若都没有则为 0.0
         high_score = memories[0]["entity"].get("semantic_score", memories[0]["score"]) if memories else 0.0
-    # L3 搜索结果缓存复用：用用户问题匹配 search_web 语义缓存（key 是 agent 构造的搜索词，
-    #    用户问题与其语义高度相似约 0.9，可命中并把搜索结果（含来源）注入，免重复联网）
-    #存的是联网搜索回来的结果
+    # ③ L3：搜索结果缓存（key 是 agent 构造的搜索词，与用户问题语义高度相似）
     search_hit = semantic_get(request)
     if search_hit:
         memory_text = (memory_text + "\n\n" if memory_text else "") + (
@@ -663,16 +618,7 @@ def load_memory_node(state: AgentState) -> dict:
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
 
-    # ⑤ 跨会话工作记忆**已删除**（2026-09-12，用户决定）。这里曾注入
-    #    `format_working_memory(...)` 的 summary + open_topics。删除理由见
-    #    `starforge/memory.py` 里那段说明 —— 一句话：`open_topics` 是待办清单，
-    #    模型看到就主动推销旧话题，且实测让模型该联网时没联网。
-    #
-    #    三条曾经必须遵守的约束（留档，万一将来重做）：
-    #    1. 不并入 memories —— old_memory/old_topic/memory_hits/high_score 都由
-    #       Milvus 命中派生，混进去会把 memory_high 抬成 True；
-    #    2. 必须在 qa_set **之后**注入，否则会被烤进 7 天 TTL 的 Redis 缓存；
-    #    3. 绝不碰 memory_hits —— 会破坏测评的 expects_memory_high 断言。
+    # ⑤ 跨会话工作记忆已删除（2026-09-12），此处曾注入 summary + open_topics。
 
     return {
         "memory_text": memory_text,
@@ -852,9 +798,8 @@ async def build_multiagent(checkpointer=None):
 def _is_process_text(text: str) -> bool:
     """判断是否为研究员工具循环中的过程性文字（非最终报告）。
 
-    create_agent 在调用工具前常输出"我来搜索..."这类过程话，
-    这些不是报告内容。保守策略：只跳过明确以过程性动词开头的短句，
-    避免误杀报告开头的正常内容。
+    create_agent 调工具前常输出"我来搜索..."这类过程话。保守策略：只跳过明确以
+    过程性动词开头的短句，避免误杀报告开头的正常内容。
     """
     stripped = text.strip()
     if len(stripped) > 60:          # 长文本一定是报告正文
@@ -901,23 +846,21 @@ def _tool_summary(name: str, content: str, ok: bool) -> str:
 async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     """流式输出各专家的最终回答（async generator，供 SSE 端点用）。
 
-    产出结构化事件 dict，前端据此区分：{"status": "进度提示"} / {"delta": "回答正文"}。
-    - status：思考/联网/读网页等中间状态（灰色提示行，不当作答案）
-    - delta：实际回答正文（逐字累加显示）
+    产出 {"status": "进度提示"} / {"delta": "回答正文"}，前端据此区分。
 
-    消息分两类（用 subgraphs 路径区分）：
-    - 子图消息（PATH 非空）：研究员/观星/数据的 create_agent 内部输出
-      → 过滤工具结果、工具调用请求、过程性短句后放行；工具调用→status
-    - 主图消息（PATH 空）：闲聊等直接调 LLM 的专家
-      → 排除 supervisor/reviewer/memory_postprocess 后放行
-    - 记忆子Agent（memory_creator/memory_updater）→ 永远排除
+    消息按 subgraphs 路径分三类：
+    - 子图（PATH 非空）：create_agent 内部输出 → 过滤工具结果、工具调用请求、
+      过程性短句后放行，工具调用转成 status；
+    - 主图（PATH 空）：直接调 LLM 的专家 → 排除 supervisor / reviewer /
+      memory_postprocess 后放行；
+    - 记忆子 Agent（memory_creator / memory_updater）→ 永远排除。
 
-    单条事件异常不影响整体流（try/except 兜底）。
+    单条事件异常不影响整体流。
     """
 
-    #开启了父图的 graph.astream(..., stream_mode="messages", subgraphs=True)，
-    # LangGraph 的执行运行时（Runtime） 会自动检测并穿透这个内部的 ainvoke 调用，将其内部产生的流式消息（LLM Token、工具调用等）实时透传出来，
-    # 并为它们打上 ('researcher:<run_id>', ...) 这样的路径标签。
+    # graph.astream(..., stream_mode="messages", subgraphs=True)：LangGraph 会穿透
+    # 内部的 ainvoke，把子图产生的流式消息实时透传出来，并打上
+    # ('researcher:<run_id>', ...) 这样的路径标签。
     graph = graph or await build_multiagent()
     # 单用户身份：记忆/画像归属固定为配置里的 USER_ID（多用户认证已移除）
     user_id = settings.user_id
@@ -931,23 +874,18 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         },
     }
     _progress_done = set()  # 去重：同一次工具调用只提示一次
-    # 已经放过正文的子图路径。过程性文字过滤**只能作用于每条路径的第一个块**：
-    # stream_mode="messages" 流的是 token 级增量（实测平均 1.7 字/块），
-    # 若逐块套用 _is_process_text，正文中间的常用词会被当成过程文字删掉且没有任何提示
-    # ——"大红斑正在缩小"里的 "正在" 会凭空消失。
+    # 已经放过正文的子图路径。过程性文字过滤**只能作用于每条路径的第一个块** ——
+    # stream_mode="messages" 流的是 token 级增量，逐块过滤会把正文中间的词当过程
+    # 文字删掉（"大红斑正在缩小"里的"正在"会凭空消失）。
     _lead_done: set[str] = set()
-    # 耗时统计（前端底部状态条用）。按**执行路径**分键计时：
-    # 模型调用的起点是这一版执行的第一块 token，终点是带用量那一块；
-    # 工具一跑完就把起点清掉，下一次模型调用重新计时 —— 不这样做的话，
-    # agent 里"模型→工具→模型"的第二轮会把工具耗时算进模型耗时里。
+    # 耗时统计（前端底部状态条用），按执行路径分键计时：模型调用的起点是这一版的
+    # 首块 token，终点是带用量那一块；工具一跑完就清起点，下次模型调用重新计时 ——
+    # 否则"模型→工具→模型"的第二轮会把工具耗时算进模型耗时。
     _t_model: dict[str, float] = {}   # 本次模型调用起点（首块 token 到达时刻）
-    _t_tool: dict[str, float] = {}    # **这一批**工具的派发时刻（= 模型出完用量那块）
-    # 这一批工具里最长的那个的耗时。实测一次模型调用会**同时**派发多个工具
-    # （一次研究里 10 次工具调用只对应 7 次模型调用），所以：
-    #   · 逐个计时再相加 → 并行的那几个各报一份，凭空翻几倍；
-    #   · 只记第一个 → 其余全是 0（第一版就是这么写的，实测 10 次里 7 次是 0）。
-    # 取"这一批从派发到最后一个返回"的墙钟时间：并行自然地只算一次，
-    # 这也正是用户实际等待的那段。
+    _t_tool: dict[str, float] = {}    # 这一批工具的派发时刻（= 模型出完用量那块）
+    # 这一批里最长那个工具的耗时。一次模型调用会**同时**派发多个工具，所以逐个
+    # 计时相加会让并行的各报一份、凭空翻几倍；只记第一个则其余全是 0。取"派发到
+    # 最后一个返回"的墙钟时间：并行自然只算一次，也正是用户实际等待的那段。
     _t_tool_span: dict[str, int] = {}
 
     def _take_tool_span(key: str) -> int:
@@ -971,8 +909,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             meta = inner[1] if len(inner) > 1 else {}
 
             # ── 用量（必须先于下面所有过滤，见 _t_model 的说明）──
-            # 带用量的那一块**内容是空的**，会被下面两处"内容为空就跳过"静默滤掉 ——
-            # `usage_log` 中间件踩过同一个形状的坑（流式用量只在 usage_metadata 里）。
+            # 带用量那一块**内容是空的**，会被下面"内容为空就跳过"静默滤掉。
             _key = str(path[0]) if path else ""   # 计时键：一次执行的 token 归一组
             _um = getattr(msg, "usage_metadata", None)
             if _um and _um.get("input_tokens") and not (

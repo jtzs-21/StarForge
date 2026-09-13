@@ -618,8 +618,6 @@ def load_memory_node(state: AgentState) -> dict:
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
 
-    # ⑤ 跨会话工作记忆已删除（2026-09-12），此处曾注入 summary + open_topics。
-
     return {
         "memory_text": memory_text,
         "old_memory": old_memory,

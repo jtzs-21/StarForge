@@ -141,9 +141,6 @@ def reset_memory() -> None:
         _mem = None
         _ensured.clear()
 
-# `RESCUE_BY_KEYWORD` 已随换 mem0 删除：它的判据是"该条进了我们自己 BM25 前 3"，
-# 而融合现在发生在 mem0 内部、拿不到那份排名（详见 search_research 的 docstring）。
-
 
 # ============================================================
 # L2 长期记忆（Mem0 + Milvus）
@@ -227,11 +224,6 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
 
     invalidate_qa_for_topic(topic)  # 数据更新：失效依赖该主题的 qa 缓存，避免命中旧记忆
     return written
-
-
-# 注：这里曾经有个 `replace_topic()`（写新的、再按 id 删旧的），**已删除**。
-# 它还原的是"剥离 mem0 那段时期"的做法，不是 mem0 时代的做法 —— 见
-# multiagent._memory_updater_worker 的说明。mem0 时代更新记忆**不删任何东西**。
 
 
 def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> list[str]:
@@ -420,13 +412,6 @@ def load_profiles(user_id: str = USER_ID) -> list[dict]:
     ).fetchall()
     conn.close()
     return [{"key": r[0], "value": r[1]} for r in rows]
-
-
-# ============================================================
-# 跨会话工作记忆 —— 2026-09-12 整块删除
-# ============================================================
-# 曾存 summary + open_topics 并每轮注入 prompt。代码已删净，SQLite 的
-# working_memory 表也已在 2026-09-13 DROP。留存此标记，免得后人以为是漏了。
 
 
 # ============================================================

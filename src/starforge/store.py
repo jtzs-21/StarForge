@@ -94,12 +94,6 @@ def verify_analyzer(client: MilvusClient, name: str = COLLECTION_DEFAULT,
     return list(client.run_analyzer(sample, collection_name=name, field_name="text").tokens)
 
 
-# 注：这里曾有一批自建检索/写入函数（`embed` / `insert_rows` / `hybrid_search` / …），
-# **2026-09-12 已删除**（mem0 换回来后它们零调用）。那些 docstring 记着几条 Milvus
-# 实测校正（如 `hybrid_search(filter=...)` 被静默忽略、`search_params=` 不能写成
-# `param=`），需要时从 git 历史取回。
-
-
 def query_rows(client: MilvusClient, name: str, expr: str = "",
                limit: int = 100, offset: int = 0) -> list[dict]:
     """按表达式查询（不过滤时 expr 传空串）。返回 [{"id","text","metadata"}]。"""

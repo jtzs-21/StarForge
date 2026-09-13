@@ -175,22 +175,16 @@ mem0 的抽取输出里压根没有 sources 字段。现在一个主题存一份
 
 ### 界面
 
-**首屏是一个全屏太空欢迎页**（`WelcomeHero.vue`）：三颗行星（EARTH / VENUS / MARS）
-的视频背景，点侧位行星轮换主位，白色胶囊 CTA 进聊天。构图按一份 1353×1163 的参考图
-量出来，所有长度都是 `calc(N * var(--u))` 的设计像素（`--u` 只作用于这个组件的根节点，
-**不写进 `:root`** —— 那是给固定构图算的，全局铺开会把聊天区的流式尺寸一起锁死）。
-
-素材自托管（`web/public/hero/`，由 `web/scripts/prepare-hero-assets.py` 生成）：
-原始 56.7 MB 压到 **2.17 MB**。切图必须**无损** WebP —— 有损编码器会丢弃全透明像素下的
-RGB，浏览器解码反预乘后在行星边缘留一圈暗边，而切图正是叠在视频上的。
-字体也自托管（jsDelivr 的 @fontsource 镜像）：`fonts.googleapis.com` 在部分网络下不可达，
-按原样写不会报错，只会静默回退到系统字体 —— 页面不报错，只是长得不是你设计的样子。
-
-进过聊天后（`localStorage`）刷新**直接落在聊天**，不再被欢迎页拦一道；聊天顶栏有回欢迎页的入口。
+**首屏直接是聊天**。空会话时聊天区显示欢迎态：轨道动画 + 两条反向跑马灯（示例问题）。
+点问题只**填进输入框**、不直接发送 —— 那些查询真会联网，误点一下要等几十秒。
 
 聊天区：深空底 + 四层视差星场 + 星云 + 偶发流星（`Starfield.vue`，纯 CSS，
 位移量等于平铺周期所以循环无缝、不依赖视口尺寸）；面板是**半透明玻璃**而不是不透明深色
 —— 否则星空只剩侧边一条缝，主题白做。
+
+字体自托管（jsDelivr 的 @fontsource 镜像，产物在 `web/public/fonts/`）：
+`fonts.googleapis.com` 在部分网络下不可达，按原样写不会报错，只会静默回退到系统字体
+—— 页面不报错，只是长得不是你设计的样子。
 
 **聊天界面的功能**：
 - **滚动跟随**：离底 80px 以内才跟随新内容；往上翻会停在那儿并浮出「回到最新」，不会把
@@ -204,18 +198,16 @@ RGB，浏览器解码反预乘后在行星边缘留一圈暗边，而切图正�
 - **会话重命名**：双击或点重命名按钮，回车确认、Esc 取消。
 
 **尊重系统的"减少动态效果"**：`prefers-reduced-motion: reduce` 时星空仍在但不再漂移/闪烁，
-欢迎页的循环视频被隐藏、改由静帧兜底（不黑屏），入场序列整段不播。
+其余动画也被压到瞬间完成（降级规则在 `main.css`，用户可在提示条上显式覆盖）。
 
 > ⚠️ 星空层必须是 `.app-layout` 的**兄弟**，不能放进它里面。放进去的话它是"定位元素 +
 > `z-index: 0`"，而侧栏/聊天区是静态元素 —— 同一层叠上下文里定位元素画在静态元素**之上**，
 > 整片星空会盖住界面（实测症状：底部状态条框量得到、`elementFromPoint` 也命中它，
 > 就是一个像素都不画，而"文字在不在 DOM 里"的断言照样全绿）。
-> 冒烟测试里有一条专门钉这个结构。同理，欢迎页的背景层叫 `.hero-sky` 而**不是** `.sky`
-> —— 重名会让那条断言静默失真。
+> 冒烟测试里有一条专门钉这个结构。
 
-> ⚠️ 切视图时**只淡出欢迎页**，绝不对 `.app-layout` 做 opacity 动画。祖先透明度 <1
-> 会让它成为 backdrop root，玻璃面板的 `backdrop-filter` 就采不到布局之外的星空，
-> 切换那一瞬所有面板会集体"拍平"再弹回。
+> ⚠️ 别对 `.app-layout` 做 opacity 动画。祖先透明度 <1 会让它成为 backdrop root，
+> 玻璃面板的 `backdrop-filter` 就采不到布局之外的星空，动画期间所有面板会集体"拍平"。
 
 ## 配置
 
@@ -270,14 +262,12 @@ python -m starforge.eval.mem_run --mock      # 离线验证打分框架
 
 # 4. 前端冒烟（需后端起着 + 前端已构建）
 cd web && npm run smoke
-#    用系统已有的 Edge/Chrome 驱动真实页面，验证首屏、欢迎页→聊天的切换、
+#    用系统已有的 Edge/Chrome 驱动真实页面，验证首屏、输入框聚焦、
 #    记忆库弹层、消息操作、错误与中断的呈现、打印样式、以及流式帧的渲染
-#    （用带延迟的 fetch mock，不发真请求、不烧模型额度）。85 项。
+#    （用带延迟的 fetch mock，不发真请求、不烧模型额度）。69 项。
 #    截图落在 web/.smoke/。
 #    注意：无头 Chrome 默认报 `prefers-reduced-motion: reduce`，所以截图里
-#    星空与欢迎页的入场都是静止的 —— 那是降级规则生效，不是动画没写。
-#    套件里另开了两个独立 context 补上这条：一个显式设成 no-preference
-#    （验证入场动画真的会播），一个 420×820 看欢迎页的窄屏（六个断点里的 C 档）。
+#    星空是静止的 —— 那是降级规则生效，不是动画没写。
 #    后端不在 8000 上时：SMOKE_BASE=http://127.0.0.1:<port>/ npm run smoke
 ```
 
@@ -306,19 +296,17 @@ src/starforge/
 └── eval/               测评与度量
 
 web/                    Vue 3 + TypeScript + Vite 前端
-├── src/components/     WelcomeHero（首屏欢迎页）/ ConversationList / ChatArea
-│                       MessageBubble / ChatInput / MemoryModal
-│                       Starfield（星空背景）/ StatsBar（底部实时用量卡）
-│                       MotionNotice（系统关了动画时的提示条）
+├── src/components/     ChatArea / ConversationList / MessageBubble / ChatInput
+│                       MemoryModal / Starfield（星空背景）
+│                       StatsBar（底部实时用量卡）/ MotionNotice（系统关了动画时的提示条）
 ├── src/styles/main.css 设计 token（换主题只改这一处 :root）+ 自托管 @font-face + @media print
 ├── src/store.ts        响应式会话状态 + 流式收发 + 用量累加 + 消息操作
-├── src/shell.ts        视图状态（欢迎页/聊天）+ 动效资格 + 输入框聚焦请求
+├── src/shell.ts        动效资格（canAnimate）
 ├── src/motion.ts       动效偏好：默认跟随系统，用户可显式覆盖并记住
 ├── src/api.ts          所有请求收口（含手写 SSE 解析）
 ├── src/utils/          markdown 渲染 / 剪贴板（含非安全上下文兜底）/ 导出与打印
-├── public/hero/        自托管素材（视频/静帧/切图/字体），由下面的脚本生成
-└── scripts/smoke.mjs   浏览器冒烟测试（85 项）
-    scripts/prepare-hero-assets.py  把原始素材压成上面的产物
+├── public/fonts/       自托管字体（woff2）
+└── scripts/smoke.mjs   浏览器冒烟测试（69 项）
 
 docs/                   改动记录、记忆系统、测评说明
 ```
@@ -362,8 +350,6 @@ docs/                   改动记录、记忆系统、测评说明
   放弃那条时间线；偷偷保留后续消息会让模型看到的上下文与界面显示的对不上。
 - **消息操作条默认半透明、悬停才浮出**是刻意的：常驻会让长会话显得聒噪。
   触摸设备没有 hover，那里用 `@media (hover: none)` 始终显示 —— 否则等于没有。
-- **欢迎页在 reduce 下不播视频**（改由静帧兜底）：自动循环的实拍正是这类降级要停的
-  被动运动。代价是这类用户看不到实拍质感，只看到同一颗行星的静态照片。
 - **状态条的数字用 Prata 衬线**，其单个数字 `1` 是一根很细的笔画，所以"1 轮 · 1 步"
   这类全是 1 的读数看着偏虚（多位数没问题）。放大到 3× 目视确认过层次是对的，
   不打算为一个字形再加一套字体。

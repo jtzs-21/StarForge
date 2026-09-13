@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import StatsBar from './StatsBar.vue'
-import { focusComposer } from '../shell'
 import { ask, canRetry, retry, state, stop } from '../store'
 
-// 草稿存在 store 里（欢迎页的示例问题要能写进来），这里只是一层读写代理
+// 草稿存在 store 里（聊天区的示例问题要能写进来），这里只是一层读写代理
 const text = computed({
   get: () => state.draft,
   set: (v: string) => { state.draft = v },
 })
 const box = ref<HTMLTextAreaElement | null>(null)
+
+/** 挂载即聚焦：打开页面就能直接打字。 */
+onMounted(() => box.value?.focus())
 
 /**
  * 草稿被**外部**改动时（点了示例问题）把焦点挪过来。
@@ -19,18 +21,6 @@ const box = ref<HTMLTextAreaElement | null>(null)
 watch(() => state.draft, () => {
   const el = box.value
   if (el && document.activeElement !== el) el.focus()
-})
-
-/**
- * 外部请求把焦点交给输入框（欢迎页点「进入对话」时）。
- *
- * 走计数器而不是让调用方 `document.querySelector('.composer-input').focus()`：
- * 那样会把 App/欢迎页和这个组件的内部实现焊死在一起，改个类名就静默失效。
- * 而且焦点要不要落、落在哪个元素上，本来就该由持有 ref 的一方决定。
- */
-watch(focusComposer, async () => {
-  await nextTick()
-  box.value?.focus()
 })
 
 /** 高度随内容长，但封顶——否则长段落会把输入框撑满整个屏幕。 */

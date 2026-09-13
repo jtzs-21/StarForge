@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { forceMotion, motionForced, systemReduces } from '../motion'
-import { view } from '../shell'
 
 /**
  * 当系统要求"减少动态效果"时，顶上浮出这一条。
@@ -15,18 +14,7 @@ import { view } from '../shell'
  */
 const closed = ref(false)
 
-/**
- * `view === 'chat'` 是后加的门控，理由是**位置**：这条提示固定在 top:14px，
- * 而欢迎页顶部那一整带是导航栏 —— 首次到访的用户会看到提示条压在导航上，
- * 既挡住 logo 又像是页面坏了。提示条要说的问题（"界面为什么是静止的"）
- * 在聊天里才成立：那里的跑马灯、呼吸点、流式动画本来就是应该动的。
- * 而欢迎页在 reduce 下停在作者写死的静态终态上，看着完全正常，不需要解释。
- *
- * 顺带也解掉一个顺序问题：用户先在欢迎页点 CTA 进来，再看到提示、点开动效，
- * 此时回欢迎页，入场会**补播**（claimHeroEntrance 是每次挂载现算的，见 shell.ts）。
- */
-const show = computed(() =>
-  systemReduces.value && !motionForced.value && !closed.value && view.value === 'chat')
+const show = computed(() => systemReduces.value && !motionForced.value && !closed.value)
 
 function enable(): void {
   forceMotion()

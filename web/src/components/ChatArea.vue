@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChatInput from './ChatInput.vue'
 import MessageBubble from './MessageBubble.vue'
-import { canAnimate, goHome } from '../shell'
+import { canAnimate } from '../shell'
 import {
   curSession, editAndResend, questionFor, regenerate, sessionTitle, state,
 } from '../store'
@@ -208,14 +208,6 @@ watch(messages, async () => {
           </div>
         </div>
       </div>
-      <!-- 回欢迎页的入口。存在的理由不只是"能回去"：reduce 的用户只能在聊天里
-           看到「仍然显示动效」那条提示，点完之后必须能回到欢迎页，入场才会补播
-           （claimHeroEntrance 每次挂载现算）。没有这个按钮，那条路径就是死的。 -->
-      <button class="icon-btn" title="返回欢迎页" aria-label="返回欢迎页" @click="goHome">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M3 10.5 12 3l9 7.5" /><path d="M5.5 9.5V21h13V9.5" />
-        </svg>
-      </button>
     </header>
 
     <div ref="scroller" class="chat-messages" @scroll.passive="onScroll">

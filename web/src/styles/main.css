@@ -1,42 +1,32 @@
 /* ═══ 字体（自托管）═══
-   欢迎页的设计语言要求 Prata / Hanken Grotesk / Poppins 三族。原先按提示词写的是
-   从 Google Fonts 拉，但**这台机器上 fonts.googleapis.com 不可达**（curl 直接返回
+   从 jsDelivr 的 @fontsource 镜像取的拉丁子集，自托管约 70 KB。原先按提示词写的是
+   直接拉 Google Fonts，但**这台机器上 fonts.googleapis.com 不可达**（curl 返回
    000），于是会静默回退到系统字体 —— 页面不报错，只是长得不是你设计的样子。
-   现在改成从 jsDelivr 的 @fontsource 镜像取同一批拉丁子集，自托管约 90 KB。
 
    `font-display: swap` 是必需的：字体在首屏是**可见文字**的载体，阻塞到字体就绪
-   会让标题迟迟不出现。用 swap 先拿回退字体顶上，字体到位再换 —— 代价是可能有一次
-   重排，为此欢迎页的入场序列会等 document.fonts.ready（上限 500ms）。
+   会让标题迟迟不出现。用 swap 先拿回退字体顶上，字体到位再换。
 
    全部是 latin 子集：Prata **没有 CJK 字形**，中文一路回退到 --font-body 里那串
-   中文字体。所以行星名用拉丁字（EARTH/VENUS/MARS），中文只出现在正文、按钮和导航。 */
+   中文字体。 */
 @font-face {
   font-family: 'Prata'; font-style: normal; font-weight: 400; font-display: swap;
-  src: url('/hero/fonts/prata-400.woff2') format('woff2');
+  src: url('/fonts/prata-400.woff2') format('woff2');
 }
 @font-face {
   font-family: 'Hanken Grotesk'; font-style: normal; font-weight: 400; font-display: swap;
-  src: url('/hero/fonts/hanken-grotesk-400.woff2') format('woff2');
+  src: url('/fonts/hanken-grotesk-400.woff2') format('woff2');
 }
 @font-face {
   font-family: 'Hanken Grotesk'; font-style: normal; font-weight: 500; font-display: swap;
-  src: url('/hero/fonts/hanken-grotesk-500.woff2') format('woff2');
+  src: url('/fonts/hanken-grotesk-500.woff2') format('woff2');
 }
 @font-face {
   font-family: 'Hanken Grotesk'; font-style: normal; font-weight: 600; font-display: swap;
-  src: url('/hero/fonts/hanken-grotesk-600.woff2') format('woff2');
+  src: url('/fonts/hanken-grotesk-600.woff2') format('woff2');
 }
 @font-face {
   font-family: 'Hanken Grotesk'; font-style: normal; font-weight: 700; font-display: swap;
-  src: url('/hero/fonts/hanken-grotesk-700.woff2') format('woff2');
-}
-@font-face {
-  font-family: 'Poppins'; font-style: normal; font-weight: 500; font-display: swap;
-  src: url('/hero/fonts/poppins-500.woff2') format('woff2');
-}
-@font-face {
-  font-family: 'Poppins'; font-style: normal; font-weight: 600; font-display: swap;
-  src: url('/hero/fonts/poppins-600.woff2') format('woff2');
+  src: url('/fonts/hanken-grotesk-700.woff2') format('woff2');
 }
 
 /* ═══ 设计系统 ═══
@@ -88,22 +78,17 @@
   --shadow-lg: 0 8px 28px rgba(0, 0, 0, 0.5);
   --shadow-xl: 0 18px 48px rgba(0, 0, 0, 0.62);
   --glow-accent: 0 0 24px rgba(91, 141, 239, 0.28);
-  /* 拉丁字形先交给自托管的 Hanken Grotesk，**中文再由后面那串中文重字接住** ——
-     它不是"拉丁专用"，浏览器本来就逐字形回退，所以中文用户看到的仍是苹方/雅黑。
-     欢迎页与聊天区共用同一个 body 字族，是"全量重塑"的一部分：两边字形不一样的话，
-     点进聊天会像换了个站。 */
+  /* 拉丁字形先交给自托管的 Hanken Grotesk，**中文再由后面那串中文字体接住** ——
+     它不是"拉丁专用"，浏览器本来就逐字形回退，所以中文用户看到的仍是苹方/雅黑。 */
   --font-body: 'Hanken Grotesk', 'Segoe UI', 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
   --font-mono: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
-  /* 展示型衬线：欢迎页的字标与行星名。Prata 只有拉丁字形，中文会掉到后面的中文字体 ——
-     所以这套字族只该用在拉丁文本上。 */
+  /* 展示型衬线：统计条里的数字（StatsBar 的 .chip b）。Prata 只有拉丁字形，
+     中文会掉到后面的中文字体 —— 所以这套字族只该用在拉丁文本上。 */
   --font-serif: 'Prata', Georgia, 'PingFang SC', 'Microsoft YaHei', serif;
-  --font-logo: 'Poppins', 'Hanken Grotesk', system-ui, sans-serif;
   --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-out: cubic-bezier(0, 0, 0.2, 1);
   --ease-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
-  /* 电影化转场的缓动：位移与缩放都很小，模糊才是主角。
-     与欢迎页入场序列里那条 --e-quint 是同一个曲线 —— 两处独立选中同一条贝塞尔，
-     说明它确实适合"大块内容从远处落定"这件事。 */
+  /* 电影化转场的缓动：位移与缩放都很小，模糊才是主角。 */
   --ease-cinema: cubic-bezier(0.22, 1, 0.36, 1);
   /* 玻璃高光：上沿一道，下沿一道，中间空 —— 见 .liquid-glass */
   --glass-edge: linear-gradient(180deg,

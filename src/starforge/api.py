@@ -69,8 +69,8 @@ class _CachedStatic(StaticFiles):
     两处的 max-age 不同，理由是文件名会不会变：
     · /assets —— Vite 产物，文件名带内容 hash，改一次名字就变一次。
       所以 immutable 是安全的（不会把用户卡在旧版本上），给一年。
-    · /hero   —— 欢迎页素材，文件名**不带** hash（earth.mp4 就是 earth.mp4）。
-      给一年的话改了素材就永远生效不了，所以只给一天：够省掉重复往返，
+    · /fonts  —— 字体，文件名**不带** hash（hanken-grotesk-400.woff2 就是它）。
+      给一年的话换了字重就永远生效不了，所以只给一天：够省掉重复往返，
       又不至于让改动长期卡住。
     （根路径的 index.html 也不带 hash，它在 index() 里单独设了 no-store。）
     """
@@ -93,12 +93,12 @@ if (WEB_DIST / "assets").exists():
         max_age="public, max-age=31536000, immutable",
     ), name="assets")
 
-# 欢迎页的自托管素材（视频/静帧/切图/字体，见 web/scripts/prepare-hero-assets.py）。
-if (WEB_DIST / "hero").exists():
-    app.mount("/hero", _CachedStatic(
-        directory=WEB_DIST / "hero",
+# 自托管字体。main.css 的 @font-face 指向 /fonts/*，文件名不带 hash。
+if (WEB_DIST / "fonts").exists():
+    app.mount("/fonts", _CachedStatic(
+        directory=WEB_DIST / "fonts",
         max_age="public, max-age=86400",
-    ), name="hero")
+    ), name="fonts")
 
 
 @app.get("/favicon.svg", include_in_schema=False)

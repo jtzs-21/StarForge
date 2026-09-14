@@ -12,6 +12,7 @@ from langchain_deepseek import ChatDeepSeek
 from starforge.config import settings
 from starforge.middleware.logger import make_model_log, tool_monitor, usage_log
 from starforge.middleware.safety import safety_middleware
+from starforge.tools.calendar_tools import get_date_info
 from starforge.tools.memory_tools import memory_save, memory_search
 from starforge.tools.nasa_tools import nasa_apod, nasa_neo
 from starforge.tools.observe_tools import observe_sky
@@ -80,7 +81,7 @@ def _build_middleware(enable_search: bool, route: str):
 def build_researcher(enable_search: bool = True):
     """构建研究员 agent。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
-    tools = [search_web, fetch_web_page] if enable_search else []
+    tools = [search_web, fetch_web_page, get_date_info] if enable_search else []
     search_note = _RESEARCH_SEARCH_NOTE if enable_search else (
         "长期记忆已充分覆盖该主题，直接基于长期记忆组织回答，不要联网搜索；"
         "来源一律标注'长期记忆'或省略。禁止编造任何具体来源"
@@ -128,7 +129,7 @@ def build_observer():
     model = _build_llm()
     return create_agent(
         model=model,
-        tools=[observe_sky],
+        tools=[observe_sky, get_date_info],
         middleware=[safety_middleware, tool_monitor, make_model_log("observe")],
         system_prompt=(
             "你是 StarForge 观星规划专家。用户会问观测问题（如'今晚看木星'），"
@@ -148,14 +149,15 @@ def build_data_researcher():
     model = _build_llm()
     return create_agent(
         model=model,
-        tools=[nasa_apod, nasa_neo, search_web],
+        tools=[nasa_apod, nasa_neo, search_web, get_date_info],
         middleware=_build_middleware(True, "data"),
         system_prompt=(
             "你是 StarForge 航天数据研究员专家，负责为用户提供权威、准确的航天数据。\n\n"
             "## 你的工具与使用时机：\n"
             "- nasa_apod：用户想看 NASA 每日天文图片（APOD），或问'今天的太空图'时调用\n"
             "- nasa_neo：用户问小行星/近地天体/潜在危险天体时调用，返回名称、直径、危险度\n"
-            "- search_web：用户的问题 NASA 工具覆盖不到时（背景/历史/最新动态），用它补充搜索\n\n"
+            "- search_web：用户的问题 NASA 工具覆盖不到时（背景/历史/最新动态），用它补充搜索\n"
+            "- get_date_info：用户问今天的日期/农历/节气/值日星宿时调用\n\n"
             "## 输出规则：\n"
             "1. 优先用 NASA 工具返回的**原始结构化数据**，数据比措辞重要\n"
             "2. 数据用清晰列表或 Markdown 表格呈现，关键数字不省略\n"
@@ -223,7 +225,7 @@ def build_memory_updater():
 def build_science_teacher(enable_search: bool = True):
     """构建科普讲师。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
-    tools = [search_web, fetch_web_page] if enable_search else []
+    tools = [search_web, fetch_web_page, get_date_info] if enable_search else []
     flow = _TEACH_SEARCH_FLOW if enable_search else (
         "0. 长期记忆已充分覆盖这个概念，直接基于记忆讲故事，不要联网搜索。\n"
         "不要编造来源；来源一律标注'长期记忆'或省略，禁止虚构具体机构/文献/媒体。\n"
@@ -251,7 +253,7 @@ def build_science_teacher(enable_search: bool = True):
 def build_celebrity(enable_search: bool = True):
     """构建名人传记 agent。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
     model = _build_llm()
-    tools = [search_web, fetch_web_page] if enable_search else []
+    tools = [search_web, fetch_web_page, get_date_info] if enable_search else []
     flow = _CELEB_SEARCH_FLOW if enable_search else (
         "0. 长期记忆已充分覆盖这位人物，直接基于记忆介绍，不要联网搜索。\n"
         "来源一律标注'长期记忆'或省略，禁止编造任何具体来源"
@@ -263,6 +265,7 @@ def build_celebrity(enable_search: bool = True):
         middleware=_build_middleware(enable_search, "person"),
         system_prompt=(
             "你是 StarForge 天文人物传记专家，介绍天文学家、宇航员、科学家。\n\n"
+            "输出的内容要详细"
             "## 工作流程：\n"
             + flow
             + "2. 输出一份结构清晰的传记介绍\n\n"

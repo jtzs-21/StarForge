@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     embedding_model: str = ""
     milvus_uri: str = "http://localhost:19530"
     nasa_api_key: str = ""
+    # 接口盒子（apihz.cn）万年历：取当日农历/节气/值日星宿。两个都要填才启用，
+    # 在它后台菜单「个人资料」里取。留空时 get_date_info 工具返回失败哨兵，不抛。
+    apihz_id: str = ""
+    apihz_key: str = ""
     redis_url: str = "redis://localhost:6379"
     # LLM-as-judge（测评回答质量用，独立于被测 agent 的 DeepSeek，避免自测偏好）
     # 用 MiMo-v2.5：支持关闭思考（thinking.type=disabled）+ response_format=json_object，

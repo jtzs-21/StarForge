@@ -1,13 +1,8 @@
 """mem0 依赖面守卫（全部离线，不连 Milvus / 不调 LLM）。
 
-**为什么单独一个文件**：2026-09-12 把记忆的写入与检索换回 mem0 之后，
-我们对它有一批**静默失效**的假设 —— 它们不满足时不会抛异常，只会让行为悄悄变坏：
-
-- 参数名猜错 → 关键字落进 `**kwargs` 被吞掉（`limit=` 就是这样死的）；
-- 补丁打错对象 → 中文被英文词形还原截断，界面看到半句话；
-- 读的字段名变了 → 记忆"消失"，但日志一片安静。
-
-这些都得靠断言守住。mem0 升级后**先跑这个文件**，它红了再去看别处。
+我们对 mem0 有一批**静默失效**的假设 —— 不满足时不抛异常，只让行为悄悄变坏：
+参数名猜错会被 `**kwargs` 吞掉（`limit=` 就是这样死的）、补丁打错对象会把中文
+截断、读的字段名变了会让记忆"消失"而日志一片安静。mem0 升级后**先跑这个文件**。
 """
 import inspect
 import sys
@@ -26,16 +21,13 @@ import starforge.memory  # noqa: E402,F401  —— 导入它才会打上下面�
 def test_lemmatizer_patch_is_in_effect():
     """mem0 的 `lemmatize_for_bm25` 必须是恒等函数，否则中文会被截断。
 
-    它把结果写进 `text_lemmatized`，而写入时用 `text_lemmatized or data` 填
-    `text` 字段（`milvus.py:141`）—— 非空残片会**覆盖**正确正文，而 `text`
-    正是 BM25 的索引字段与列表接口给界面看的字段。
+    它把结果写进 `text_lemmatized`，写入时用 `text_lemmatized or data` 填 `text`
+    （`milvus.py:141`）—— 非空残片会**覆盖**正确正文，而 `text` 正是 BM25 的索引
+    字段与界面看到的字段。截断点是第一个 ASCII 边界（spaCy 英文模型），实测
+    '…适应黑暗约 20 分钟' 会变成 '…适应黑暗约 20'。
 
-    实测的截断（spaCy 英文模型只保留到第一个 ASCII 边界）：
-      '观测木星前需让眼睛适应黑暗约 20 分钟，要用也请用红光手电'
-        → '观测木星前需让眼睛适应黑暗约 20'
-
-    **纯中文样本会返回空串（被 `or` 兜回原文，安全）**，所以只抽样纯中文会
-    得出"没问题"的错结论 —— 这条测试刻意用**含数字**的样本。
+    **纯中文样本返回空串（被 `or` 兜回原文，安全）** —— 只抽纯中文会得出"没问题"
+    的错结论，所以样本刻意**含数字**。
     """
     sample = "观测木星前需让眼睛适应黑暗约 20 分钟，要用也请用红光手电"
     assert mem0_main.lemmatize_for_bm25(sample) == sample, \
@@ -58,8 +50,7 @@ def test_search_accepts_top_k_not_limit():
     """`search()` 的条数参数叫 `top_k`。
 
     传 `limit=` 不会报错 —— 它会落进 `**kwargs` 被吞掉，"超量召回"那行
-    代码从未生效过，而且没有任何征兆。这个坑 2026-08-21 踩过一次，
-    2026-09-11 剥离 mem0 后消失，2026-09-12 换回来又活了。
+    代码从未生效过，而且没有任何征兆。
     """
     params = inspect.signature(Memory.search).parameters
     assert "top_k" in params, f"search 的条数参数改名了: {list(params)}"
@@ -91,16 +82,12 @@ def test_add_accepts_prompt_and_infer():
 def test_get_memory_ensures_collection_before_constructing(monkeypatch):
     """`_get_memory()` 必须**先建表**、再构造 mem0。
 
-    为什么顺序要紧：mem0 的 `create_col` 建 `text` 字段时只给
-    `enable_analyzer=True`、**不给 `analyzer_params`**
-    （`mem0/vector_stores/milvus.py:97`）→ 中文不切词 → BM25 恒为 0。
-    而且 `analyzer_params` 建完之后**不允许修改**（`alter_collection_field`
-    明确拒绝），只能 drop 整个集合重建 —— 所以必须一次建对。
+    mem0 的 `create_col` 建 `text` 字段时只给 `enable_analyzer=True`、**不给
+    `analyzer_params`**（`mem0/vector_stores/milvus.py:97`）→ 中文不切词 → BM25
+    恒为 0；而 `analyzer_params` 建完**不允许修改**，只能 drop 整个集合重建。
 
-    **这个 bug 只在空 Milvus（全新部署）上出现**：已有集合的部署、
-    冒烟、40 题测评全都测不出来 —— mem0 看到集合已存在会直接复用。
-    2026-09-12 真的漏过一次（删 `_ensure_collection` 时把它唯一的调用方
-    一起删了），这条测试就是那次留下的。
+    **只在空 Milvus（全新部署）上出现**：已有集合的部署、冒烟、40 题测评都测不出来
+    —— mem0 看到集合已存在会直接复用。
     """
     import starforge.memory as M
 
@@ -129,13 +116,11 @@ def test_get_memory_ensures_collection_before_constructing(monkeypatch):
 def test_mem0_embedding_routed_through_our_cache():
     """mem0 的 embedding 必须走 `cache._embed`（同一份 lru_cache）。
 
-    为什么值得一条测试：mem0 自带的 client **完全没有缓存**，实测同一句话连嵌 5 次是
-    3.078 / 1.359 / 0.620 / 0.606 / 0.808 秒 —— 每次都真的走网络，而 DashScope 的
-    延迟方差很大（0.6~5.5s）。而一轮 `load_memory` 里**同一句提问要被嵌两次**
-    （`qa_get` 一次、`search_research` 内部一次）。
+    mem0 自带的 client **完全没有缓存**，同一句话连嵌 5 次就是 5 次网络往返
+    （DashScope 延迟 0.6~5.5s），而一轮 `load_memory` 里同一句提问要被嵌两次
+    （`qa_get` 一次、`search_research` 内部一次）。接上缓存后用户侧首字 8s → 2s。
 
-    实测收益：`load_memory` 6~7.5s → 1.3~1.7s，用户侧**首字 8s → 2s**。
-    这个补丁一旦失效（mem0 换了 embedding 模型类的结构），表现是"问候又变慢"，
+    补丁失效（mem0 换了 embedding 模型类的结构）的表现只是"问候又变慢"，
     **不会报错** —— 所以要有测试钉住。
     """
     import starforge.memory as M
@@ -154,13 +139,10 @@ def test_mem0_embedding_routed_through_our_cache():
 def test_reset_memory_clears_ensured_cache(monkeypatch):
     """`reset_memory()` 必须清掉 `_ensured`，否则沙箱会静默测错配置。
 
-    `_ensured` 记的是"这个集合名已经建过了"。沙箱退出时会 **drop 掉自己的集合**，
-    但名字还留在 `_ensured` 里 —— 同一个名字再次进沙箱时，`_ensure_collection`
-    会以为建过了而**跳过**，于是 mem0 懒建一个**不带中文 analyzer** 的表，
-    那一轮测评就测的是错的配置，而且不会有任何报错。
-
-    沙箱名通常带时间戳（`memq_{timestamp}`），但测试与调试里用的是固定名
-    （如 `memq_test_scope`），所以这条不是理论风险。
+    `_ensured` 记的是"这个集合名已经建过了"。沙箱退出时会 drop 掉自己的集合，但名字
+    还留在 `_ensured` 里 —— 同名再次进沙箱时 `_ensure_collection` 会以为建过了而
+    **跳过**，mem0 于是懒建一个**不带中文 analyzer** 的表，那一轮测评测的是错的配置，
+    且不报任何错。测试与调试用的沙箱名是固定的，所以这不是理论风险。
     """
     import starforge.memory as M
 
@@ -176,11 +158,8 @@ def test_reset_memory_clears_ensured_cache(monkeypatch):
 def test_search_returns_data_under_memory_key():
     """结果正文的键是 `memory`，来自 payload 的 `data`。
 
-    顺带解释一件容易踩的事：**`data` 为空时 mem0 会直接跳过那条候选**
-    （`main.py:1702` 的 `if not payload.get("data"): continue`）。
-    我们 196 条历史记忆原本没有 `data` 键，2026-09-12 用
-    `backfill_memory_metadata.py` 回填过 —— 将来若有写入路径绕过 mem0，
-    记得同步补 `data`，否则那些记忆对 mem0 **完全隐形且不报错**。
+    **`data` 为空时 mem0 会直接跳过那条候选**（`main.py:1702`）。将来若有写入路径
+    绕过 mem0，记得同步补 `data`，否则那些记忆对 mem0 **完全隐形且不报错**。
     """
     src = inspect.getsource(Memory._search_vector_store)
     assert 'payload.get("data")' in src or "payload['data']" in src, \

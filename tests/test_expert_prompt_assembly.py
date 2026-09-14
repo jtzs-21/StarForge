@@ -1,29 +1,13 @@
 """专家节点的**系统提示词拼装**（离线，不调模型、不触网）。
 
-**为什么值得单独测**：这类 bug 不会让任何东西报错 —— 提示词里少了几段，
-模型只会表现得"笨一点"，所有断言都照样通过。这次真踩到了：
+这类 bug 不报任何错 —— 提示词里少了几段，模型只会表现得"笨一点"，所有断言照样通过。
+陷阱是多行字符串拼接里混进了条件表达式，Python 把它解析成
+`A if 条件 else (后面整串相邻字符串字面量)`，**else 分支吞掉了它后面所有的拼接** ——
+profile 非空时（有画像的用户，即绝大多数真实用户）系统提示词只剩一行画像：长期记忆、
+"必须联网"的指令、**对话历史**、重规划说明全部静默丢失。状态里 route 与历史都在，
+只是**没喂给模型**。
 
-`researcher_node` 原先写成
-
-    ("以下是与用户相关的画像（L3），回答时结合：\\n" + profile_text + "\\n")
-    if profile_text else ""
-    "以下是长期记忆中的研究结论（历史背景）：\\n"
-    f"{memory_text}\\n"
-    ...
-    "另外参考之前的研究对话：\\n" + history
-
-Python 把它解析成 `A if 条件 else (后面整串相邻字符串字面量)` ——
-**else 分支吞掉了它后面所有的拼接**。于是 profile 非空时（有画像的用户，
-也就是绝大多数真实用户）系统提示词只剩一行画像：长期记忆、"必须联网"的指令、
-**对话历史**、重规划说明全部静默丢失。
-
-现场症状：用户看完一屏天文图后追问"补充一下"，研究员只拿到这四个字，
-于是回"我这边没有看到你想补充的上文内容"。
-排查方式是读 Redis 里的 checkpoint —— 那一轮 `route=research`、`conversation`
-里两条历史都在，说明不是状态丢失，而是**没喂给模型**。
-
-所以这里钉的是"**该在的段落必须在**"，用 monkeypatch 截获提示词原文来断言，
-而不是去查代码长什么样。措辞不作为断言对象，只查关键片段在不在。
+所以这里用 monkeypatch 截获提示词原文来钉"**该在的段落必须在**"，只查关键片段、不查措辞。
 """
 import sys
 from pathlib import Path
@@ -65,11 +49,8 @@ def _run(monkeypatch, *, conversation, profiles, summary="", request="补充一�
 
 
 def test_history_survives_a_non_empty_profile(monkeypatch):
-    """**这条就是本次那个 bug 的回归闸。**
-
-    profile 非空是**常态**（用户有画像），而原写法恰好在这种情况下丢掉全部历史。
-    所以断言必须同时覆盖"有画像"和"没画像"两种 —— 只测没画像的那种，
-    这个 bug 会安然无恙地躲过去。
+    """profile 非空是**常态**（用户有画像），也正是全部历史被丢掉的那种情况。断言必须
+    同时覆盖"有画像"和"没画像"两种 —— 只测没画像的那种，这个 bug 会安然躲过去。
     """
     for profiles in (PROFILE, []):
         content, _ = _run(monkeypatch, conversation=CONV, profiles=profiles)
@@ -79,10 +60,8 @@ def test_history_survives_a_non_empty_profile(monkeypatch):
 
 
 def test_memory_and_search_instruction_survive_a_non_empty_profile(monkeypatch):
-    """同样会被 else 分支吞掉的还有记忆与"必须联网"那条指令。
-
-    少了那条指令，模型会自己权衡要不要搜 —— 而研究类回答没有来源是硬伤
-    （证据门控正是为这件事存在的）。
+    """同样会被 else 分支吞掉的还有记忆与"必须联网"那条指令 —— 少了它模型会自己权衡
+    要不要搜，而研究类回答没有来源是硬伤。
     """
     content, _ = _run(monkeypatch, conversation=CONV, profiles=PROFILE,
                       memory_text="木星大红斑是反气旋风暴")
@@ -90,23 +69,18 @@ def test_memory_and_search_instruction_survive_a_non_empty_profile(monkeypatch):
     assert "必须用搜索工具" in content, "「必须联网」的指令被丢掉了"
 
 
-def test_profile_is_included_when_present(monkeypatch):
-    """有画像时要带上 —— 别为了修 bug 把这一段整个删掉。"""
+def test_profile_block_appears_only_when_present(monkeypatch):
+    """有画像要带上（别为了修另一个 bug 把这一段整个删掉）；没画像不留空的"画像："表头。"""
     content, _ = _run(monkeypatch, conversation=CONV, profiles=PROFILE)
     assert "天文爱好者" in content
 
-
-def test_no_profile_leaves_no_empty_header(monkeypatch):
-    """没画像时不该留一个空的"画像："表头。"""
-    content, _ = _run(monkeypatch, conversation=CONV, profiles=[])
-    assert "用户相关的画像" not in content
+    blank, _ = _run(monkeypatch, conversation=CONV, profiles=[])
+    assert "用户相关的画像" not in blank, "没画像时留了空的画像表头"
 
 
 def test_summary_is_included(monkeypatch):
-    """对话被压缩成摘要之后，摘要也必须在提示词里。
-
-    原先这里拼的是裸 `conversation`，会漏掉 `state.summary` ——
-    另外四个专家节点都走 `_history_text`（它带摘要），只有研究员这一个漏了。
+    """对话被压缩成摘要之后，摘要也必须在提示词里 —— 拼裸 `conversation` 会漏掉
+    `state.summary`；另外四个专家节点都走 `_history_text`。
     """
     content, _ = _run(monkeypatch, conversation=CONV, profiles=PROFILE,
                       summary="用户在追踪木星大红斑的观测历史")

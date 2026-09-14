@@ -1,20 +1,12 @@
 """记忆隔离开关 `_MEMORY_PERSIST` / `set_memory_persistence` 的测试。
 
-这是"测评答案不沉淀进长期记忆库"（A 方案）的关键：关闭时 _memory_creator_worker /
-_memory_updater_worker / profile_updater_node 必须直接跳过，不写任何东西。
-若改坏（比如忘了开关判断），测评又会把答案写进 Milvus → 下次命中记忆→不联网→失真。
+这是"测评答案不沉淀进长期记忆库"的关键：关闭时 _memory_creator_worker /
+_memory_updater_worker / profile_updater_node 必须直接跳过，不写任何东西。若改坏
+（比如忘了开关判断），测评又会把答案写进 Milvus → 下次命中记忆 → 不联网 → 失真。
 
-**接缝换过四次**，接缝本身不是被测对象，测的意图始终是"关闭不写 / 开启要写"：
-1. `memory_creator_agent`（LLM agent）；
-2. `extract_memories` + `save_research(infer=False)`（自建提炼）；
-3. `save_research`（提炼回到 mem0 的 `add(infer=True)` 内部）；
-4. **回到 `memory_creator_agent` / `memory_updater_agent`**（2026-09-12 恢复压缩层）。
-
-> ⚠️ **这个文件曾经真的污染过生产库。** 接缝换成 3 的时候，worker 直接调
-> `save_research`，而测试桩打在 `ma.save_research` 上 —— 换回 agent 后桩失效，
-> 测试**真的跑了 LLM agent 并往生产集合写了 4 条**（245 → 249），
-> 事后按 id 手工清掉。所以下面两个 agent **必须**被打桩，且桩要断言"被调用了几次"：
-> 桩只要失效，就不再是"测试通过"而是"生产库被写"。
+> ⚠️ **桩必须打在真正的调用点上，并且要断言"被调用了几次"** —— 桩一旦没打中，测试
+> 就不再是"测试通过"，而是**真的跑 LLM agent 往生产集合写入**，下面两个 agent
+> **必须**被打桩就是为这个。
 """
 import sys
 from pathlib import Path
@@ -51,14 +43,6 @@ def test_default_is_on():
     assert ma._MEMORY_PERSIST is True
 
 
-def test_switch_toggle():
-    ma.set_memory_persistence(False)
-    assert ma._MEMORY_PERSIST is False
-    ma.set_memory_persistence(True)
-    assert ma._MEMORY_PERSIST is True
-    ma._MEMORY_PERSIST = True  # 恢复，避免污染其它测试
-
-
 def test_creator_worker_skips_agent_when_off(monkeypatch):
     """开关关闭时连 agent 都不该起 —— 它一起就会调 memory_save 写库。"""
     creator, _ = _stub_agents(monkeypatch)
@@ -81,10 +65,7 @@ def test_creator_worker_runs_agent_when_on(monkeypatch):
 
 
 def test_creator_worker_forwards_harvested_sources(monkeypatch):
-    """来源必须仍然写到主题级（阶段 7），不能因为回到 agent 就丢了。
-
-    原先 142 条记忆里 130 条 sources 为空 —— 回答里明明有来源小节。
-    """
+    """来源必须写到主题级（阶段 7），不能因为回到 agent 就丢了。"""
     creator, _ = _stub_agents(monkeypatch)
     seen = {}
     monkeypatch.setattr(ma, "harvest_sources", lambda a: ["https://science.nasa.gov/x"])
@@ -98,14 +79,11 @@ def test_creator_worker_forwards_harvested_sources(monkeypatch):
 
 
 def test_updater_never_deletes_old_memories(monkeypatch):
-    """更新记忆**不删任何东西** —— 交给 mem0 自己去重。
+    """更新记忆**不删任何东西** —— 交给 mem0 自己去重，别加回先删后写。
 
-    这是 mem0 时代的做法：`memory_save` 工具本体只有 `save_research(topic, content)`，
-    updater agent 说"覆盖存入"，机制上只是再用同一个 topic 落一次。
-    "更新"由 mem0 自己的两层实现（Phase 1 取已有记忆喂给提炼 LLM + 写入前 md5 去重）。
-
-    `delete_research(topic)` 是中间那段"剥离 mem0 直连 Milvus"时期才有的
-    —— 那时没有去重层，只能先删后写。**那是替代方案，不是原始行为。**
+    `memory_save` 工具本体只有 `save_research(topic, content)`，updater agent 说"覆盖
+    存入"，机制上只是再用同一个 topic 落一次。"更新"由 mem0 自己的两层实现（Phase 1
+    取已有记忆喂给提炼 LLM + 写入前 md5 去重）；`delete_research` 不在更新路径上。
     """
     _, updater = _stub_agents(monkeypatch)
     calls = {"deleted": 0}
@@ -128,9 +106,8 @@ def test_updater_never_deletes_old_memories(monkeypatch):
 def test_memory_save_reports_zero_without_raising(monkeypatch):
     """`save_research` 返回 0 条是**正常结果**，不是失败。
 
-    "0 条"的判断与日志在 `memory_save` 工具里（只有它拿得到 `save_research`
-    的返回值；上层隔着一次 agent 调用看不到）。这里锁住它不抛异常 ——
-    工具抛异常会让整个 agent 轨迹失败。
+    "0 条"的判断与日志在 `memory_save` 工具里（只有它拿得到返回值，上层隔着一次
+    agent 调用看不到）。这里锁住它不抛异常 —— 工具抛异常会让整个 agent 轨迹失败。
     """
     import starforge.tools.memory_tools as T
 

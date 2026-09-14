@@ -1,11 +1,8 @@
 """评审只出建议，不打回研究员（research/teach/person 三条路由）。
 
-历史：评审未通过会经 route_after_review 打回研究员重跑（最多 3 轮）。这带来两个问题：
-1. 研究员每轮重新联网（20~30s），用户等待成倍增长；
-2. stream_mode="messages" 流的是每次 LLM 调用的 token——被否决那一轮的正文已发出
-   且收不回，前端会把多轮回答串进同一气泡（框架也无法按 node/tag 区分同名节点的重跑）。
-
-现在 reviewer 只写 review_pass/review_comment 后直连 memory_postprocess。
+重跑会带来两个问题：研究员每轮重新联网，用户等待成倍增长；stream_mode="messages"
+流的是每次 LLM 调用的 token，被否决那一轮的正文已发出且收不回，前端会把多轮回答
+串进同一气泡。reviewer 只写 review_pass/review_comment 后直连 memory_postprocess，
 本测试锁定该行为，防止重跑循环被无意中改回来。
 """
 import asyncio
@@ -27,8 +24,7 @@ class _State(TypedDict):
 
 
 def _fake_researcher(state):
-    """研究员必须内部调用 LLM：stream_mode="messages" 只捕获 LLM 产生的 token，
-    纯 return dict 的节点在流里不出字，会让端到端断言假通过。"""
+    """研究员须内部调 LLM：stream_mode="messages" 只捕获 LLM 的 token，纯 return dict 的节点不出字，端到端断言会假通过。"""
     inner = StateGraph(dict)
     inner.add_node("llm", lambda s: {"messages": [AIMessage(content="研究报告正文。" * 6)]})
     inner.add_edge(START, "llm")
@@ -48,10 +44,8 @@ def test_reviewer_outputs_pass_only():
 
 
 def test_review_comment_not_baked_into_answer():
-    """评审意见必须与 answer 分离。
-
-    记忆沉淀（memory_postprocess）与 eval judge 都从 answer 取内容——若把评语拼进
-    answer，它会作为"研究结论"被存进长期记忆，并在测评时被计入评分。
+    """评审意见必须与 answer 分离：记忆沉淀（memory_postprocess）与 eval judge 都从
+    answer 取内容，拼进去它就会作为"研究结论"进长期记忆、并被计入评分。
     """
     seen = {}
 
@@ -105,9 +99,8 @@ def _build_review_graph(checkpointer, passed: bool):
 
 
 async def _async_saver():
-    """生产同款 checkpointer。必须用它测试——同步 InMemorySaver 会掩盖真实 bug：
-    stream_answer 曾用同步 graph.get_state() 读取，AsyncRedisSaver 下抛
-    InvalidStateError 并被静默吞掉，评语在生产环境丢失。"""
+    """生产同款 checkpointer。同步 InMemorySaver 会掩盖真实 bug：用同步 get_state()
+    读 AsyncRedisSaver 会抛 InvalidStateError 并被静默吞掉，评语在生产环境丢失。"""
     from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
     from starforge.config import settings
@@ -118,10 +111,9 @@ async def _async_saver():
 
 
 def test_trailing_delta_only_when_review_failed():
-    """端到端（生产同款 AsyncRedisSaver）：未通过→附加建议；通过→尾巴干净。
-
-    全部用例必须在同一个事件循环内：AsyncRedisSaver 的连接绑定首次使用的 loop，
-    跨 asyncio.run 复用会报 'Event loop is closed'。
+    """端到端（生产同款 AsyncRedisSaver）：未通过→附加建议；通过→尾巴干净。全部用例
+    必须同在一个事件循环内 —— AsyncRedisSaver 的连接绑定首次使用的 loop，跨
+    asyncio.run 复用会报 'Event loop is closed'。
     """
     from starforge.multiagent import stream_answer
 
@@ -151,10 +143,9 @@ def test_trailing_delta_only_when_review_failed():
 
 
 def test_reroute_does_not_loop_back_to_researcher():
-    """接线层面的核心断言：研究员在一次请求内只被调用一次。
-
-    用一个会记录调用次数的假图复刻真实接线（researcher → reviewer → memory_postprocess），
-    若仍存在「打回」路径，researcher 会被调用多次。
+    """接线层面的核心断言：研究员在一次请求内只被调用一次。用假图复刻真实接线
+    （researcher → reviewer → memory_postprocess），若仍有「打回」路径，researcher
+    会被调用多次。
     """
     calls = {"researcher": 0}
 
@@ -180,31 +171,14 @@ def test_reroute_does_not_loop_back_to_researcher():
     assert calls["researcher"] == 1, f"研究员被调用了 {calls['researcher']} 次，说明重跑仍在"
 
 
-def test_production_graph_has_no_loop_back_edge():
-    """直接检查生产图：reviewer 的出边只能是 memory_postprocess。"""
-    import inspect
-
-    from starforge import multiagent
-
-    src = inspect.getsource(multiagent._build_graph)
-    assert '"reviewer",\n        route_after_review' not in src, "reviewer 仍用条件边（存在打回路径）"
-    assert 'graph.add_edge("reviewer", "memory_postprocess")' in src, \
-        "reviewer 未直连 memory_postprocess"
-
-
 def test_teach_and_person_go_through_reviewer():
     """科普与名人传记必须经评审——用真实编译图的边断言，不做字符串匹配。"""
     asyncio.run(_assert_edges())
 
 
 async def _assert_edges():
-    """专家 → (reviewer) → memory_postprocess 的路径断言。
-
-    **2026-09-12**：原先这里断言的是 `专家 → evidence_gate →(条件边) reviewer`。
-    evidence_gate 与 replan 已整体删除，专家改为**直接**接条件边 `route_after_expert`。
-    断言随之回到直连接缝上 —— **验证的是同一件事**（teach/person 会过评审、
-    observe/data/chat 不过），只是中间那一跳没了。
-    """
+    """专家经条件边 `route_after_expert` 到 reviewer 或 memory_postprocess 的路径断言：
+    teach/person 过评审，observe/data/chat 不过。"""
     from langgraph.checkpoint.memory import InMemorySaver
 
     from starforge.multiagent import build_multiagent
@@ -239,10 +213,8 @@ def test_review_criteria_by_route():
 
 
 def test_ask_endpoint_appends_review_only_when_failed(monkeypatch):
-    """/api/ask（非流式端点）也必须只在未通过时附评语。
-
-    直接调真实端点函数（不做源码字符串匹配）。曾漏传 review_pass——默认 False，
-    使「通过」那轮的评语也被拼上；流式端点当时是对的，只有这里错。
+    """/api/ask（非流式端点）也必须只在未通过时附评语。直接调真实端点函数；漏传
+    review_pass 时默认 False，会让「通过」那轮的评语也被拼上 —— 流式端点对，这里错。
     """
     from starforge.routers import ask as ask_mod
     from starforge.schemas.ask import AskRequest

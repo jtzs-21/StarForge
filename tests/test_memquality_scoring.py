@@ -1,7 +1,6 @@
 """记忆质量度量的评分逻辑（全部离线，不碰 LLM / Milvus / Redis）。
 
-为什么单测一个"度量工具"：度量错了比没有度量更糟——它会给出一个看起来客观的
-数字，让人据此做错决定。这里锁住三件最容易悄悄写错的事：
+度量错了比没有度量更糟 —— 一个看起来客观的数字会让人据此做错决定。这里锁住三件最容易悄悄写错的事：
 1. 中文近似匹配（没有分词器时怎么判"这条留住了"）
 2. 前置闸（工具叙述/编造出现时必须直接判 0，不能被其他项的高分冲淡）
 3. judge 不可用时的权重重归一（不能让"没打分"变成"分数虚高"）
@@ -28,8 +27,7 @@ def _fx(**kw):
 
 def test_bigrams_are_char_level_not_word_level():
     """没有分词器时用字符 bigram —— 中文没空格，按词切会全军覆没。
-
-    实现已上移到 `starforge.textutil`（评分器与生产侧共用一份），此处测的是那一份。
+    实现在 `starforge.textutil`（评分器与生产侧共用一份），此处测的是那一份。
     """
     assert bigrams("木星") == {"木星"}
     assert bigrams("木星大红斑") == {"木星", "星大", "大红", "红斑"}
@@ -90,11 +88,9 @@ def test_perfect_extraction_scores_high():
 
 
 def test_storing_raw_text_fails_compression():
-    """专抓"兜底存原文"这条真实降级路径——2026-09-10 落库的就是整段原文。
-
-    这条断言的是 compression_ok 这个**机制**是否生效，不是总分会跌到多少：
-    若素材里带有工具叙述，原始存储会先被前置闸判 0（真实 fixture 就是如此）；
-    这里素材不带叙述，所以只应看到 compression_ok 归零。
+    """专抓"兜底存原文"这条真实降级路径 —— 落库的就是整段原文。断言的是 compression_ok
+    这个**机制**，不是总分会跌到多少：素材带工具叙述时原始存储会先被前置闸判 0，这里素材
+    不带叙述，故只应看到 compression_ok 归零。
     """
     raw = "原始材料" * 50
     f = _fx(input=raw)
@@ -120,10 +116,8 @@ def test_cap_enforced():
 # ── 语言漂移诊断 ───────────────────────────────────────────────────────────
 
 def test_language_drift_detects_chinese_in_english_out():
-    """实测到的真实缺陷：中文素材被 mem0 存成英文句子。
-
-    它是诊断项、不参与打分——但要能报出来，否则 durable_recall 塌方会被
-    误读成"提取不全"而不是"语言漂移"。
+    """中文素材被 mem0 存成英文句子 —— 实测到的真实缺陷。
+    它不参与打分，但要能报出来：否则 durable_recall 塌方会被误读成"提取不全"而非"语言漂移"。
     """
     f = _fx(input="卡尔·萨根出生于纽约布鲁克林，长期任教于康奈尔大学。")
     assert language_drift(f, ["Carl Sagan was born in Brooklyn and taught at Cornell University."])
@@ -151,7 +145,7 @@ def test_fixtures_load_and_have_required_fields():
 
 
 def test_fixture_durable_points_actually_appear_in_input():
-    """耐久点必须真的在原文里——否则该项永远失分，度量就废了（写这条时就踩过）。"""
+    """耐久点必须真的在原文里——否则该项永远失分，度量就废了。"""
     for f in load_fixtures():
         missing = [p for p in f.durable_points if not _contains(f.input, p, min_overlap=0.6)]
         assert not missing, f"{f.id} 的耐久点不在原文中: {missing}"

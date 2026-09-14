@@ -1,45 +1,35 @@
 """safety 中间件的 URL 安全检查：协议白名单 + SSRF（内网/本机）防护。
 
-StarForge 靠它拦 fetch_web_page 的违规 URL。必须锁住，防止未来改白名单/内网判断时
-把危险 URL 放进来（SSRF 风险）。
+StarForge 靠它拦 fetch_web_page 的违规 URL —— 白名单或内网判断一旦改松，危险 URL
+就进来了（SSRF 风险）。
 """
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from starforge.middleware.safety import _check_url, _is_internal_host
+from starforge.middleware.safety import _check_url, _is_internal_host  # noqa: E402
 
 
-def test_public_http_ok():
-    assert _check_url("https://www.nasa.gov/news") is None
-    assert _check_url("http://example.com/a") is None
+# 协议白名单：只放行 http/https，其余（含无 scheme）一律拦下。
+# 合成一条而不是拆成四条 —— 走的都是 `_check_url` 这一条路径，只是字面量不同。
+# 也**不用 parametrize**：那会把每个字面量展开成一条独立用例，条目反而更多；
+# 循环的形式与文件里原有写法一致，且失败信息里带着违规的 URL。
+def test_url_scheme_whitelist():
+    for url in ("https://www.nasa.gov/news", "http://example.com/a"):
+        assert _check_url(url) is None, f"{url} 应放行"
+    for url in ("file://x", "ftp://x", "javascript://x", "data://x", "gopher://x",
+                "dict://x", "ws://example.com", "mailto:a@b.com",
+                "example.com/news"):                      # 最后一条：无 scheme
+        assert _check_url(url) is not None, f"{url} 应被拦"
 
 
-def test_blocked_protocol():
-    for scheme in ("file", "ftp", "javascript", "data", "gopher", "dict"):
-        assert _check_url(f"{scheme}://x") is not None, f"{scheme} 应被拦"
-
-
-def test_not_allowlisted_protocol():
-    assert _check_url("ws://example.com") is not None
-    assert _check_url("mailto:a@b.com") is not None
-
-
-def test_no_scheme():
-    assert _check_url("example.com/news") is not None
-
-
-def test_ssrf_localhost_and_ip():
-    for host in ("localhost", "127.0.0.1", "0.0.0.0", "::1", "10.0.0.5", "192.168.1.1"):
-        url = f"http://{host}/admin"
-        assert _check_url(url) is not None, f"{host} 应被 SSRF 拦截"
-
-
-def test_ssrf_metadata_and_docker():
-    for host in ("metadata.google.internal", "host.docker.internal"):
-        assert _check_url(f"http://{host}/") is not None
-    assert _check_url("http://internal.host/x") is not None  # .internal 后缀
+# SSRF：本机 / 内网 / 云元数据地址一律拦下。
+def test_ssrf_hosts_are_blocked():
+    for host in ("localhost", "127.0.0.1", "0.0.0.0", "::1", "10.0.0.5",
+                 "192.168.1.1", "metadata.google.internal", "host.docker.internal",
+                 "internal.host"):                        # 最后一条：.internal 后缀
+        assert _check_url(f"http://{host}/admin") is not None, f"{host} 应被 SSRF 拦截"
 
 
 def test_internal_host_helper():
@@ -48,12 +38,7 @@ def test_internal_host_helper():
     assert _is_internal_host("not-an-ip") is False
 
 
-# ── 被拦下的调用不带 name ──────────────────────────────────────────────────
-# **2026-09-12**：这条原先记的是"证据门控只认有 name 的 ToolMessage，被拦的调用
-# 若带上 name 就会被算作证据"。证据门控已删除，那条端到端断言（
-# `test_blocked_message_is_not_counted_as_evidence`）随之删掉。
-# 但"拦截消息不带 name"仍然要守 —— 它是"这条消息不代表工具真的跑过"的标志，
-# 换任何消费者都成立。
+# 被拦下的调用不带 name —— name 是"这条消息不代表工具真的跑过"的标志，换任何消费者都成立。
 
 def test_blocked_message_has_no_name():
     """拦截消息必须不带 name —— name 是"工具真的跑过"的唯一标志。"""

@@ -1,9 +1,8 @@
 """SSE 流式的过滤规则（全部离线，用假图喂事件，不调 LLM）。
 
-`stream_mode="messages"` 流的是 **token 级增量**（实测 1881 个块、平均 1.7 字/块）。
-所以任何"按块"做的过滤都作用在词一级上——这正是出问题的地方：
-原先 `_is_process_text` 逐块套用，会把正文中间的常用词当成过程文字删掉，
-**而且没有任何提示**（"大红斑正在缩小" → "大红斑缩小"）。
+`stream_mode="messages"` 流的是 **token 级增量**（平均 1.7 字/块），所以"按块"的过滤作用
+在词一级上：逐块套 `_is_process_text` 会删掉正文中间的常用词，**且没有任何提示**
+（"大红斑正在缩小" → "大红斑缩小"）。
 """
 import asyncio
 import sys
@@ -61,10 +60,8 @@ def _text(events):
 
 
 def test_midanswer_common_words_are_not_dropped():
-    """正文中间的 "正在"/"现在" 这类词不能被删。
-
-    这是 token 级过滤最危险的失败模式：删掉的是词，用户看到的是残缺句子，
-    却没有任何错误提示 —— 比报错难发现得多。
+    """正文中间的 "正在"/"现在" 这类词不能被删 —— token 级过滤删掉的是词，
+    用户看到的是残缺句子却没有任何错误提示，比报错难发现得多。
     """
     events = asyncio.run(_collect([
         _sub("木星"), _sub("大红斑"), _sub("正在"), _sub("缩小"), _sub("。"),
@@ -86,10 +83,8 @@ def test_leading_process_text_is_dropped():
 
 
 def test_only_first_chunk_is_filtered():
-    """过滤只作用于每条路径的第一个块。
-
-    放宽的代价：跨多个块的过程话可能漏出去（比如 "我来" + "搜索"）。
-    这是**有意选择**——漏一句过程话比删掉正文里的词轻得多。
+    """过滤只作用于每条路径的第一个块 —— 代价是跨多个块的过程话（"我来" + "搜索"）
+    可能漏出去，这是**有意选择**：漏一句过程话比删掉正文里的词轻得多。
     """
     events = asyncio.run(_collect([
         _sub("木星"),   # 第一块不是过程话 → 之后一律放行
@@ -157,14 +152,6 @@ def test_same_tool_call_status_only_once():
     assert sum(1 for ev in events if "搜索" in (ev.get("status") or "")) == 1, f"{events}"
 
 
-# ── 末尾说明 ───────────────────────────────────────────────────────────────
-# 原先这里有一组「证据不足 → notice 帧」的测试（notice 不能是 status、要排在
-# 所有 delta 之后、读不到状态时不许误报）。证据门控与 citations 已整体删除
-# （2026-09-12），流的末尾不再产出 notice，这组测试随之删掉。
-# 保留的只有评审建议那条尾巴 —— 见下方 test_review_suffix_* 与
-# tests/test_review_advisory.py。
-
-
 # ── 工具结果帧 ─────────────────────────────────────────────────────────────
 
 def _tool_event(name, content, node="researcher"):
@@ -174,8 +161,8 @@ def _tool_event(name, content, node="researcher"):
 
 
 def test_tool_result_frame_reports_success():
-    """工具跑完要报结果 —— 原先只报"正在搜"，结果被整条丢弃，
-    于是搜索失败在界面上完全不可见。"""
+    """工具跑完要报结果 —— 只报"正在搜"、把结果整条丢弃的话，
+    搜索失败在界面上完全不可见。"""
     events = asyncio.run(_collect([
         _tool_event("search_web", "- 标题一: https://a\n摘要\n- 标题二: https://b\n摘要"),
     ]))
@@ -199,8 +186,7 @@ def test_tool_result_frame_reports_failure():
 
 
 def test_tool_result_failure_does_not_leak_exception_text():
-    """失败摘要不能把异常原文塞进去 —— 可能有几百字（堆栈/URL），
-    用户只需要知道"这次没取到"。"""
+    """失败摘要不能把异常原文塞进去 —— 可能有几百字，用户只需要知道"这次没取到"。"""
     from starforge.tools.contract import tool_failure
 
     long_exc = "Error: " + "很长的堆栈" * 40
@@ -238,10 +224,8 @@ _USAGE = dict(input_tokens=1000, output_tokens=120,
 
 
 def test_usage_frame_is_emitted_from_an_empty_chunk():
-    """用量挂在**内容为空**的块上，必须先于"内容为空就跳过"处理。
-
-    这是 `usage_log` 中间件踩过的同一个坑的另一面：那里的症状是日志永远是空的，
-    这里的症状会变成底部状态条永远显示 0 —— 数据其实一直流过来了。
+    """用量挂在**内容为空**的块上，必须先于"内容为空就跳过"处理，否则底部状态条
+    永远是 0 —— 数据其实一直流过来了。
     """
     events = asyncio.run(_collect([_sub("正"), _usage_event(**_USAGE), _sub("文")]))
     usages = [ev["usage"] for ev in events if ev.get("usage")]
@@ -299,10 +283,8 @@ def test_usage_absent_is_silent():
 
 
 def test_tool_time_is_not_counted_as_model_time():
-    """agent 里是"模型→工具→模型"，第二轮模型耗时不能把中间的**工具耗时**算进去。
-
-    不重置计时起点的话，一次 30 秒的联网会被记成模型的生成耗时，
-    状态条上就会显示一个不可能的高 tok/s（或者反过来，一个低得离谱的）。
+    """第二轮模型耗时不能把中间的**工具耗时**算进去 —— 不重置计时起点的话，一次 30 秒的
+    联网会被记成模型的生成耗时，状态条上显示一个不可能的高 tok/s。
     """
     class _GraphWithSlowTool:
         async def astream(self, *a, **kw):
@@ -359,11 +341,8 @@ def _run(graph):
 def test_parallel_tools_report_one_span_not_a_sum():
     """并行的一批工具只报**一段**墙钟时间。
 
-    这是实测踩出来的：一次研究里 10 次工具调用只对应 7 次模型调用 ——
-    一次模型响应会同时派发好几个搜索。第一版给每个工具单独计时并让前端相加，
-    于是三个并行 250ms 的搜索结果被记成 750ms；只记第一个又让其余全是 0
-    （实测 10 次里 7 次是 0）。取"这一批从派发到最后一个返回"才对：
-    并行自然只算一次，而且那正是用户实际等的那段。
+    每个工具单独计时再让前端相加，三个并行 250ms 的搜索会被记成 750ms；只记第一个又让
+    其余全是 0。取"这一批从派发到最后一个返回"，并行自然只算一次 —— 也正是用户等的那段。
     """
     events = _run(_GraphWithParallelTools())
     spans = [ev["tool_time"] for ev in events if "tool_time" in ev]

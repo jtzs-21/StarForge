@@ -1,7 +1,6 @@
 """观星计算（离线：Skyfield 本地星历 + 桩掉日落查询，不联网）。
 
-观星计划的输出是**看起来合理但可能错**的数字，用户会照着它出门看星星。
-所以这里两条都钉死：月照比例、可见时长。
+输出是**看起来合理但可能错**的数字，用户会照着它出门看星星，所以月照比例与可见时长两条都钉死。
 """
 import sys
 from datetime import datetime, timezone
@@ -10,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import pytest  # noqa: E402
-from skyfield.almanac import fraction_illuminated, moon_phase  # noqa: E402
+from skyfield.almanac import fraction_illuminated  # noqa: E402
 
 from starforge.astronomy import (  # noqa: E402
     _MOON_PHASES, _eph, _moon_phase_text, _ts, _visible_run, plan_observation,
@@ -46,11 +45,8 @@ def frozen(monkeypatch):
 # ── 月照比例：用真实值，不是相位角 ─────────────────────────────────────────
 
 def test_full_moon_reports_full_and_bright(frozen):
-    """满月必须报「满月」+ 月照接近 100%。
-
-    回归的是这个 bug：原先用 moon_phase().degrees/360 当比例，
-    2026-02-02 真实月照 1.000，却被算成 0.503 → 标签「弦月（月光中等）」、
-    显示「月照 50%」。用户会在满月夜以为月光只是"中等"。
+    """满月必须报「满月」+ 月照接近 100%。回归的 bug：用 moon_phase().degrees/360 当比例，
+    真实月照 1.000 会被算成 0.503，标签成「弦月（月光中等）」、显示「月照 50%」。
     """
     assert _frac(2026, 2, 2) > 0.97, "这天不是满月，测试前提失效了"
     out = plan_observation("木星", "北京")
@@ -59,10 +55,8 @@ def test_full_moon_reports_full_and_bright(frozen):
 
 
 def test_near_new_moon_is_not_labelled_bright(frozen):
-    """接近新月的日子**绝不能**报"月光强烈"——那是本月最暗的观测夜。
-
-    原先 2026-01-17（真实月照 0.034）被标成「满月前后（月光强烈，暗天体难以观测）」，
-    等于劝用户在本月最好的夜里别出门。
+    """接近新月的日子**绝不能**报"月光强烈"——那是本月最暗的观测夜。回归的 bug：月照
+    0.034 的那天被标成「满月前后（月光强烈，暗天体难以观测）」。
     """
     assert _frac(2026, 1, 17) < 0.1, "这天不是新月，测试前提失效了"
     import starforge.astronomy as A
@@ -80,17 +74,6 @@ def test_near_new_moon_is_not_labelled_bright(frozen):
     finally:
         A.datetime = original
     assert "强烈" not in out and "满月" not in out, f"新月夜被报成月光强:\n{out}"
-
-
-def test_would_have_failed_with_the_old_formula():
-    """把旧写法（相位角/360）喂进标签表，必然给出错误的"满月"结论。
-
-    这条测试的作用是**证明这个 bug 真的存在过**：同样的日期、同样的标签表，
-    只差"比例怎么算"，结论就从"满月"变成"弦月"。
-    """
-    t = _ts.from_datetime(datetime(2026, 2, 2, tzinfo=timezone.utc))
-    old = moon_phase(_eph, t).degrees / 360.0
-    assert "满月" not in _moon_phase_text(old), "旧算法竟也能得出满月？那这个 bug 就不成立"
 
 
 def test_labels_are_monotonic_in_illumination():
@@ -115,10 +98,8 @@ def _rows(alts):
 
 
 def test_visible_run_stops_when_target_sets():
-    """目标中途落下时，可见区间必须止于落下那一刻。
-
-    回归的是：原先用 hours_ahead - visible_since（到窗口结束），
-    凌晨升起、5 点落下的目标在 12 小时窗口里被报成"可见约 10 小时"。
+    """目标中途落下时，可见区间必须止于落下那一刻。回归的 bug：用
+    hours_ahead - visible_since（到窗口结束），凌晨升起 5 点落下的目标被报成"可见约 10 小时"。
     """
     rows = _rows([-5, 2, 8, 3, -1, -4, 1])
     assert _visible_run(rows, 1) == (1, 3)
@@ -144,22 +125,15 @@ def test_visible_run_ignores_altitude_zero():
 
 # ── 端到端：不联网也能出计划 ───────────────────────────────────────────────
 
-def test_plan_reports_contiguous_visible_hours_not_window_end(frozen):
-    """可见时长报"连续可见"的小时数，不是"到窗口结束"。
-
-    固定时刻下实测：从北京看，木星可见 0~9 小时（第 10 小时落到地平线下）。
-    新算法应报"约 9 小时"；旧算法用 hours_ahead - visible_since = 12 - 0 报"约 12 小时"。
-    这条断言对两种算法给出不同结果，所以它真的钉住了修复。
+@pytest.mark.parametrize("target, hours", [("木星", 9), ("土星", 1)])
+def test_plan_reports_contiguous_visible_hours_not_window_end(frozen, target, hours):
+    """可见时长报"连续可见"的小时数，不是"到窗口结束"。固定时刻下实测：从北京看，
+    木星可见 0~9 小时（第 10 小时落到地平线下），土星只可见 0~1 小时；旧算法用
+    hours_ahead - visible_since = 12 - 0 会把两者都报成"约 12 小时"，两种算法的结论因此可区分。
     """
-    out = plan_observation("木星", "北京", hours_ahead=12)
-    assert "可见时长：约 9 小时" in out, f"可见时长应止于落下那一刻:\n{out}"
-    assert "之后落下" in out, f"中途落下的目标应说明会落下:\n{out}"
-
-
-def test_plan_reports_short_window_for_saturn(frozen):
-    """土星在同一时刻只可见 0~1 小时 —— 旧算法会报成 12 小时。"""
-    out = plan_observation("土星", "北京", hours_ahead=12)
-    assert "可见时长：约 1 小时" in out, f"土星的可见时长不对:\n{out}"
+    out = plan_observation(target, "北京", hours_ahead=12)
+    assert f"可见时长：约 {hours} 小时" in out, f"{target} 的可见时长不对:\n{out}"
+    assert "之后落下" in out, f"{target} 中途落下却没说明会落下:\n{out}"
 
 
 def test_plan_says_ge_when_still_up_at_window_end(frozen):

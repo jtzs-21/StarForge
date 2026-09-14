@@ -1,6 +1,4 @@
-"""记忆链路已定位的缺陷（全部离线，用假对象替掉 LLM / Milvus / Redis）。
-
-这些是 2026-09-11 代码盘点时逐行核对出来的真实缺陷，不是假想：
+"""记忆链路已定位的缺陷：全部离线，用假对象替掉 LLM / Milvus / Redis；
 每条测试都对应一个"用户能观察到"的后果。
 """
 import sys
@@ -22,10 +20,9 @@ class _FakeLLM:
 
 
 def test_memory_postprocess_returns_topic(monkeypatch):
-    """LLM 已经在 JSON 里给了 topic，节点却只返回 save_type/profiles —— 白算。
-
-    后果：memory_creator 拿不到主题，只能让下游 LLM 现编一个，
-    同一个话题每次生成不同 topic，按主题失效缓存/删除都会漏。
+    """LLM 已经在 JSON 里给了 topic，节点却只返回 save_type/profiles —— 白算：
+    memory_creator 拿不到主题，只能让下游 LLM 现编一个，同一话题每次生成不同 topic，
+    按主题失效缓存/删除都会漏。
     """
     monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM(
         '{"save_type":"new","topic":"木星大红斑","profiles":[]}'))
@@ -61,10 +58,8 @@ def test_supervisor_rejects_route_outside_map(monkeypatch):
 
 
 def test_memory_postprocess_skips_on_unparseable(monkeypatch):
-    """记忆决策解析不出来 → skip。
-
-    **保守方向不能反过来**：写错（把寒暄/时效内容存进长期记忆）比漏写难发现得多，
-    漏写至少还能在日志里看见（这正是本次新加的 [memory] 决策不沉淀 日志）。
+    """记忆决策解析不出来 → skip —— 保守方向不能反过来：写错（把寒暄/时效内容存进长期
+    记忆）比漏写难发现得多，漏写至少能在日志里看见（`[memory] 决策不沉淀` 那条日志的用处）。
     """
     monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("我不确定该不该存。"))
     out = MA.memory_postprocess_node(MA.AgentState(request="今晚天气怎么样"))
@@ -73,21 +68,11 @@ def test_memory_postprocess_skips_on_unparseable(monkeypatch):
         MA.AgentState(save_type=out["save_type"])) == "__end__"
 
 
-# ── 缺陷 2（已随模块删除）：memory_save 从不传 sources ─────────────────────
-# `starforge/tools/memory_tools.py` 是 mem0 时代的工具封装，**没有任何代码注册它**
-# （agents.py 只挂 nasa/observe/web 三组工具），只有本文件为它写了这条测试——
-# 一个测试养着一段够不着的生产代码。2026-09-12 一并删除。
-# 它守的那个回归（sources 没传下去）在**活路径**上另有测试：
-# see `tests/test_memory_persist.py::test_creator_worker_forwards_harvested_sources`。
-
-
-# ── 缺陷 4 又回来了（2026-09-12 换回 mem0 之后） ───────────────────────────
-# `Memory.search()` 的参数名是 `top_k`，而它**仍有 `**kwargs`** ——
-# 传 `limit=` 不会报错，只会被静默吞掉，"超量召回"那行代码从未生效。
-# 当年（mem0 时代）实测撞到过一次，2026-09-11 剥离 mem0 后消失，
-# 2026-09-12 换回来**它就复活了**，所以下面这条重新锁上。
-# BM25 融合现在发生在 mem0 内部（它自己调 `keyword_search` 做稀疏路），
-# 所以不再有"两路各调一次"可供断言 —— 改锁参数正确性与降级行为。
+# ── 缺陷 4：检索参数与降级行为 ─────────────────────────────────────────────
+# `Memory.search()` 的参数名是 `top_k`，而它**仍有 `**kwargs`** —— 传 `limit=` 不会
+# 报错，只会被静默吞掉，"超量召回"那行代码从未生效。
+# BM25 融合发生在 mem0 内部（它自己调 `keyword_search` 做稀疏路），所以不存在"两路各
+# 调一次"可供断言 —— 这里锁的是参数正确性与降级行为。
 
 class _FakeMem:
     """假 mem0 `Memory`：记录 `search()` 收到的参数，返回预设结果。"""
@@ -113,9 +98,8 @@ def _search_patch(monkeypatch, fake):
 
 
 def test_search_uses_top_k_not_limit(monkeypatch):
-    """必须用 `top_k=` 而不是 `limit=` —— 后者会被 kwargs 静默吞掉。
-
-    同时锁住 filters 必须带 user_id（否则跨身份串记忆）。
+    """必须用 `top_k=` 而不是 `limit=` —— 后者会被 kwargs 静默吞掉；
+    filters 必须带 user_id，否则跨身份串记忆。
     """
     fake = _FakeMem()
     M = _search_patch(monkeypatch, fake)
@@ -131,10 +115,8 @@ def test_search_uses_top_k_not_limit(monkeypatch):
 
 
 def test_search_retries_before_giving_up(monkeypatch):
-    """检索必须重试 3 次才降级为空 —— 原版就有的行为，别删。
-
-    网络抖动（连 embedding / 向量库偶发失败）时直接放弃，会让一次本来能答的
-    问答退化成"没有记忆"，进而去联网。重试是廉价的。
+    """检索必须重试 3 次才降级为空 —— 网络抖动（连 embedding / 向量库偶发失败）时直接
+    放弃，会让本来能答的问答退化成"没有记忆"（进而去联网）；重试是廉价的。
     """
     fake = _FakeMem(raises=RuntimeError("抖动"))
     M = _search_patch(monkeypatch, fake)
@@ -146,13 +128,7 @@ def test_search_retries_before_giving_up(monkeypatch):
 def test_search_degrades_to_empty_when_mem0_raises(monkeypatch):
     """检索层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。
 
-    agent 检索不到记忆会走联网兜底，所以空结果是安全的；
-    抛异常会让整次问答失败 —— 记忆只是增强，不该有这种权力。
-    """
-    """检索层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。
-
-    agent 检索不到记忆会走联网兜底，所以空结果是安全的；
-    抛异常会让整次问答失败 —— 记忆只是增强，不该有这种权力。
+    检索不到记忆会走联网兜底，空结果安全；抛异常会让整次问答失败 —— 记忆只是增强。
     """
     fake = _FakeMem(raises=RuntimeError("Milvus 挂了"))
     M = _search_patch(monkeypatch, fake)
@@ -162,9 +138,8 @@ def test_search_degrades_to_empty_when_mem0_raises(monkeypatch):
 def test_search_drops_hits_below_min_score(monkeypatch):
     """低于 min_score 的命中必须丢掉 —— 它是"记忆已覆盖→不联网"那道闸的输入。
 
-    阈值松掉的后果不是"多召回一点"，而是**弱相关记忆被当成已覆盖，
-    agent 从此不联网、一直答旧数据**。mem0 给的 score 在 COSINE 度量下
-    就是原始余弦（`milvus.py:195-198`），所以沿用 0.75 这个口径不用重标定。
+    阈值松掉的后果不是"多召回一点"，而是**弱相关记忆被当成已覆盖，agent 从此不联网、
+    一直答旧数据**；score 在 COSINE 度量下就是原始余弦（`milvus.py:195-198`），沿用 0.75 即可。
     """
     fake = _FakeMem(results=[
         {"id": "a", "memory": "相关的", "score": 0.9, "metadata": {"topic": "木星"},
@@ -183,9 +158,8 @@ def test_search_drops_hits_below_min_score(monkeypatch):
 def test_search_cache_key_includes_user_id(monkeypatch):
     """缓存键必须含 user_id —— 同一个 query 在不同身份下结果不同，不该共用缓存。
 
-    注意这条**必须把 `_get_memory` 也换掉**：不换的话 `search_research` 会去
-    构造真的 mem0、连真的 Milvus，然后在异常降级里"通过" —— 一条靠失败路径
-    变绿的测试，看起来是绿的，其实什么都没测。
+    这条**必须把 `_get_memory` 也换掉**：不换的话 `search_research` 会去构造真的
+    mem0、连真的 Milvus，然后在异常降级里"通过" —— 靠失败路径变绿的测试其实什么都没测。
     """
     import starforge.memory as M
     keys = []
@@ -202,9 +176,8 @@ def test_search_cache_key_includes_user_id(monkeypatch):
 # ── 缺陷 6：delete_research 把 topic 直接拼进 Milvus filter ────────────────
 
 def test_delete_research_escapes_quotes(monkeypatch):
-    """`filter=f'metadata["topic"] == "{topic}"'` —— topic 里的双引号会截断表达式。
-
-    这不只是报错：构造得当可以让 filter 匹配到别的主题，删错数据。
+    """`filter=f'metadata["topic"] == "{topic}"'` —— topic 里的双引号会截断表达式；
+    构造得当还能让 filter 匹配到别的主题，删错数据。
     """
     import starforge.memory as M
     seen = {}

@@ -1,20 +1,15 @@
 """Milvus 直连存储层（starforge.store）—— 集合 schema 与管理查询。
 
-**需要真实 Milvus**：连不上就整体跳过，不让离线测试套件因此变红。
-跑在临时集合上，用完即删。
+**需要真实 Milvus**：连不上就整体跳过，不让离线测试套件因此变红。跑在临时集合上，
+用完即删。不调 embedding API：稠密分支喂固定假向量即可。
 
-**这份测试在 2026-09-12 缩过一次**：换回 mem0 之后，写入/检索/自实现的融合
-都归 mem0 了，`store` 里那批函数（`insert_rows`/`search_dense`/`search_sparse`/
-`hybrid_search`/`delete_by_ids`/`embed`/`new_id`）零调用，连同它们的测试一起删除。
-留下的只测**这个模块现在真正负责的两件事**：
+只测这个模块现在真正负责的两件事：
 
 1. **把集合建对** —— 尤其是 `text` 字段必须带中文 analyzer。mem0 自己建表时
-   `analyzer_params` 是缺的（`mem0/vector_stores/milvus.py:97`），中文不切词、
-   BM25 恒为 0，而且建完之后**改不了**。这条是整份文件最重要的一条。
-2. **管理查询** —— `query_rows` / `count` / `delete_by_expr`，以及它们依赖的
-   过滤表达式与强一致性读。
-
-不调 embedding API：稠密分支喂固定假向量即可（语义质量不在这层验证）。
+   `analyzer_params` 是缺的（`mem0/vector_stores/milvus.py:97`），中文不切词、BM25
+   恒为 0，且建完之后**改不了**。
+2. **管理查询** —— `query_rows` / `count` / `delete_by_expr` 及它们依赖的过滤表达式与
+   强一致性读。
 """
 import sys
 import uuid
@@ -63,11 +58,8 @@ def _rows():
 
 
 def _seed(c, name, rows=None):
-    """直接插行做夹具。
-
-    原先走 `S.insert_rows`，那个函数已随 mem0 接手写入而删除；直接调
-    MilvusClient 等价，且让这份测试不再依赖被测模块自己的写函数
-    （否则"写坏了导致读测试也红"，定位会变难）。
+    """直接插行做夹具 —— 调 MilvusClient 而不走被测模块自己的写函数，否则
+    "写坏了导致读测试也红"，定位会变难。
     """
     c.insert(collection_name=name, data=rows if rows is not None else _rows())
 
@@ -75,11 +67,9 @@ def _seed(c, name, rows=None):
 # ── 一、把集合建对（本文件的重心） ─────────────────────────────────────────
 
 def test_collection_created_with_chinese_analyzer(col):
-    """建表必须带中文 analyzer —— 这是 BM25 对中文有效的前提。
-
-    不带 `analyzer_params` 会退化成 standard analyzer，中文几乎不切词
-    （"木星大红斑是木星上最大的反气旋风暴" 变成一整个 token）→ BM25 恒为 0。
-    **mem0 自己建表就是不带的那一种**，所以必须由我们建。
+    """建表必须带中文 analyzer —— 这是 BM25 对中文有效的前提：不带 `analyzer_params`
+    会退化成 standard analyzer，中文几乎不切词（"木星大红斑是木星上最大的反气旋风暴"
+    变成一整个 token）→ BM25 恒为 0。**mem0 自己建表就是不带的那一种**，必须由我们建。
     """
     c, name = col
     S.create_collection(c, name)
@@ -91,12 +81,10 @@ def test_collection_created_with_chinese_analyzer(col):
 def test_bm25_actually_scores_on_chinese(col):
     """切了词还不够，BM25 得真打出分来。
 
-    这条是 `test_collection_created_with_chinese_analyzer` 的下游验证：
-    分词对了但稀疏索引建错（比如 `metric_type` 写成 "IP" 而不是 "BM25"），
-    分数照样是 0。mem0 的混合检索就靠这一路，它哑了整个融合就只剩语义。
-
-    直接用原生 `search` 查 `sparse` 字段，不走 store 的封装（那个已删）——
-    `data` 传**原始文本**，BM25 分支由服务端用它查稀疏索引。
+    这条是 `test_collection_created_with_chinese_analyzer` 的下游验证：分词对了但稀疏
+    索引建错（比如 `metric_type` 写成 "IP" 而不是 "BM25"），分数照样是 0。mem0 的混合
+    检索就靠这一路，它哑了整个融合就只剩语义 —— 所以直接用原生 `search` 查 `sparse`
+    字段，`data` 传**原始文本**，BM25 分支由服务端用它查稀疏索引。
     """
     c, name = col
     S.create_collection(c, name)
@@ -122,6 +110,11 @@ def test_create_collection_is_idempotent(col):
 # ── 二、管理查询 ───────────────────────────────────────────────────────────
 
 def test_query_rows_roundtrip(col):
+    """写入后**立即可读** + metadata 原样取回。
+
+    读得到是因为 `query_rows` / `count` 都显式带 `consistency_level="Strong"` ——
+    默认的 Bounded staleness 有可见性延迟，刚插入就查会返回空数组。
+    """
     c, name = col
     S.create_collection(c, name)
     _seed(c, name)
@@ -136,9 +129,7 @@ def test_query_rows_roundtrip(col):
 def test_query_rows_applies_expr_filter(col):
     """过滤表达式必须真的生效。
 
-    实测坑：`hybrid_search(filter=...)` 那个 kwarg 会被**静默忽略**
-    （不报错、返回全量）。现在虽然不走 hybrid_search 了，但 `query_rows` /
-    `delete_by_expr` 的 `expr` 同样不能写错位置 —— 这条用一个必然无匹配的
+    `expr` 写错位置会被**静默忽略**（不报错、返回全量），所以这条用一个必然无匹配的
     条件验证：若过滤被忽略，会返回全部条目。
     """
     c, name = col
@@ -146,18 +137,6 @@ def test_query_rows_applies_expr_filter(col):
     _seed(c, name)
     assert S.query_rows(c, name, expr='metadata["topic"] == "不存在的主题"') == []
     assert S.query_rows(c, name, expr='metadata["user_id"] == "u2"')[0]["id"] == "c"
-
-
-def test_query_rows_read_after_write(col):
-    """写入后必须立即可读。
-
-    默认 Bounded staleness 有可见性延迟，实测刚插入就查会返回空数组；
-    `query_rows` / `count` 都显式带 `consistency_level="Strong"` 就是为了这个。
-    """
-    c, name = col
-    S.create_collection(c, name)
-    _seed(c, name, _rows()[:1])
-    assert S.query_rows(c, name, limit=5), "写入后立刻查询读不到"
 
 
 def test_count_missing_collection_is_zero():

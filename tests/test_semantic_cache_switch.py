@@ -1,7 +1,6 @@
 """语义缓存的测评隔离开关（离线，用假 Redis，不联网）。
 
-这是本项目**第二次**踩到"跨题污染导致测评不可复现"——第一次是工作记忆
-（存在 SQLite，`--clean-redis` 清不到），这次是 L1/L3 语义缓存。
+跨题污染会让测评不可复现 —— 污染源是 L1/L3 语义缓存。
 
 所以这里不只测"开关能关"，还要测**读写两侧都关**：只关读不关写，
 缓存仍会被本题填进去（只是本题读不到），下一轮换题序就复现不了。
@@ -84,9 +83,8 @@ def test_qa_write_is_off_when_disabled(fake_redis):
 def test_switch_is_reversible(fake_redis):
     """关掉再打开必须恢复 —— 测评结束要还原成生产行为。
 
-    断言的是开关可逆，而不是"读一遍源码看默认值是 True"：
-    后者用 reload 实现会重置模块级单例（Redis 连接、embedding 客户端），
-    在测试间留下副作用。
+    断言的是开关可逆，而不是"读一遍源码看默认值是 True"：后者用 reload 实现会重置
+    模块级单例（Redis 连接、embedding 客户端），在测试间留下副作用。
     """
     C.semantic_set("木星大红斑", "搜索结果正文", ttl=3600)
     C.set_semantic_cache(False)

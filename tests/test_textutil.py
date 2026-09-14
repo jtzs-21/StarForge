@@ -1,14 +1,11 @@
 """starforge.textutil 的测试：容错 JSON 解析 + 来源抽取。
 
-`extract_json` 部分：推理模型输出的 JSON 可能带 markdown 围栏、尾部杂文、
-字符串内字面换行/制表符、reason 里孤立花括号等。这些旧实现全崩，修好后必须
-用测试锁住。**它原先挂在 `eval/judgemodel` 上**：那时只有评分器用健壮实现，
-生产侧另有一份"只剥围栏"的脆弱版本。2026-09-12 盘点时两处合并到 `textutil`，
-测试随之搬家 —— 判分器与生产决策节点用的是**同一份**。
+`extract_json` 部分：推理模型输出的 JSON 可能带 markdown 围栏、尾部杂文、字符串内字面
+换行/制表符、reason 里孤立花括号等。这些旧实现全崩，修好后必须用测试锁住，且判分器与
+生产决策节点共用同一份实现。
 
-`harvest_sources` 部分：2026-09-12 从已删除的 `starforge.extraction` 搬过来。
-它的两个消费方（`multiagent._write_items` 写主题来源、`eval/judge.py` 判回答
-有无出处）都还在，所以测试跟着搬。
+`harvest_sources` 部分：两个消费方是 `multiagent._write_items`（写主题来源）和
+`eval/judge.py`（判回答有无出处）。
 """
 import sys
 from pathlib import Path

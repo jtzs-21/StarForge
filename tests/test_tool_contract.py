@@ -1,7 +1,7 @@
 """工具失败契约（离线：桩掉 provider / 网络层，不联网、不调 LLM）。
 
-修的是"失败也算证据"：搜索全挂 → 工具确实被调用过 → 证据门控放行 →
-模型编造的来源落库。所以这里不只测 `is_failure` 这个纯函数，更要测
+失败若不显式标记，调用方就分不清"工具跑过"和"工具拿到了东西"，用户看到的是一个
+没有来源的回答，看不出是搜索挂了。所以这里不只测 `is_failure` 这个纯函数，更要测
 **每个工具在失败时真的返回了这个哨兵**——否则契约只是纸面上的。
 """
 import sys
@@ -85,8 +85,8 @@ def test_observe_sky_returns_sentinel_on_failure(monkeypatch):
 
 @pytest.mark.parametrize("name", ["nasa_apod", "nasa_neo"])
 def test_nasa_tools_return_sentinel_on_failure(monkeypatch, name):
-    """nasa 工具原先没有 try/except：异常冒到 LangChain，被转成框架自己版本的
-    错误文本（格式随版本变），门控无法可靠识别。"""
+    """异常若冒到 LangChain，会被转成框架自己版本的错误文本（格式随版本变），
+    `is_failure` 认不出来 —— 所以每个工具都得自己兜住并返回哨兵。"""
     import starforge.tools.nasa_tools as N
 
     def boom(*a, **kw):

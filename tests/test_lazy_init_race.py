@@ -33,11 +33,7 @@ def _hammer(fn, n=8):
 
 
 def test_get_client_returns_single_instance(monkeypatch):
-    """并发首次调用 store.get_client 必须只创建一个 Milvus 客户端。
-
-    （原先测的是 memory._get_memory —— 那个 Mem0 单例已随 mem0 一起移除，
-    等价物是 store.get_client，同样是双检锁的懒加载单例。）
-    """
+    """并发首次调用 store.get_client 必须只创建一个 Milvus 客户端（双检锁的懒加载单例）。"""
     import starforge.store as S
 
     created = []

@@ -34,8 +34,13 @@ def test_protected_path_401_without_token(gated):
 
 
 def test_valid_token_passes(gated):
+    """对的 token 要放行。
+
+    只断"不是 401"太松（404/500 都能过）。这里不断 200 是因为 `/api/memory/count`
+    要连 Milvus，它不可用的环境里会是 500 —— 那仍然证明请求**穿过了**鉴权中间件。
+    """
     r = gated.get("/api/memory/count", headers={"Authorization": "Bearer test-token"})
-    assert r.status_code != 401
+    assert r.status_code in (200, 500), f"对的 token 被拒了: {r.status_code}"
 
 
 def test_401_carries_cors_headers(gated):

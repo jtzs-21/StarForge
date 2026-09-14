@@ -5,7 +5,8 @@
 不可当"这类句子）。StarForge 是天文科普，把这些喂给模型会和它的输出口径直接冲突 ——
 用户问"今晚能看木星吗"，回答里冒出"今日宜祭祀、忌嫁娶"。
 
-所以 `_WANTED` 是**白名单**而非黑名单：厂商将来新增命理字段也漏不进来。
+所以 `_WANTED` 是**白名单**而非黑名单，且裁剪发生在取数处（`fetch_day_info`）而不是
+展示处：厂商将来新增命理字段漏不进来，展示层多读一个字段也拿不到值。
 
 **星宿取 `XIU` 而不是 `xingxiu`**：同一份返回里两个字段给的宿互相矛盾（实测两次
 样本，`XIU` 都与 `GONG`/`SHOU` 自洽，`xingxiu` 有一次不自洽 —— 见
@@ -36,7 +37,7 @@ _PALACE = {
 
 
 def fetch_day_info() -> dict:
-    """取当日信息（原始 JSON）。缺 key、网络失败、接口报错都抛异常，由工具层兜底。"""
+    """取当日信息，**已裁到白名单字段**。缺 key、网络失败、接口报错都抛异常，由工具层兜底。"""
     if not (settings.apihz_id and settings.apihz_key):
         raise RuntimeError("未配置 APIHZ_ID / APIHZ_KEY（apihz.cn 后台「个人资料」里取）")
     resp = httpx.get(
@@ -49,7 +50,10 @@ def fetch_day_info() -> dict:
     # 接口用 code=200 表示成功，其余都是错误（含限流），msg 里是原因
     if str(data.get("code")) != "200":
         raise RuntimeError(f"apihz 返回 {data.get('code')}：{data.get('msg') or data}")
-    return data
+    # 这里就裁掉：白名单得是**边界**，不能只是一句注释。裁在取数处之后，
+    # 即使将来有人在 format_day_info 里顺手多读一个字段（比如照着接口文档抄
+    # `XIUSONG`），生产路径上也拿不到值 —— 择日内容进不了提示词。
+    return {k: v for k, v in data.items() if k in _WANTED}
 
 
 def format_day_info(data: dict) -> str:

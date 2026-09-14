@@ -71,6 +71,34 @@ def test_mansion_line_has_no_fortune_verdict():
 
 # ── 宿名可信度：为什么取 XIU 而不是 xingxiu ───────────────────────────────
 
+def test_fetch_trims_to_the_whitelist(monkeypatch):
+    """**取数时**就裁到白名单 —— 白名单得是边界，不能只是一句注释。
+
+    裁在展示处（`format_day_info`）是不够的：那里只要有人顺手多写一个 `v("XIUSONG")`，
+    择日内容就进了提示词，而没有任何东西会拦。裁在取数处之后，那些字段在生产的
+    字典里根本不存在。
+    """
+    import starforge.almanac as A
+
+    class _Resp:
+        @staticmethod
+        def raise_for_status():
+            pass
+
+        @staticmethod
+        def json():
+            return {"code": 200, **_TODAY, "XIUSONG": "家破人亡不可当"}
+
+    monkeypatch.setattr(A, "httpx", type("H", (), {"get": staticmethod(lambda *a, **k: _Resp())}))
+    monkeypatch.setattr(A.settings, "apihz_id", "1")
+    monkeypatch.setattr(A.settings, "apihz_key", "1")
+
+    got = A.fetch_day_info()
+    leaked = set(got) - set(A._WANTED)
+    assert not leaked, f"取数时没裁干净，这些字段流到了下游: {leaked}"
+    assert "XIUSONG" not in got
+
+
 def test_mansion_matches_palace():
     """宿名必须与接口给的宫相符 —— 这是判定 `XIU` / `xingxiu` 谁可信的依据。
 

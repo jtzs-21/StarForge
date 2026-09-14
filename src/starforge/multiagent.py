@@ -51,6 +51,7 @@ from starforge.memory import (
     search_research,
 )
 from starforge.textutil import extract_json
+from starforge.tools.calendar_tools import get_date_info
 from starforge.tools.contract import is_failure
 
 
@@ -281,6 +282,28 @@ def refuse_node(state: AgentState) -> dict:
 
 # ========== 闲聊专家：无工具 ==========
 
+def _today_text() -> str:
+    """今天的历法信息（农历/节气/值日星宿），取不到返回空串。
+
+    走 `get_date_info` 工具而不是自己去取，是为了共用它的当天缓存与失败兜底 ——
+    否则这里得把缓存键再抄一遍，两处一旦不一致就会永远读不到。
+
+    **不能抛**：调用方都是提示词拼装。日历是第三方服务，它挂了不该让整轮问答失败
+    （闲聊与评审只是"顺带知道今天几号"，那不是它们的主职）。
+    """
+    try:
+        text = get_date_info.invoke({})
+    except Exception as exc:
+        logger.warning("[almanac] 提示词取当日历法信息失败，本轮不含日期：%s", exc)
+        return ""
+    return "" if is_failure(text) else text
+
+
+# 注入给没有日期概念的节点。模型的知识停在训练时，它不知道今天是几号 ——
+# 闲聊被问"今天农历几号"会直接编一个，评审看到回答里的农历/值日星宿会当成编造。
+_TODAY_NOTE = "\n\n今天的真实历法信息（据此回答与判断，不要凭记忆编造）：\n"
+
+
 def chatbot_node(state: AgentState) -> dict:
     llm = _build_llm()
     profiles = load_profiles(state.user_id)
@@ -299,6 +322,11 @@ def chatbot_node(state: AgentState) -> dict:
         )
     if profile_text:
         sys += f"\n(已知用户画像：{profile_text}，回答可结合)"
+    # 闲聊节点没有工具（它是一次 llm.invoke），日期只能**注入** ——
+    # 而"今天几号/今天农历几号"恰恰最可能被路由到 chat，不注入就只能编。
+    today = _today_text()
+    if today:
+        sys += _TODAY_NOTE + today
     resp = llm.invoke(sys)
     return {"answer": resp.content.strip(),
             "conversation": [f"助手：{resp.content.strip()}"]}
@@ -328,8 +356,16 @@ def reviewer_node(state: AgentState) -> dict:
         + f"\n回答：{state.answer}\n"
         "comment 会直接展示给用户（附在回答末尾的「评审建议」一栏），"
         "故须写成面向用户的建议口吻：指出可补强之处即可，不要评价用户、不要提'重做/打回'。\n"
-        '只输出 JSON：{"pass": true 或 false, "comment": "一句中文建议（≤50字）"}'
     )
+    # 评审的知识同样停在训练时，它会把回答里的农历/节气/值日星宿当成编造而打回。
+    # 注入今天的真实值，让它有据可依地去核对，而不是凭记忆猜。
+    today = _today_text()
+    if today:
+        prompt += (
+            "\n参考——今天的真实历法信息。回答里若出现与之一致的日期/农历/节气/值日星宿，"
+            "那是真实信息（来自历法接口），**不要判为编造**：\n" + today + "\n"
+        )
+    prompt += '只输出 JSON：{"pass": true 或 false, "comment": "一句中文建议（≤50字）"}'
     resp = llm.invoke(prompt)
     # 解析失败 → 按"通过"处理：解析不出来是**我们这边的故障**，
     # 不该把它当成"回答有可补强之处"贴到用户回答末尾。失败要留痕。

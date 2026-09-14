@@ -77,17 +77,8 @@ class AgentState(BaseModel):
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
 
 
-def override_reducer(current, new):
-    """允许**整体覆盖**的累计 reducer。
-
-    传 `{"type": "override", "value": [...]}` 就整体替换，否则按追加合并 ——
-    于是"本轮上下文"与"跨轮历史"能拆成两个通道。用法见 `begin_turn_node`。
-    """
-    if isinstance(new, dict) and new.get("type") == "override":
-        return new.get("value", new)
-    return operator.add(current or [], new)
-
-
+#把 next / answer / review_pass / review_comment / save_type / topic / profiles 一次性清空。
+#否则上一轮的评审语、工具轨迹会串到这一轮的回答里，而且不报错。
 def begin_turn_node(state: AgentState) -> dict:
     """每轮开始时集中重置"按轮"的通道。
 

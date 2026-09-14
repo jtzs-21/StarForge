@@ -65,13 +65,16 @@ memory_creator / memory_updater（后台线程沉淀，不阻塞回答）
 
 `refuse` 直接到 END（拒绝内容不沉淀记忆）。
 
-**两处编排设计照抄开源实现**（不是自己想的，出处见下面的注释与
+**一处编排设计照抄开源实现**（不是自己想的，出处见下面的注释与
 [docs/2026-09-12-stage-reference-driven.md](docs/2026-09-12-stage-reference-driven.md)）：
 
 - **`begin_turn` 集中重置**（照 open_deep_research 的 channel 设计）：按轮字段原先靠
   每个入口各手写一遍，漏一个就跨轮残留（评审语串轮、工具轨迹串轮）。
-  现在只有这一处需要维护。同源引入 `override_reducer`
-  （`{"type":"override","value":…}` 整体覆盖，否则追加）。
+  现在只有这一处需要维护。
+
+`conversation` 的"平时追加、摘要时整体替换"由字段上的 `operator.add` reducer 加
+LangGraph 内建的 `Overwrite` 实现（见 `summarize_node`）—— 于是"本轮上下文"与
+"跨轮历史"共用一个字段而互不干扰。
 
 > **2026-09-12 删除了两套机制**：**证据门控**（`evidence.py`，判定回答有无外部依据并在
 > 无依据时拦下沉淀）与**有界重规划**（`replan`，判定失败时回退重跑专家，`MAX_REPLAN=2`），

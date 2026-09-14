@@ -151,25 +151,38 @@ def semantic_get(query: str, threshold: float = 0.7):
     """语义缓存检索：返回与 query 最相似（余弦 >= threshold）的缓存结果。
 
     线性扫描所有语义缓存条目（数据量小，几十条内可接受）。Redis 不可用时返回 None。
+
+    **先扫候选，再看要不要嵌入**：与 `qa_get` 同构 —— 没有候选就直接 miss。
+    原写法把 `_embed(query)` 放在 scan 之前，于是"从没搜过"的提问也要先付一次
+    网络往返（实测 0.6~5.5 秒），而这次嵌入没有任何东西可拿来比对。
+    这条路径值得修是因为 `load_memory_node` **每轮都无条件调一次**
+    （在 L1/L2 分支之外），浪费是按轮计的。
     """
     if not _SEMANTIC_CACHE:
         return None
     r = _get_redis()
     if r is None:
         return None
+    entries = []
+    for key in r.scan_iter(f"{SEMANTIC_PREFIX}*"):
+        try:
+            entries.append(json.loads(r.get(key)))
+        except Exception:
+            continue
+    if not entries:          # 没有候选：直接 miss，不付 embedding
+        return None
     try:
         emb = _embed(query)
     except Exception:
         return None
     best, best_sim = None, threshold
-    for key in r.scan_iter(f"{SEMANTIC_PREFIX}*"):
+    for data in entries:
         try:
-            data = json.loads(r.get(key))
             sim = _cosine(emb, data["emb"])
-            if sim > best_sim:
-                best_sim, best = sim, data["result"]
         except Exception:
             continue
+        if sim > best_sim:
+            best_sim, best = sim, data["result"]
     return best
 
 

@@ -30,54 +30,58 @@
 }
 
 /* ═══ 设计系统 ═══
-   token 名沿用 Giftia（frontend/src/index.css）的那一套，只是**取值**换成了深空：
-   一个 :root 就能换掉整站皮肤，组件里不写死任何颜色。
+   token 名沿用 Giftia（frontend/src/index.css）的那一套，**取值现在也对齐了它**：
+   浅色暖调纸面 —— 米白底、暖棕字、陶土橘 accent。一个 :root 换掉整站皮肤，
+   组件里不写死任何颜色。
 
-   太空主题不是"底色刷黑"，是三件事一起做才有那个味道：
-   1. 背景是**真的在动**的星空（Starfield.vue，纯 CSS 层，不是一张贴图）；
-   2. 面板是**半透明玻璃**（`--color-glass*` + backdrop-filter），
-      星空要能透过面板看见 —— 否则黑底和深灰底看起来没区别；
-   3. 强调色来自星云（蓝紫青），暖橙只留给告警。
-   第 2 条是关键：面板做成不透明的话，星空就只剩侧边一条缝，白做。 */
+   我们比 Giftia 多三样东西（它没有对应 token）：
+   1. `--color-glass*` —— Giftia 的面板是**不透明实色**，而我们要保留星空，
+      所以面板做成半透明、参数按浅色重调。**这是唯一有意偏离 Giftia 的地方**：
+      面板要是也实色，星空就只剩消息区一条缝，等于白留。
+   2. `--color-nebula-*` —— 原是紫/青星云双色，现已重映射到 Giftia 的陶土梯度两端。
+      六处消费点（品牌标 / 头像 / 思考头像 / 标题渐变 / 行星高光 / 数值闪烁）跟着变暖。
+   3. `--ease-cinema` 与 `--glow-accent` —— 入场动画与外发光，Giftia 没有。 */
 :root {
-  --color-bg: #070A14;
-  --color-sidebar: rgba(10, 15, 28, 0.72);
-  --color-surface: #101728;
-  --color-surface-hover: #16203A;
-  --color-glass: rgba(16, 23, 40, 0.66);
-  --color-glass-strong: rgba(9, 13, 26, 0.86);
-  --color-text: #E8EEF9;
-  --color-text-dim: #93A0B8;
-  --color-text-muted: #5C6880;
-  --color-accent: #5B8DEF;
-  --color-accent-hover: #7BA6FF;
-  --color-accent-subtle: rgba(91, 141, 239, 0.12);
-  --color-accent-glow: rgba(91, 141, 239, 0.35);
+  --color-bg: #F9F6F2;
+  --color-sidebar: #F3EDE6;
+  --color-surface: #FFFFFF;
+  --color-surface-hover: #F7F3ED;
+  /* 半透明而非 Giftia 的实色 —— 见上面第 1 条 */
+  --color-glass: rgba(255, 255, 255, 0.72);
+  --color-glass-strong: rgba(255, 255, 255, 0.90);
+  --color-text: #2D2420;
+  --color-text-dim: #7A6E64;
+  --color-text-muted: #B0A59A;
+  --color-accent: #D4785C;
+  --color-accent-hover: #C0684C;
+  --color-accent-subtle: rgba(212, 120, 92, 0.08);
+  --color-accent-glow: rgba(212, 120, 92, 0.16);
   --color-accent-contrast: #FFFFFF;
-  /* 星云双色：头像/按钮的渐变、标题的微光都取自这两个 */
-  --color-nebula-1: #6C5CE7;
-  --color-nebula-2: #22D3EE;
-  --color-user-bubble: rgba(30, 48, 88, 0.78);
-  --color-assistant-bubble: rgba(14, 22, 38, 0.72);
-  --color-border: #1C2740;
-  --color-border-soft: rgba(91, 141, 239, 0.16);
-  --color-code-bg: #0A1120;
-  --color-danger: #F07178;
-  --color-danger-hover: #FF8A90;
-  --color-danger-bg: rgba(240, 113, 120, 0.12);
-  --color-success: #5FD39A;
+  /* 原星云双色 → Giftia 陶土梯度两端（它自己头像/主按钮用的就是 #E8A87C → #D4785C） */
+  --color-nebula-1: #E8A87C;
+  --color-nebula-2: #C0684C;
+  --color-user-bubble: #EDE4D8;
+  --color-assistant-bubble: #FFFCF9;
+  --color-border: #E8E0D6;
+  --color-border-soft: rgba(212, 120, 92, 0.16);
+  --color-code-bg: #F5F0EB;
+  --color-danger: #C94A4A;
+  --color-danger-hover: #B03A3A;
+  --color-danger-bg: rgba(201, 74, 74, 0.08);
+  --color-success: #5A9E6F;
+  /* 圆角与缓动两边逐字相同，没动 */
   --radius-sm: 8px;
   --radius-md: 14px;
   --radius-lg: 20px;
   --radius-xl: 28px;
   --radius-full: 9999px;
-  /* 深色底上阴影本来就看不见，真正起作用的是描边与辉光 —— 阴影留作层次，不承担信息 */
-  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
-  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4), 0 1px 2px rgba(0, 0, 0, 0.3);
-  --shadow-md: 0 4px 14px rgba(0, 0, 0, 0.45);
-  --shadow-lg: 0 8px 28px rgba(0, 0, 0, 0.5);
-  --shadow-xl: 0 18px 48px rgba(0, 0, 0, 0.62);
-  --glow-accent: 0 0 24px rgba(91, 141, 239, 0.28);
+  /* 浅色底上阴影是真的在起作用的（不像深色底那样可有可无），且必须带暖色 —— 照 Giftia */
+  --shadow-xs: 0 1px 2px rgba(45, 36, 32, 0.04);
+  --shadow-sm: 0 1px 3px rgba(45, 36, 32, 0.06), 0 1px 2px rgba(45, 36, 32, 0.04);
+  --shadow-md: 0 4px 12px rgba(45, 36, 32, 0.06), 0 2px 4px rgba(45, 36, 32, 0.04);
+  --shadow-lg: 0 8px 24px rgba(45, 36, 32, 0.08), 0 2px 8px rgba(45, 36, 32, 0.04);
+  --shadow-xl: 0 16px 40px rgba(45, 36, 32, 0.10), 0 4px 12px rgba(45, 36, 32, 0.06);
+  --glow-accent: 0 0 24px rgba(212, 120, 92, 0.22);
   /* 拉丁字形先交给自托管的 Hanken Grotesk，**中文再由后面那串中文字体接住** ——
      它不是"拉丁专用"，浏览器本来就逐字形回退，所以中文用户看到的仍是苹方/雅黑。 */
   --font-body: 'Hanken Grotesk', 'Segoe UI', 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
@@ -90,11 +94,11 @@
   --ease-bounce: cubic-bezier(0.34, 1.56, 0.64, 1);
   /* 电影化转场的缓动：位移与缩放都很小，模糊才是主角。 */
   --ease-cinema: cubic-bezier(0.22, 1, 0.36, 1);
-  /* 玻璃高光：上沿一道，下沿一道，中间空 —— 见 .liquid-glass */
+  /* 玻璃高光：上沿白、下沿暖 —— 浅色底上整圈白就看不出面板边界了。见 .liquid-glass */
   --glass-edge: linear-gradient(180deg,
-    rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.13) 22%,
+    rgba(255, 255, 255, 0.95) 0%, rgba(255, 255, 255, 0.45) 22%,
     rgba(255, 255, 255, 0) 46%, rgba(255, 255, 255, 0) 58%,
-    rgba(255, 255, 255, 0.10) 80%, rgba(255, 255, 255, 0.34) 100%);
+    rgba(45, 36, 32, 0.05) 80%, rgba(45, 36, 32, 0.10) 100%);
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -166,12 +170,15 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
    它的导航角标就是这么画的。那个站是个提示词画廊，卡片只给预览图和
    "Unlock prompt"，页面上没有可读的 CSS；后来给它挂的组件名都是错的，已删。）
 
+   ⚠️ **这是全站唯一有意偏离 Giftia 的地方**：它那边面板是不透明实色，
+   我们这里是半透明 + backdrop-filter —— 因为要保留星空，面板实色的话
+   星空就只剩消息区一条缝。底色因此用 `--color-glass`（半透明白）而不是它的 `--color-surface`。
+
    ⚠️ 只给**容器**用（侧栏、顶栏、输入框、弹层）。消息气泡不要用：
    每条都加 backdrop-filter 就是每一条一个合成层，长会话会明显变卡。 */
 .liquid-glass {
   position: relative;
-  background: rgba(255, 255, 255, 0.012);
-  background-blend-mode: luminosity;
+  background: var(--color-glass);
   backdrop-filter: blur(18px) saturate(1.2);
   -webkit-backdrop-filter: blur(18px) saturate(1.2);
   border: none;
@@ -206,7 +213,10 @@ button { cursor: pointer; border: none; background: none; color: inherit; }
 /* ── 弹层（通用） ── */
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 200;
-  background: rgba(3, 6, 14, 0.66);
+  /* 浅色底上不能用近黑的 veil（那是深色主题的做法）—— 照 Giftia：暖色薄纱 + 轻模糊 */
+  background: rgba(45, 36, 32, 0.25);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   display: flex; align-items: center; justify-content: center;
   padding: 24px;
   animation: fadeIn 0.16s var(--ease-out);

@@ -186,8 +186,8 @@ async function onDelete(id: string, ev: Event) {
 }
 @keyframes brandSheen { to { transform: rotate(360deg); } }
 @keyframes brandGlow {
-  0%, 100% { box-shadow: 0 0 12px rgba(91, 141, 239, 0.25); }
-  50%      { box-shadow: 0 0 22px rgba(108, 92, 231, 0.45); }
+  0%, 100% { box-shadow: 0 0 12px rgba(212, 120, 92, 0.22); }
+  50%      { box-shadow: 0 0 22px rgba(232, 168, 124, 0.42); }
 }
 .brand-name { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }
 .brand-sub { font-size: 11.5px; color: var(--color-text-muted); font-weight: 500; }
@@ -287,16 +287,12 @@ async function onDelete(id: string, ev: Event) {
 .item-action.danger:hover { color: var(--color-danger); background: var(--color-danger-bg); }
 
 .side-foot { padding: 12px 14px 16px; border-top: 1px solid var(--color-border); }
+/* 照 Giftia 的 .sidebar-action-btn：无背景，悬停才浮出色块。 */
 .foot-btn {
   width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px;
-  padding: 10px; border-radius: var(--radius-md);
-  border: 1px solid var(--color-border); background: var(--color-glass);
-  font-size: 13px; font-weight: 600; color: var(--color-text-dim);
-  transition: border-color 0.16s, color 0.16s, background 0.16s, box-shadow 0.2s;
+  padding: 7px 10px; border-radius: var(--radius-sm);
+  font-size: 13px; color: var(--color-text-dim);
+  transition: background 0.15s, color 0.15s;
 }
-.foot-btn:hover { box-shadow: var(--glow-accent); }
-.foot-btn:hover {
-  border-color: var(--color-accent); color: var(--color-accent);
-  background: var(--color-accent-subtle);
-}
+.foot-btn:hover { background: var(--color-surface-hover); color: var(--color-accent); }
 </style>

@@ -182,44 +182,29 @@ function copy(): void {
 }
 .user .bubble {
   background: var(--color-user-bubble);
-  border: 1px solid var(--color-border-soft);
   border-radius: var(--radius-lg);
   border-bottom-right-radius: 4px;
   color: var(--color-text);
 }
-/* 助手气泡的描边用 .liquid-glass 那套渐变环，但**不加 backdrop-filter**：
-   每条消息一个合成层，长会话会明显变卡。环本身是纯绘制，便宜得多。 */
+/* 浅色版照 Giftia：助手气泡是**实色 + 1px 描边**。
+   原来那圈玻璃渐变环（`--glass-edge`）在近白的气泡上只剩一条不对称的暖线 ——
+   白高光看不见、暖阴影留一半，反而像脏边。 */
 .assistant .bubble {
   position: relative;
   background: var(--color-assistant-bubble);
-  border: none;
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
   border-bottom-left-radius: 4px;
   color: var(--color-text);
 }
-.assistant .bubble::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 1px;
-  background: var(--glass-edge);
-  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  -webkit-mask-composite: xor;
-  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
-  mask-composite: exclude;
-  opacity: 0.5;
-  pointer-events: none;
-}
-/* 正在生成的那一条：描边亮起来 + 外泛蓝光，好让"还在写"和"写完了"一眼可分。
+/* 正在生成的那一条：外泛暖光，好让"还在写"和"写完了"一眼可分。
    只给最后一条加 —— 历史消息不该跟着闪。 */
-.assistant .bubble.is-streaming::before { opacity: 1; }
 .assistant .bubble.is-streaming {
   animation: bubbleGlow 2.8s ease-in-out infinite;
 }
 @keyframes bubbleGlow {
-  0%, 100% { box-shadow: var(--shadow-sm), 0 0 0 rgba(91, 141, 239, 0); }
-  50%      { box-shadow: var(--shadow-sm), 0 0 26px rgba(91, 141, 239, 0.34); }
+  0%, 100% { box-shadow: var(--shadow-sm), 0 0 0 rgba(212, 120, 92, 0); }
+  50%      { box-shadow: var(--shadow-sm), 0 0 26px rgba(212, 120, 92, 0.28); }
 }
 
 /* ── 末尾的三块状态 ──
@@ -249,7 +234,7 @@ function copy(): void {
   padding: 9px 12px;
   border-radius: var(--radius-sm);
   background: var(--color-danger-bg);
-  border: 1px solid rgba(240, 113, 120, 0.34);
+  border: 1px solid rgba(201, 74, 74, 0.34);
   font-size: 13px;
   line-height: 1.55;
   color: var(--color-danger);
@@ -269,7 +254,7 @@ function copy(): void {
   font-size: 12px; font-weight: 600;
   transition: background 0.16s var(--ease-out);
 }
-.err-retry:hover { background: rgba(240, 113, 120, 0.18); }
+.err-retry:hover { background: rgba(201, 74, 74, 0.12); }
 
 /* 用户中止。与错误分开：中止是**用户自己**的决定，不该用告警色吓他。 */
 .bubble-stopped {
@@ -318,18 +303,17 @@ function copy(): void {
   box-shadow: 0 0 0 3px var(--color-accent-subtle);
 }
 .edit-actions { display: flex; gap: 8px; justify-content: flex-end; }
+/* 照 Giftia 的 .dialog-btn：小圆角 + 纯色，无渐变无光晕。 */
 .edit-btn {
-  padding: 6px 16px; border-radius: var(--radius-full);
+  padding: 6px 16px; border-radius: var(--radius-sm);
   font-size: 13px; font-weight: 600;
-  transition: background 0.16s var(--ease-out), color 0.16s var(--ease-out);
+  transition: background 0.15s var(--ease-out), transform 0.15s var(--ease-out);
 }
-.edit-btn.ghost { color: var(--color-text-dim); border: 1px solid var(--color-border); }
-.edit-btn.ghost:hover { color: var(--color-text); }
-.edit-btn.primary {
-  background: linear-gradient(120deg, var(--color-accent), var(--color-nebula-1));
-  color: var(--color-accent-contrast);
-  box-shadow: 0 2px 12px var(--color-accent-glow);
-}
+.edit-btn:active { transform: scale(0.97); }
+.edit-btn.ghost { background: var(--color-border); color: var(--color-text); }
+.edit-btn.ghost:hover { background: var(--color-surface-hover); }
+.edit-btn.primary { background: var(--color-accent); color: var(--color-accent-contrast); }
+.edit-btn.primary:hover { background: var(--color-accent-hover); }
 
 /* Markdown 排版 */
 .bubble :deep(p) { margin: 6px 0; }

@@ -56,16 +56,17 @@ function enable(): void {
 .motion-notice-icon { color: var(--color-nebula-2); }
 .motion-notice-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+/* 照 Giftia 的 .dialog-btn--primary：纯色 + 小圆角。 */
 .motion-notice-btn {
   flex-shrink: 0;
-  padding: 5px 14px; border-radius: var(--radius-full);
-  background: linear-gradient(120deg, var(--color-accent), var(--color-nebula-1));
+  padding: 5px 14px; border-radius: var(--radius-sm);
+  background: var(--color-accent);
   color: var(--color-accent-contrast);
   font-size: 12.5px; font-weight: 600;
-  transition: transform 0.16s var(--ease-out), box-shadow 0.2s var(--ease-out);
-  box-shadow: 0 2px 12px var(--color-accent-glow);
+  transition: background 0.15s var(--ease-out), transform 0.15s var(--ease-out);
 }
-.motion-notice-btn:hover { transform: translateY(-1px); box-shadow: 0 4px 18px var(--color-accent-glow); }
+.motion-notice-btn:hover { background: var(--color-accent-hover); }
+.motion-notice-btn:active { transform: scale(0.97); }
 
 .motion-notice-x {
   flex-shrink: 0; width: 22px; height: 22px; border-radius: 50%;

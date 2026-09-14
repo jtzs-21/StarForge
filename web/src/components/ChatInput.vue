@@ -66,7 +66,11 @@ function onKeydown(e: KeyboardEvent) {
           重试
         </button>
         <button v-if="state.streaming" class="ghost-btn" title="停止生成" @click="stop()">停止</button>
-        <button v-else class="send-btn" :disabled="!text.trim()" @click="submit">发送</button>
+        <button v-else class="send-btn" :disabled="!text.trim()" title="发送" @click="submit">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
+          </svg>
+        </button>
       </div>
     </div>
     <StatsBar />
@@ -96,7 +100,7 @@ function onKeydown(e: KeyboardEvent) {
   content: '';
   position: absolute;
   top: 0; left: 0; width: 45%; height: 100%;
-  background: linear-gradient(100deg, transparent, rgba(91, 141, 239, 0.16), transparent);
+  background: linear-gradient(100deg, transparent, rgba(212, 120, 92, 0.14), transparent);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.3s var(--ease-out);
@@ -120,32 +124,30 @@ function onKeydown(e: KeyboardEvent) {
 
 .composer-actions { display: flex; gap: 8px; flex-shrink: 0; }
 
+/* 照 Giftia 的 .chat-input-send：圆形 + 纯色 accent（原先是渐变胶囊）。
+   内容也从「发送」两字换成纸飞机图标，靠 title 兜住可访问名。 */
 .send-btn {
-  padding: 10px 22px; border-radius: var(--radius-lg);
-  /* 蓝→青的星云渐变，悬停时把渐变推过去一点 —— 按钮有一点点"活"的感觉，
-     但位移很小，不抢眼 */
-  background: linear-gradient(120deg, var(--color-accent) 0%, var(--color-nebula-1) 50%, var(--color-accent) 100%);
-  background-size: 200% 100%;
-  background-position: 0% 50%;
+  width: 34px; height: 34px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--color-accent);
   color: var(--color-accent-contrast);
-  font-size: 14px; font-weight: 600;
-  box-shadow: 0 2px 12px var(--color-accent-glow);
-  transition: background-position 0.5s var(--ease-out), transform 0.16s var(--ease-out),
+  box-shadow: 0 2px 8px var(--color-accent-glow);
+  transition: background 0.2s var(--ease-out), transform 0.2s var(--ease-out),
               box-shadow 0.2s var(--ease-out);
 }
 .send-btn:hover:not(:disabled) {
-  background-position: 100% 50%;
-  transform: translateY(-1px);
-  box-shadow: 0 4px 20px var(--color-accent-glow);
+  background: var(--color-accent-hover);
+  box-shadow: 0 3px 14px var(--color-accent-glow);
+  transform: scale(1.06);
 }
-.send-btn:active:not(:disabled) { transform: translateY(0) scale(0.98); }
-.send-btn:disabled { opacity: 0.42; cursor: not-allowed; box-shadow: none; }
+.send-btn:active:not(:disabled) { transform: scale(0.96); }
+.send-btn:disabled { opacity: 0.35; cursor: not-allowed; box-shadow: none; }
 
+/* 照 Giftia 的 .sidebar-action-btn：无背景，悬停才浮出色块。 */
 .ghost-btn {
-  padding: 10px 18px; border-radius: var(--radius-lg);
-  border: 1px solid var(--color-border); background: transparent;
-  font-size: 14px; font-weight: 600; color: var(--color-text-dim);
-  transition: border-color 0.16s, color 0.16s;
+  padding: 7px 12px; border-radius: var(--radius-sm);
+  font-size: 13px; color: var(--color-text-dim);
+  transition: background 0.15s, color 0.15s;
 }
-.ghost-btn:hover { border-color: var(--color-accent); color: var(--color-accent); }
+.ghost-btn:hover { background: var(--color-surface-hover); color: var(--color-accent); }
 </style>

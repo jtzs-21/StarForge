@@ -467,19 +467,19 @@ watch(messages, async () => {
   overflow: hidden;
   background:
     repeating-linear-gradient(177deg,
-      rgba(255, 255, 255, 0.11) 0 4px, rgba(255, 255, 255, 0) 4px 10px,
-      rgba(0, 0, 0, 0.13) 10px 13px, rgba(0, 0, 0, 0) 13px 24px),
+      rgba(255, 255, 255, 0.16) 0 4px, rgba(255, 255, 255, 0) 4px 10px,
+      rgba(0, 0, 0, 0.10) 10px 13px, rgba(0, 0, 0, 0) 13px 24px),
     radial-gradient(circle at 34% 30%,
-      #9CBEFF 0%, #4C72C8 30%, #1E3060 64%, #0A1024 100%);
-  box-shadow: inset -9px -7px 20px rgba(0, 0, 0, 0.62), 0 0 44px rgba(91, 141, 239, 0.32);
+      #F6D9BE 0%, #E0A47C 30%, #A85F3F 64%, #47261A 100%);
+  box-shadow: inset -9px -7px 20px rgba(0, 0, 0, 0.45), 0 0 44px var(--color-accent-glow);
 }
 /* 大红斑从东向西掠过 —— 这颗行星在自转，靠的是它。
    两端淡出：不然会看到斑点在一个硬边上凭空出现又凭空消失。 */
 .planet-spot {
   position: absolute; top: 47%; left: 0;
   width: 16px; height: 10px; border-radius: 50%;
-  background: rgba(255, 156, 110, 0.9);
-  box-shadow: 0 0 9px rgba(255, 150, 100, 0.7);
+  background: rgba(150, 62, 38, 0.9);
+  box-shadow: 0 0 9px rgba(150, 62, 38, 0.6);
   animation: spotTransit 10s linear infinite;
 }
 @keyframes spotTransit {
@@ -502,7 +502,7 @@ watch(messages, async () => {
   margin-top: calc(var(--size) / -2); margin-left: calc(var(--size) / -2);
   border-radius: 50%;
   background: var(--color-text-dim);
-  box-shadow: 0 0 9px rgba(190, 214, 255, 0.85);
+  box-shadow: 0 0 9px rgba(255, 236, 220, 0.9);
 }
 .m1 { inset: -16px; --spin: 13s; --size: 6px; }
 .m2 { inset: 4px; --spin: 8.5s; --size: 4px; animation-direction: reverse; }
@@ -550,25 +550,19 @@ watch(messages, async () => {
 /* 鼠标放上去就停：想点某一颗时它不该从指下跑掉 */
 .welcome-marquee:hover .marquee-track { animation-play-state: paused; }
 
+/* 照 Giftia 的 .dialog-btn--secondary：纯色底 + 小圆角（Giftia 没有等价物，
+   取它那一档"次级按钮"的写法）。 */
 .mq-chip {
   flex-shrink: 0;
   margin-right: 10px;              /* 用 margin 不用 gap，见上面 */
   padding: 6px 14px;
-  border-radius: var(--radius-full);
-  background: var(--color-glass);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  border: 1px solid var(--color-border-soft);
-  font-size: 12.5px; color: var(--color-text-dim);
+  border-radius: var(--radius-sm);
+  background: var(--color-border); color: var(--color-text-dim);
+  font-size: 12.5px;
   white-space: nowrap;
-  transition: color 0.18s var(--ease-out), border-color 0.18s var(--ease-out),
-              transform 0.18s var(--ease-out);
+  transition: background 0.15s var(--ease-out), color 0.15s var(--ease-out);
 }
-.mq-chip:hover {
-  color: var(--color-text);
-  border-color: var(--color-accent);
-  transform: translateY(-2px);
-}
+.mq-chip:hover { background: var(--color-surface-hover); color: var(--color-accent); }
 
 /* ── 思考态 ── */
 .chat-thinking {
@@ -586,8 +580,8 @@ watch(messages, async () => {
   animation: avatarGlow 2.4s ease-in-out infinite;
 }
 @keyframes avatarGlow {
-  0%, 100% { box-shadow: 0 0 14px rgba(91, 141, 239, 0.22); }
-  50%      { box-shadow: 0 0 24px rgba(91, 141, 239, 0.5); }
+  0%, 100% { box-shadow: 0 0 14px rgba(212, 120, 92, 0.20); }
+  50%      { box-shadow: 0 0 24px rgba(212, 120, 92, 0.42); }
 }
 .chat-thinking-bubble {
   display: flex; flex-direction: column; gap: 8px;

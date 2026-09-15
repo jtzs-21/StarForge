@@ -28,7 +28,7 @@ def _build_llm() -> ChatDeepSeek:
     )
 
 
-SEARCH_LIMIT = 6  # 每次问答最多允许的搜索类工具调用次数
+SEARCH_LIMIT = 3  # 每次问答最多允许的搜索类工具调用次数
 
 # 下面三段是**搜索版**（enable_search=True）的提示词片段，提成常量是为了可测：
 # 编译后的 agent 取不到提示词文本，而"搜索版不许留'记忆够就别搜'的出口"这条
@@ -73,7 +73,7 @@ def _build_middleware(enable_search: bool, route: str):
     # 基于已有资料生成最终回答（"end"会直接跳结束，跳过生成回答导致无输出、supervisor 反复路由）
     return [
         ToolCallLimitMiddleware(tool_name="search_web", run_limit=SEARCH_LIMIT, exit_behavior="continue"),
-        ToolCallLimitMiddleware(tool_name="fetch_web_page", run_limit=SEARCH_LIMIT, exit_behavior="continue"),
+        ToolCallLimitMiddleware(tool_name="fetch_web_page", run_limit=6, exit_behavior="continue"),
         *base,
     ]
 

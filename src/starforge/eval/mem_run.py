@@ -4,8 +4,8 @@
     python -m starforge.eval.mem_run                    # 真实跑（调 LLM + judge），每条 3 次
     python -m starforge.eval.mem_run --repeat 1         # 快速看一次
     python -m starforge.eval.mem_run --mock             # 离线：不调 LLM，验证打分框架
-    python -m starforge.eval.mem_run --out eval-runs/baseline
-    python -m starforge.eval.mem_run --compare eval-runs/baseline/summary.json
+    python -m starforge.eval.mem_run --out data/eval-runs/baseline
+    python -m starforge.eval.mem_run --compare data/eval-runs/baseline/summary.json
 
 跑在独立沙箱集合（memq_ 前缀）上，结束即 drop，不碰生产记忆库。
 """
@@ -31,7 +31,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mock", action="store_true", help="离线：跳过 LLM 与 judge，验证打分框架")
     p.add_argument("--no-judge", action="store_true", help="不调 judge，只用确定性项（按权重重归一）")
     p.add_argument("--keep", action="store_true", help="保留沙箱集合供检查（默认跑完 drop）")
-    p.add_argument("--out", help="结果目录（默认 eval-runs/memq-时间戳）")
+    p.add_argument("--out", help="结果目录（默认 data/eval-runs/memq-时间戳）")
     p.add_argument("--compare", help="与基线 summary.json 对比，打印 delta")
     return p.parse_args()
 
@@ -117,8 +117,10 @@ def main() -> int:
         baseline = json.loads(Path(args.compare).read_text(encoding="utf-8"))
     render(summary, baseline)
 
+    # 同 run.py：默认落到项目根的 data/eval-runs/，不写进源码包
     out = Path(args.out) if args.out else (
-        Path(__file__).parent / "eval-runs" / f"memq-{datetime.now():%Y-%m-%dT%H-%M-%S}")
+        Path(__file__).resolve().parents[3] / "data" / "eval-runs"
+        / f"memq-{datetime.now():%Y-%m-%dT%H-%M-%S}")
     persist(out, {
         "started_at": datetime.now().isoformat(),
         "mode": "mock" if args.mock else "real",

@@ -6,7 +6,7 @@ from fastapi.responses import StreamingResponse
 
 from starforge.config import settings
 from starforge.schemas.ask import AskRequest, AskResponse
-from starforge.multiagent import build_multiagent, stream_answer, delete_thread, format_review
+from starforge.orchestration.multiagent import build_multiagent, stream_answer, delete_thread, format_review
 
 logger = logging.getLogger("starforge")
 

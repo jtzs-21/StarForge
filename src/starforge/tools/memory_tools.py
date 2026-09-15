@@ -15,7 +15,7 @@ import logging
 
 from langchain_core.tools import tool
 
-from starforge.memory import save_research, search_research
+from starforge.sources.memory import save_research, search_research
 
 logger = logging.getLogger("starforge")
 

@@ -53,9 +53,9 @@ class EvalRunner:
 
     async def _run_real(self, cases: list[EvalCase]) -> list[dict]:
         from langgraph.checkpoint.memory import InMemorySaver
-        from starforge.cache import set_semantic_cache
+        from starforge.core.cache import set_semantic_cache
         from starforge.middleware.logger import set_trajectory_recorder
-        from starforge.multiagent import build_multiagent, set_memory_persistence
+        from starforge.orchestration.multiagent import build_multiagent, set_memory_persistence
 
         # 测评每题独立会话、跑完即弃，用内存 saver——不写持久化 Redis（避免大量 checkpoint 污染）
         graph = await build_multiagent(checkpointer=InMemorySaver())
@@ -183,7 +183,7 @@ class EvalRunner:
 
 def seed_memories() -> None:
     """预置种子记忆到 Milvus，并回验是否命中（真实模式 seeded 题依赖）。"""
-    from starforge.memory import save_research, search_research
+    from starforge.sources.memory import save_research, search_research
 
     logger.info("预置种子记忆…")
     for s in SEEDS:

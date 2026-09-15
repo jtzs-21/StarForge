@@ -18,7 +18,7 @@ reasoning_content 而 content 为空，且低 max_tokens 会稳定截断 JSON。
 import logging
 
 from starforge.config import settings
-from starforge.textutil import extract_json
+from starforge.core.textutil import extract_json
 
 logger = logging.getLogger("starforge.eval")
 

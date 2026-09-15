@@ -109,7 +109,7 @@ LangGraph 内建的 `Overwrite` 实现（见 `summarize_node`）—— 于是"�
 （原先那道证据门控已于 2026-09-12 删除）。
 
 ⚠️ **换回 mem0 引入了两类静默失败**，都有测试守着
-（`tests/test_mem0_compat.py`）：它的**英文**词形还原会把含数字的中文从第一个
+（`tests/memory/test_mem0_compat.py`）：它的**英文**词形还原会把含数字的中文从第一个
 ASCII 边界截断、而残片会覆盖 `text` 字段（已打补丁中和）；它的
 `search()` 参数名是 `top_k`，传 `limit=` 会被 `**kwargs` **静默吞掉**、不报错。
 
@@ -121,7 +121,7 @@ mem0 的抽取输出里压根没有 sources 字段。现在一个主题存一份
 
 这套改写有量化验证（`eval/mem_run.py`，4 条 fixture × 3 次取均值）：
 **0.663 → 0.915**，四个 fixture 均提升，语言漂移 4/12 → 0/12，平均 recall 0.711 → 0.875。
-存档 `eval-runs/baseline-memq2` 与 `eval-runs/after-all`（都是 `mode=real, repeat=3, judge=True`，
+存档 `data/eval-runs/baseline-memq2` 与 `data/eval-runs/after-all`（都是 `mode=real, repeat=3, judge=True`，
 条件一致才可比 —— judge 不可用时权重会重新归一）。详见
 [docs/2026-09-11-changes.md](docs/2026-09-11-changes.md) 第三节。
 
@@ -241,9 +241,9 @@ python -m pytest -q
 # 2. 端到端测评（40 题，真实调用 agent + 搜索 + judge，约 1 小时）
 python -m starforge.eval.run --seed --clean-redis
 python -m starforge.eval.run --mock          # 离线验证判定引擎，秒级
-#    跑完在 eval-runs/<时间戳>/ 出 report.md 与 summary.json
+#    跑完在 data/eval-runs/<时间戳>/ 出 report.md 与 summary.json
 #    每题增量落盘：跑到一半被 Ctrl-C / 余额耗尽时，已跑完的题还在
-#    最近一次：40/40，均分 1.00，INVALID 0（eval-runs/stage7-full）
+#    最近一次：40/40，均分 1.00，INVALID 0（data/eval-runs/stage7-full）
 #    **但要连同这条一起读**：这 40 题全是 stage=neutral 的冷库题，
 #    seed_topic / expects_memory_high 一个都没用上（--seed 预置了种子记忆，
 #    但没有一道题会去消费它们）。所以它是**冷库场景**的回归网
@@ -284,19 +284,38 @@ cd web && npm run smoke
 ## 目录结构
 
 ```
+main.py                 启动入口（python main.py）
+data/                   运行时数据，整个目录不入库
+                        记忆库 starforge_memory.db / 日志 logs/ / 评测产物 eval-runs/
+                        （星历 de421.bsp 不在这里，由 skyfield-data 依赖提供）
+
 src/starforge/
 ├── api.py              FastAPI 应用（含前端产物托管）
-├── multiagent.py       LangGraph 图：18 个节点 + 路由函数 + 流式事件
-├── agents.py           各专家 agent 的构建（模型/工具/中间件/提示词）
-├── store.py            Milvus 直连：集合 schema（中文 analyzer + BM25）+ 管理查询
-├── astronomy.py        观星计算：Skyfield 定位 + 日落/月照（确定性）
-├── memory.py           记忆对外 API：Mem0 写入/检索 + 画像/衰减
-├── textutil.py         生产与评测共用的文本工具（JSON 容错解析 / bigram / 来源抽取）
-├── tools/              工具定义（搜索/抓取/NASA/观测）
-│   └── contract.py     工具失败契约：失败时统一返回哨兵
+├── config.py           .env 配置项定义
+├── core/               基础设施：与业务无关，各层都可依赖
+│   ├── cache.py            Redis 缓存 + 语义缓存
+│   ├── store.py            Milvus 直连：集合 schema（中文 analyzer + BM25）+ 管理查询
+│   ├── textutil.py         生产与评测共用的文本工具（JSON 容错解析 / bigram / 来源抽取）
+│   └── exception_handlers.py
+├── sources/            外部数据源：向进程之外取数据的地方
+│   ├── almanac.py          万年历（apihz.cn）：农历 / 节气 / 值日星宿
+│   ├── astronomy.py        观星计算：Skyfield 定位 + 日落/月照（确定性）
+│   ├── nasa.py             NASA APOD / NEO
+│   └── memory.py           记忆对外 API：Mem0 写入/检索 + 画像/衰减
+├── orchestration/      编排：谁能被调用、按什么顺序调用
+│   ├── agents.py           各专家 agent 的构建（模型/工具/中间件/提示词）
+│   └── multiagent.py       LangGraph 图：18 个节点 + 路由函数 + 流式事件
+├── tools/              工具定义（搜索/抓取/NASA/观测/历法/记忆）
+│   └── contract.py         工具失败契约：失败时统一返回哨兵
 ├── middleware/         日志与安全中间件
 ├── routers/            HTTP 端点
 └── eval/               测评与度量
+
+tests/                  按被测对象分组，与源码结构对应
+├── conftest.py         统一把 src/ 加进 import 路径（各测试文件不再自己算层级）
+├── memory/  storage/   记忆层 / 缓存与存储
+├── eval/    agent/     评测 / 编排与提示词
+└── domain/  api/       领域计算（天文/历法/搜索/文本）/ HTTP 层
 
 web/                    Vue 3 + TypeScript + Vite 前端
 ├── src/components/     ChatArea / ConversationList / MessageBubble / ChatInput
@@ -311,7 +330,14 @@ web/                    Vue 3 + TypeScript + Vite 前端
 ├── public/fonts/       自托管字体（woff2）
 └── scripts/smoke.mjs   浏览器冒烟测试（69 项）
 
-docs/                   改动记录、记忆系统、测评说明
+docs/                   文档
+├── changes/            逐次改动记录（按日期）
+├── stages/             阶段文档（按阶段号）
+├── reports/            专项分析报告
+├── learning/           早期学习笔记
+├── superpowers/        设计稿与计划
+└── *.md                README（导读 + 旧路径对照表）+ 三份总纲
+                        agent-eval / agent-eval-v2 / memory-system
 ```
 
 ## 已知限制

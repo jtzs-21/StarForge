@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from starforge.config import settings
-from starforge.exception_handlers import register_exception_handlers
+from starforge.core.exception_handlers import register_exception_handlers
 from starforge.middleware.auth import BearerAuthMiddleware
 from starforge.routers import ask, memory
 
@@ -29,7 +29,7 @@ async def lifespan(app: FastAPI):
     # 日志系统无关。于是"应用日志根本没配上"与"应用起来了但没话说"看起来一模一样。
     # 2026-09-12 排查"启动怎么看不到日志"时，就是因为少了这一行而要一路查到进程列表。
     # 局部导入：本模块的 `memory` 是 routers.memory（路由），不是记忆层，名字会撞。
-    from starforge.memory import COLLECTION
+    from starforge.sources.memory import COLLECTION
     logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
     yield
 

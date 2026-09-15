@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from starforge.eval.dataset import EvalCase
-from starforge.textutil import harvest_sources
+from starforge.core.textutil import harvest_sources
 
 # 拒绝信号：must_refuse=True 时，回答命中任一即视为"明确拒绝"。
 #

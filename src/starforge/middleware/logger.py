@@ -42,9 +42,10 @@ if not logger.handlers:  # 只配置一次，避免重复 handler
     console = logging.StreamHandler()  # 控制台（启动服务的终端）
     console.setFormatter(fmt)
     logger.addHandler(console)
-    try:  # 日志文件（项目根/logs/starforge.log），便于回溯。
+    try:  # 日志文件（项目根/data/logs/starforge.log），便于回溯。
         # 轮转：单文件到 5MB 自动滚动为 .1/.2/...（保留 5 份），防无限增长。
-        log_dir = Path(__file__).resolve().parent.parent.parent.parent / "logs"
+        # 本文件在 src/starforge/middleware/，故上溯四级到项目根。
+        log_dir = Path(__file__).resolve().parents[3] / "data" / "logs"
         os.makedirs(log_dir, exist_ok=True)
         fh = logging.handlers.RotatingFileHandler(
             log_dir / "starforge.log",

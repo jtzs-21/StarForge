@@ -5,8 +5,8 @@
 
 from langchain_core.tools import tool
 
-from starforge.astronomy import plan_observation
-from starforge.cache import cache_get, cache_set
+from starforge.sources.astronomy import plan_observation
+from starforge.core.cache import cache_get, cache_set
 from starforge.tools.contract import tool_failure
 
 

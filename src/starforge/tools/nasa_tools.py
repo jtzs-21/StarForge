@@ -5,8 +5,8 @@
 
 from langchain_core.tools import tool
 
-from starforge.cache import cache_get, cache_set
-from starforge.nasa import apod, neo_browse
+from starforge.core.cache import cache_get, cache_set
+from starforge.sources.nasa import apod, neo_browse
 from starforge.tools.contract import tool_failure
 
 

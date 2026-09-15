@@ -22,7 +22,7 @@ from pathlib import Path
 
 import yaml
 
-from starforge.textutil import bigram_overlap, extract_json
+from starforge.core.textutil import bigram_overlap, extract_json
 
 logger = logging.getLogger("starforge.eval.memory")
 
@@ -104,7 +104,7 @@ def _safe_name(s: str) -> str:
 
 @contextmanager
 def sandbox(name: str, keep: bool = False):
-    """把 starforge.memory 临时指向沙箱集合，退出时还原并 drop。
+    """把 starforge.sources.memory 临时指向沙箱集合，退出时还原并 drop。
 
     **进和出都必须 `M.reset_memory()`**（2026-09-12 换回 mem0 后新增）：
     mem0 的 `Memory` 实例在**构造时**就把 `collection_name` 固定下来了，
@@ -119,7 +119,7 @@ def sandbox(name: str, keep: bool = False):
 
     安全闸：只 drop 名字带 `memq_` 前缀的集合——即使逻辑出错也不会碰到生产库。
     """
-    import starforge.memory as M
+    import starforge.sources.memory as M
 
     if not name.startswith(SANDBOX_PREFIX):
         raise RuntimeError(f"沙箱集合名必须以 {SANDBOX_PREFIX} 开头，收到 {name!r}")
@@ -175,8 +175,8 @@ def write_fixture(fixture: MemFixture, uid: str, mock: bool = False) -> list[str
     mock：跳过 LLM，直接把原文当记忆写入。它必然过不了 compression_ok——
     正好用来验证打分代码抓得住"不提炼、原样存"这条降级路径。
     """
-    import starforge.multiagent as MA
-    from starforge.memory import list_research, save_research
+    import starforge.orchestration.multiagent as MA
+    from starforge.sources.memory import list_research, save_research
 
     if mock:
         # infer=False：逐字存原文，不做任何提炼。这条路径要的正是"不提炼"的结果。
@@ -191,7 +191,7 @@ def write_fixture(fixture: MemFixture, uid: str, mock: bool = False) -> list[str
 
 
 # ── 中文近似匹配（无分词器） ───────────────────────────────────────────────
-# bigram 与包含度**从 starforge.textutil 共用**，不在这里另写一份：
+# bigram 与包含度**从 starforge.core.textutil 共用**，不在这里另写一份：
 # 这里算的是「判据」，extraction 那边算的是「被测对象」，两边各写一份会静默分叉。
 
 
@@ -357,7 +357,7 @@ def score(fixture: MemFixture, stored: list[str], use_judge: bool = True) -> dic
 def run_fixture(fixture: MemFixture, repeat: int, mock: bool, use_judge: bool,
                 keep: bool = False) -> list[dict]:
     """对一条 fixture 跑 repeat 次（每次一个全新沙箱集合），返回每次的结果。"""
-    import starforge.memory as M
+    import starforge.sources.memory as M
 
     if M.COLLECTION == PROD_COLLECTION:
         logger.info("当前指向生产集合，切到沙箱运行")
@@ -374,13 +374,13 @@ def run_fixture(fixture: MemFixture, repeat: int, mock: bool, use_judge: bool,
                 logger.warning("[%s#%d] 写入失败: %s", fixture.id, i, exc)
                 stored = []
             # 画像不该被碰：沙箱 uid 独立，断言它仍为空
-            from starforge.memory import load_profiles
+            from starforge.sources.memory import load_profiles
             assert load_profiles(uid) == [], "沙箱运行污染了用户画像"
         # 主题来源表（SQLite）没有集合维度，只能靠 scope 隔离 ——
         # 出沙箱后确认**它自己那个作用域**没留下东西。
         # 注意断言的是沙箱 scope，不是生产 scope：生产库里本来就可能真有
         # 同名主题（真人问过"卡尔·萨根"），拿它做断言会误报。
-        from starforge.memory import load_topic_sources
+        from starforge.sources.memory import load_topic_sources
         assert load_topic_sources(fixture.topic, scope=name) == ([], 0.0), \
             "沙箱 teardown 没清掉自己写的主题来源"
         res = score(fixture, stored, use_judge=use_judge and not mock)

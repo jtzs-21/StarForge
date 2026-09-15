@@ -35,13 +35,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--detail", action="store_true", help="额外打印逐 check 明细")
     p.add_argument("--seed", action="store_true", help="先预置种子记忆（seeded 题依赖，仅真实模式）")
     p.add_argument("--clean-redis", action="store_true", help="跑前清空 qa/semantic/mem 缓存（仅真实模式）")
-    p.add_argument("--out", help="结果保存目录（默认 eval-runs/时间戳）")
+    p.add_argument("--out", help="结果保存目录（默认 data/eval-runs/时间戳）")
     return p.parse_args()
 
 
 def flush_redis() -> None:
     """删掉 qa:*/semantic:*/mem:* 前缀的键，避免跨运行缓存"备忘录化"。"""
-    from starforge.cache import _get_redis
+    from starforge.core.cache import _get_redis
 
     r = _get_redis()
     if r is None:
@@ -108,7 +108,9 @@ def main() -> int:
     if args.limit:
         cases = cases[: args.limit]
 
-    out = Path(args.out) if args.out else Path(__file__).parent / "eval-runs" / datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
+    # 默认落到项目根的 data/eval-runs/（本文件在 src/starforge/eval/，故上溯四级）。
+    # 不要用 Path(__file__).parent：那会把评测产物写进源码包，让 src/ 混入运行数据。
+    out = Path(args.out) if args.out else Path(__file__).resolve().parents[3] / "data" / "eval-runs" / datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
     meta = {
         "started_at": datetime.now().isoformat(),
         "mode": "real" if not args.mock else "mock", "num_cases": len(cases),

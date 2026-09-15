@@ -12,17 +12,12 @@ wheels/
 # Secrets
 .env
 
-# Runtime data
-*.db
-*.sqlite*
-logs/
+# 运行时数据：记忆库、日志、评测产物，全部集中在 data/ 下，一律不入库。
+# 整个目录忽略 —— 里头只有本地产物，没有需要提交的东西。
+# （星历 de421.bsp 不在这里：它由 skyfield-data 依赖提供，`uv sync` 装完就有。）
+data/
 # 记忆库备份快照（可选保留，不提交）
 _mem_backup.json
-
-# Eval run artifacts（任何层级的 eval-runs 目录都忽略）
-eval-runs/
-
-de421.bsp
 
 # impeccable 设计工具产物（本地中间态，不入库）
 .impeccable/

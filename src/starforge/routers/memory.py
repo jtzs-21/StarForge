@@ -1,7 +1,7 @@
 from fastapi import APIRouter
 
 from starforge.schemas.memory import MemoryCountResponse, MemoryDeleteResponse, MemoryListResponse, MemoryProfileResponse, MemorySearchRequest, MemorySearchResponse, MemoryTopicDetailResponse, MemoryTopicsResponse
-from starforge.memory import (
+from starforge.sources.memory import (
     delete_research,
     list_by_topic,
     list_research,

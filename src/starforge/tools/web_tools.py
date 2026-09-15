@@ -7,7 +7,7 @@ import threading
 
 from langchain_core.tools import tool
 
-from starforge.cache import semantic_get, semantic_set
+from starforge.core.cache import semantic_get, semantic_set
 from starforge.config import settings
 from starforge.tools.contract import tool_failure
 from starforge.tools.fetch import fetch_text

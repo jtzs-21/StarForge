@@ -19,12 +19,26 @@ from starforge.tools.observe_tools import observe_sky
 from starforge.tools.web_tools import fetch_web_page, search_web
 
 
-def _build_llm() -> ChatDeepSeek:
+def _build_llm(thinking: bool = True) -> ChatDeepSeek:
+    """构建 LLM。`thinking=False` 关掉思考模式。
+
+    关掉的方式是 `extra_body={"thinking": {"type": "disabled"}}` —— 这个字段名与结构体
+    形状是**实测探出来的**（`thinking=False` 会被 API 拒 422 并回显 "expected struct
+    ThinkingOptions"，`chat_template_kwargs` / `enable_thinking` / `thinking_budget` 那些
+    常见写法一律无效）。
+
+    只有团队总指挥用它（见 multiagent._build_team_graph）：总指挥是**唯一**会把多轮
+    assistant 消息连起来喂回去的调用点，而 thinking 模式要求历史里每一条 assistant
+    消息都是模型自己产出的 —— 库的"交接回执"和 worker 产出都是拼出来的，必然不满足，
+    直接 400。专家、评审、合成都是每轮新起一份提示词，不受这条约束，保持思考模式。
+    """
+    extra = {} if thinking else {"extra_body": {"thinking": {"type": "disabled"}}}
     return ChatDeepSeek(
         model=settings.deepseek_model,
         api_key=settings.deepseek_api_key,
         temperature=0.3,
         http_client=httpx.Client(trust_env=False),
+        **extra,
     )
 
 

@@ -34,18 +34,29 @@ def test_agent_state_has_topic_field():
 # 现在统一走 starforge.core.textutil.extract_json（返回 dict | None），调用方各自兜底。
 # 下面锁的是**兜底行为本身**：解析不出来时该怎么办，是每个节点的语义决定，不是解析器的。
 
-def test_supervisor_falls_back_to_chat_on_unparseable(monkeypatch):
-    """路由判定解析不出来 → chat，不是 KeyError 中断整轮问答。"""
-    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("我觉得这个问题应该走研究。"))
-    out = MA.supervisor_node(MA.AgentState(request="木星大红斑是什么"))
-    assert out["next"] == "chat", f"未兜底: {out}"
+def test_team_falls_back_to_chat_when_nothing_was_handed_off():
+    """总指挥一个专家都没派 → next 回落 chat，而不是让图上取不到节点名。
 
-def test_supervisor_rejects_route_outside_map(monkeypatch):
-    """模型编出一个不存在的路由 → 回落 chat，而不是让图上取不到节点名。"""
-    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM('{"next": "astrology"}'))
-    out = MA.supervisor_node(MA.AgentState(request="帮我算命"))
-    assert out["next"] == "chat", f"非法路由未被拦: {out}"
-    assert out["next"] in MA._SUPERVISOR_ROUTES
+    它的职责从"输出一个 JSON 路由"变成了"调交接工具"，但**兜底方向必须一样**：
+    认不出任何交接时给一个合法路由，别让整轮问答中断。
+    """
+    from langchain_core.messages import AIMessage
+
+    # 还原不出任何交接回执 → 空轨迹（team_node 见到空轨迹就回落 chat）
+    assert MA._read_transcript([AIMessage(content="我觉得这个问题应该走研究。")]) == []
+    # 映射表里查不到的名字也要有兜底，不能抛 KeyError
+    assert MA._WORKER_ROUTE.get("", "chat") == "chat"
+
+
+def test_every_worker_maps_to_a_known_route():
+    """worker 名 → 路由标签必须一一对应且取值合法。
+
+    漏一个 worker：那一路的评测路由断言读到空串；多一个路由标签：说明映射表与
+    实际挂上去的 worker 分了叉。
+    """
+    assert set(MA._TEAM_WORKERS) == set(MA._WORKER_ROUTE)
+    assert set(MA._WORKER_ROUTE.values()) == {
+        "research", "teach", "person", "observe", "data", "chat", "refuse"}
 
 def test_memory_postprocess_skips_on_unparseable(monkeypatch):
     """记忆决策解析不出来 → skip —— 保守方向不能反过来：写错（把寒暄/时效内容存进长期

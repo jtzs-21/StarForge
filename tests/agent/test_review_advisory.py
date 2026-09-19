@@ -171,81 +171,91 @@ def test_reroute_does_not_loop_back_to_researcher():
     assert calls["researcher"] == 1, f"研究员被调用了 {calls['researcher']} 次，说明重跑仍在"
 
 
-def test_teach_and_person_go_through_reviewer():
-    """科普与名人传记必须经评审——用真实编译图的边断言，不做字符串匹配。"""
-    asyncio.run(_assert_edges())
-
-
-def test_compound_request_loop_edges():
-    """复合请求的循环接线：调度扇出、游标推进、合成收口。"""
-    asyncio.run(_assert_loop_edges())
-
-
 async def _assert_edges():
-    """专家经条件边 `route_after_expert` 到 reviewer 或 memory_postprocess 的路径断言：
-    teach/person 过评审，observe/data/chat 不过；复合请求（多子任务）一律先去 collect。"""
+    """尾部接线断言：组装完只过一道评审，评审的出边唯一（无打回）。"""
     from langgraph.checkpoint.memory import InMemorySaver
 
     from starforge.orchestration.multiagent import build_multiagent
 
     g = await build_multiagent(checkpointer=InMemorySaver())
     edges = [(e.source, e.target) for e in g.get_graph().edges]
-    # 六个专家都直连条件边：单意图去 reviewer/memory_postprocess，复合请求去 collect
-    for node in ("researcher", "science_teacher", "celebrity",
-                 "observer", "data_researcher", "chatbot"):
-        targets = {t for s, t in edges if s == node}
-        assert targets == {"reviewer", "memory_postprocess", "collect"}, f"{node} 的出边不对: {targets}"
-    # 路由行为：需要评审的三条走 reviewer，其余直接沉淀
-    from starforge.orchestration.multiagent import AgentState, route_after_expert
+    # 评审只出建议、不打回 —— 重跑会让研究员重新联网，且被否决那轮的正文已经流出去了
+    assert [t for s, t in edges if s == "reviewer"] == ["memory_postprocess"]
+    assert {t for s, t in edges if s == "memory_postprocess"} == {"profile_updater"}
+    # 评审标准按路由分流：observe/data/chat 不过评审，直接沉淀
+    from starforge.orchestration.multiagent import AgentState, route_after_compose
     for route in ("observe", "data", "chat"):
         s = AgentState(request="x", next=route)
-        assert route_after_expert(s) == "memory_postprocess", f"{route} 不该接评审"
+        assert route_after_compose(s) == "memory_postprocess", f"{route} 不该接评审"
     for route in ("research", "teach", "person"):
         s = AgentState(request="x", next=route)
-        assert route_after_expert(s) == "reviewer", f"{route} 应接评审"
-    # 多子任务（复合请求）不分路由，一律先攒着，末尾由 synthesize 合成一份
-    subs = [{"route": "research", "request": "a", "label": "A"},
-            {"route": "observe", "request": "b", "label": "B"}]
-    assert route_after_expert(AgentState(request="x", next="research",
-                                         subtasks=subs)) == "collect"
-    # reviewer 的出边唯一，且无回边（无打回）
-    assert [t for s, t in edges if s == "reviewer"] == ["memory_postprocess"]
+        assert route_after_compose(s) == "reviewer", f"{route} 应接评审"
+    # 拒绝不沉淀记忆
+    assert route_after_compose(AgentState(request="x", next="refuse")) == "__end__"
+    # 记忆高置信命中 → 跳过评审（评审要求真实依据，而记忆版报告本就不该联网取证）
+    assert route_after_compose(AgentState(request="x", next="research",
+                                          memory_high=True)) == "memory_postprocess"
 
 
-async def _assert_loop_edges():
-    """循环体接线断言：dispatcher 扇出到六个专家，collect 按游标决定回调度还是去合成。
+def test_teach_and_person_go_through_reviewer():
+    """科普与名人传记必须经评审——用真实编译图的边断言，不做字符串匹配。"""
+    asyncio.run(_assert_edges())
 
-    这套接线错了不会在单意图测试里露头（那条边根本不经过），只会在复合请求上表现为
-    子任务少跑一个、或合成节点永不被调度（用户拿到空白回答）。
+
+async def _assert_team_edges():
+    """团队子图接线断言：总指挥在里面交接，主图只剩 team → compose 两个节点。
+
+    这套接线错了不会在离线单测里露头（单测直接调节点函数），只会在真跑一轮时表现为
+    总指挥压根派不出去（用户拿到一个空 answer）。
+    """
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    from starforge.orchestration.multiagent import _TEAM_WORKERS, build_multiagent
+
+    g = await build_multiagent(checkpointer=InMemorySaver())
+    nodes = set(g.get_graph().nodes)
+    # 五个专家 + 闲聊 + 守门员都只在团队子图里，**不再是主图节点**
+    for name in _TEAM_WORKERS:
+        assert name not in nodes, f"{name} 不该再是主图节点"
+    assert {"team", "compose", "reviewer", "memory_postprocess",
+            "profile_updater", "summarize", "load_memory",
+            "begin_turn"} <= nodes, sorted(nodes)
+    edges = [(e.source, e.target) for e in g.get_graph().edges]
+    # 主链路：整句安全门 → team → 组装 → 决定过不过评审。
+    # 安全门必须在 team **之前**：整句判定要绕开拆解（见 safety_gate_node 的说明）。
+    assert ("load_memory", "safety_gate") in edges
+    assert {t for s, t in edges if s == "safety_gate"} == {"refuse", "team"}
+    assert ("refuse", "__end__") in edges, "拒绝必须直接结束，不沉淀记忆"
+    assert ("team", "compose") in edges
+    assert {t for s, t in edges if s == "compose"} == {"__end__", "reviewer", "memory_postprocess"}
+
+
+def test_team_subgraph_is_wired_and_experts_are_workers():
+    """总指挥是团队里的一员，专家在它下面以 worker 形式存在，主图不认识它们。"""
+    asyncio.run(_assert_team_edges())
+
+
+def test_compose_path_map_covers_every_route_it_can_return():
+    """条件边的 path_map 必须**列全**路由函数的每一种返回值。
+
+    漏一个不是"走默认分支"（LangGraph 没有默认分支），而是**构图时就 KeyError**：
+    `memory_postprocess` 曾漏过一次，症状是记忆高置信命中的请求直接崩在图构造上 ——
+    而单测只直接调路由函数，看不见这张表。这里把路由函数的真实返回值喂回图里对照。
     """
     from langgraph.checkpoint.memory import InMemorySaver
 
     from starforge.orchestration.multiagent import (
-        AgentState, build_multiagent, route_after_collect, route_after_supervisor,
-        route_from_dispatcher,
+        AgentState, build_multiagent, route_after_compose,
     )
 
-    g = await build_multiagent(checkpointer=InMemorySaver())
-    edges = [(e.source, e.target) for e in g.get_graph().edges]
-    assert {t for s, t in edges if s == "dispatcher"} == {
-        "researcher", "science_teacher", "celebrity",
-        "observer", "data_researcher", "chatbot"}
-    assert {t for s, t in edges if s == "collect"} == {"dispatcher", "synthesize"}
-    assert [t for s, t in edges if s == "synthesize"] == ["reviewer"]
-
-    subs = [{"route": "research", "request": "a", "label": "A"},
-            {"route": "observe", "request": "b", "label": "B"}]
-    # 第二个子任务：cursor=1 < len=2 → 回调度器；此时读的是 **第二个**子任务的路由，
-    # 不是被钉成 subtasks[0] 的 state.next（那是让第二个子任务跑错专家的那个 bug）
-    s = AgentState(request="x", next="research", subtasks=subs, cursor=1)
-    assert route_after_collect(s) == "dispatcher"
-    assert route_from_dispatcher(s) == "observer"
-    # 全部跑完 → 合成
-    assert route_after_collect(AgentState(request="x", subtasks=subs, cursor=2)) == "synthesize"
-    # 单意图不进循环
-    assert route_after_supervisor(AgentState(request="x", next="research")) == "researcher"
-    assert route_after_supervisor(AgentState(request="x", next="x",
-                                            subtasks=subs)) == "dispatcher"
+    g = asyncio.run(build_multiagent(checkpointer=InMemorySaver()))
+    # 条件边的分支名在 `target` 上（`data` 对条件边是 None）
+    mapped = {e.target for e in g.get_graph().edges if e.source == "compose"}
+    # 把 route_after_compose 在**每一种输入**下的返回值都算出来，逐个要求它在表里
+    for route in ("research", "teach", "person", "observe", "data", "chat", "refuse"):
+        for mem in (False, True):
+            got = route_after_compose(AgentState(request="x", next=route, memory_high=mem))
+            assert got in mapped, f"route_after_compose({route}, memory_high={mem}) = {got!r} 不在 path_map {mapped} 里"
 
 
 def test_review_criteria_by_route():

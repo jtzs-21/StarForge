@@ -96,13 +96,19 @@ def test_memory_subagent_is_always_excluded():
     assert _text(events) == "正文"
 
 def test_main_graph_process_nodes_are_excluded():
-    """supervisor / reviewer / memory_postprocess 等主图节点的输出不进正文。"""
+    """主图上除 compose 外的节点输出都不进正文。
+
+    summarize / reviewer / memory_postprocess / profile_updater 都是过程节点：
+    它们的话（对话摘要、评审 JSON、记忆决策）混进正文会让用户看到一份夹着内部
+    判断的答案。**闲聊不再是主图节点** —— 它现在是团队里的一个 worker。
+    """
     events = asyncio.run(_collect([
-        _main('{"next":"research"}', "supervisor"),
-        _main('{"pass":true}', "reviewer"),
-        _main("真正要展示的闲聊回答", "chatbot"),
+        _main("这是压缩后的对话摘要", "summarize"),
+        _main('{"pass":true,"comment":""}', "reviewer"),
+        _main('{"save_type":"new"}', "memory_postprocess"),
+        _main("合成后要展示的答案", "compose"),
     ]))
-    assert _text(events) == "真正要展示的闲聊回答"
+    assert _text(events) == "合成后要展示的答案", f"过程节点漏进正文: {_text(events)!r}"
 
 def test_initial_status_is_always_emitted():
     """先推一个初态，覆盖"检索/路由期间无输出"的空白期，前端才不会以为卡住。"""
@@ -131,71 +137,112 @@ def test_same_tool_call_status_only_once():
     ]))
     assert sum(1 for ev in events if "搜索" in (ev.get("status") or "")) == 1, f"{events}"
 
-# ── 复合请求：中间专家正文压制，只流合成答案 ──────────────────────────────
+# ── 多部分请求：中间专家正文压制，只流合成答案 ──────────────────────────
+#
+# 真实结构：专家在团队子图里，路径是 `('team:x', 'researcher:y')` 两层。
+# 归类按**最后一段**判断（见 stream_answer 的 docstring），所以这里的 fixture
+# 用一层就够 —— 层数会随包装方式变，段名才是稳定的语义。
 
-_PLAN_2 = _main(
-    '{"next":"research","subtasks":['
-    '{"route":"research","request":"木星大红斑最新研究","label":"研究"},'
-    '{"route":"observe","request":"今晚在北京几点能看到木星","label":"观测"}]}',
-    "supervisor")
+def _declared(n=2):
+    """总指挥调 declare_parts 的工具回执（走总指挥子图）。"""
+    m = _Msg(content=f"已声明共 {n} 个部分：研究、观测", type="tool")
+    m.name = "declare_parts"
+    return (("team:run-1", "supervisor:run-2"), (m, {"langgraph_node": "tools"}))
+
+def _sup_node(content, node="agent"):
+    """总指挥（库的 react agent，内部节点名是 agent）的一条消息。"""
+    return (("team:run-1", "supervisor:run-2"), (_Msg(content=content), {"langgraph_node": node}))
+
+def _expert(content, node="researcher"):
+    return (("team:run-1", f"{node}:run-3"), (_Msg(content=content), {"langgraph_node": node}))
+
+def _compose(content):
+    return _main(content, "compose")
 
 
-def test_compound_request_hides_expert_bodies():
-    """复合请求：各专家的半成品正文一律不流，用户只看到末尾合成的**一份**答案。
+def test_multi_part_hides_expert_bodies():
+    """多部分请求：各专家的半成品正文一律不流，用户只看到末尾合成的**一份**答案。
 
-    压制的判据必须与图上调度同源（都走 count_subtasks）。两边一旦分叉，流式层会
-    以为后面还有个合成正文要放，而那张图上根本没跑 synthesize —— 用户拿到**空白回答**。
+    判据是总指挥自己调的 `declare_parts`，不是数专家个数 —— 中间正文必须在流出去
+    **之前**就决定压不压，等末尾统计已经收不回了。
     """
     events = asyncio.run(_collect([
-        _PLAN_2,
-        _sub("这是研究员的半成品正文"),
-        _sub("这是观星专家的半成品正文", node="observer"),
-        _main("合成后的最终答案", "synthesize"),
+        _declared(2),
+        _expert("这是研究员的半成品正文"),
+        _expert("这是观星专家的半成品正文", node="observer"),
+        _compose("合成后的最终答案"),
     ]))
     assert _text(events) == "合成后的最终答案", f"中间正文漏出去了: {_text(events)!r}"
 
 
-def test_compound_request_announces_part_count():
-    """循环开始时推一条汇总进度 —— 中间正文被压，这条是唯一能让用户知道
+def test_multi_part_announces_part_count():
+    """声明部分数时推一条汇总进度 —— 中间正文被压，这条是唯一能让用户知道
     "这次要跑几个部分"的信号。"""
-    events = asyncio.run(_collect([_PLAN_2, _sub("半成品"), _main("合成", "synthesize")]))
+    events = asyncio.run(_collect([_declared(2), _expert("半成品"), _compose("合成")]))
     assert any("2 个部分" in (ev.get("status") or "") for ev in events), f"{events}"
 
 
-def test_compound_request_keeps_tool_progress_during_loop():
-    """压制只针对正文：工具进度与结果帧照常放行 —— 循环期间用户全靠它们知道还在干活。"""
+def test_multi_part_keeps_tool_progress_during_the_run():
+    """压制只针对正文：工具进度与结果帧照常放行 —— 依次处理期间用户全靠它们知道还在干活。"""
     events = asyncio.run(_collect([
-        _PLAN_2,
+        _declared(2),
         _tool_event("search_web", "- 标题: https://a\n摘要"),
-        _sub("半成品正文"),
+        _expert("半成品正文"),
     ]))
     assert any(ev.get("tool_result") for ev in events), f"工具结果帧被压掉了: {events}"
     assert _text(events) == "", f"半成品正文漏了: {_text(events)!r}"
 
 
-def test_summarize_before_supervisor_does_not_lock_in_single_intent():
+def test_supervisor_own_messages_never_reach_the_user():
+    """总指挥的话一律不放行 —— 最终答案由 compose 组装，它写的那份是要丢掉的那份。
+
+    放行的后果是**两份答案**：先是总指挥自己写的一版，再是 compose 合成的另一版，
+    用户看到同一件事被说了两遍。
+    """
+    events = asyncio.run(_collect([
+        _sup_node("研究木星大红斑的进展。"),          # 交接前的任务说明
+        _expert("研究员报告正文"),
+        _sup_node("以上就是全部内容。"),              # 它自己的收尾
+        _compose("最终答案"),
+    ]))
+    text = _text(events)
+    # 单部分路径下专家正文本来就该流（见下一条测试），这里只锁总指挥自己那两句
+    assert "研究木星大红斑的进展" not in text, f"交接前的任务说明漏进正文了: {text!r}"
+    assert "以上就是全部内容" not in text, f"总指挥的收尾漏进正文了: {text!r}"
+    assert text == "研究员报告正文最终答案", f"{text!r}"
+
+
+def test_single_part_still_streams_expert_body():
+    """单部分（总指挥没声明多部分）走今天那条路：专家正文照常逐字流出。"""
+    events = asyncio.run(_collect([
+        _sup_node("研究木星大红斑。"),
+        _expert("研究员的正常报告正文"),
+    ]))
+    assert _text(events) == "研究员的正常报告正文", f"单部分被误压制: {_text(events)!r}"
+
+
+def test_declared_one_part_still_streams_expert_body():
+    """模型明确声明"1 个部分"时同样不压制 —— 判据是 >1，不是"调过 declare_parts"。"""
+    events = asyncio.run(_collect([
+        _declared(1),
+        _expert("研究员的正常报告正文"),
+    ]))
+    assert _text(events) == "研究员的正常报告正文", f"单部分被误压制: {_text(events)!r}"
+
+
+def test_summarize_before_declare_does_not_lock_in_single_part():
     """supervisor 之前还有出 LLM 的主图节点（summarize 轮满 10 才跑）。
 
-    若在规划输出到达前就用**空** buffer 判一次并缓存，"1 个"会被永久钉死，
-    后面真来的复合请求就不再压制 —— 症状只是"中间正文多流了一段"，极难联想到这里。
+    若在声明到达前就把"1 个"钉死并缓存，后面真来的多部分请求就不再压制 ——
+    症状只是"中间正文多流了一段"，极难联想到是这里。
     """
     events = asyncio.run(_collect([
         _main("这是压缩后的对话摘要", "summarize"),
-        _PLAN_2,
-        _sub("这是研究员的半成品正文"),
-        _main("合成后的最终答案", "synthesize"),
+        _declared(2),
+        _expert("这是研究员的半成品正文"),
+        _compose("合成后的最终答案"),
     ]))
     assert _text(events) == "合成后的最终答案", f"前置节点把判定钉死了: {_text(events)!r}"
-
-
-def test_single_subtask_still_streams_expert_body():
-    """单意图（即使 supervisor 明确给了 1 项 subtasks）走今天那条边，正文照常逐字流出。"""
-    events = asyncio.run(_collect([
-        _main('{"next":"research","subtasks":['
-              '{"route":"research","request":"木星大红斑","label":"研究"}]}', "supervisor"),
-        _sub("研究员的正常报告正文"),
-    ]))
-    assert _text(events) == "研究员的正常报告正文", f"单意图被误压制: {_text(events)!r}"
 
 
 # ── 工具结果帧 ─────────────────────────────────────────────────────────────

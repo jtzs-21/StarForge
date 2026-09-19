@@ -6,7 +6,7 @@
 """
 import asyncio
 
-from starforge.orchestration.multiagent import stream_answer
+from starforge.orchestration.multiagent import _owner_of, stream_answer
 
 class _Msg:
     def __init__(self, content="", type="AIMessageChunk", tool_call_chunks=None,
@@ -139,9 +139,8 @@ def test_same_tool_call_status_only_once():
 
 # ── 多部分请求：中间专家正文压制，只流合成答案 ──────────────────────────
 #
-# 真实结构：专家在团队子图里，路径是 `('team:x', 'researcher:y')` 两层。
-# 归类按**最后一段**判断（见 stream_answer 的 docstring），所以这里的 fixture
-# 用一层就够 —— 层数会随包装方式变，段名才是稳定的语义。
+# 真实结构：团队是主图里的一个节点，专家又是团队下面的一个节点，所以路径是
+# `('team:x', 'researcher:y')` 两层。归类取**团队之后那一段**（`_owner_of`）。
 
 def _declared(n=2):
     """总指挥调 declare_parts 的工具回执（走总指挥子图）。"""
@@ -446,3 +445,40 @@ def test_no_tool_time_when_no_tool_ran():
     """没跑工具就不该有这段 —— 状态条上冒出一个 0 会让人以为工具是瞬间跑完的。"""
     events = _run(_SlowGraph())
     assert not [ev for ev in events if "tool_time" in ev]
+
+# ── 消息归属：取"团队之后那一段"，不是最后一段 ────────────────────────────
+#
+# worker 内部是单节点图还是完整 agent 图（里面还有 model / tools）会随实现方式变，
+# 命名空间的链长跟着变。归类只看"团队里的哪个节点"，换实现方式时才知道该不该动这里。
+
+def test_owner_is_the_team_level_segment():
+    """当前形状：worker 是单节点图，链长 2。"""
+    assert _owner_of(("team:run-1", "researcher:run-2")) == "researcher"
+
+def test_owner_is_still_the_worker_when_it_becomes_a_full_agent_graph():
+    """worker 换成真 agent 图后链长 3，最后一段是 "model" / "tools" —— 取最后一段
+    会让**所有专家正文都不再匹配 worker 名、被静默过滤掉**，用户对着空回答等。
+    """
+    assert _owner_of(("team:run-1", "researcher:run-2", "model:run-3")) == "researcher"
+    assert _owner_of(("team:run-1", "researcher:run-2", "tools:run-3")) == "researcher"
+
+def test_owner_of_the_supervisor_at_any_depth():
+    """总指挥内部同样是 react agent（节点名 agent），各层都不能被误判成 worker。"""
+    assert _owner_of(("team:run-1", "supervisor:run-2")) == "supervisor"
+    assert _owner_of(("team:run-1", "supervisor:run-2", "agent:run-3")) == "supervisor"
+    assert _owner_of(("team:run-1", "supervisor:run-2", "tools:run-3")) == "supervisor"
+
+def test_expert_body_survives_a_deep_worker_path():
+    """端到端落点：更深那条路径也要把正文放行（上面几条纯函数断言的实际后果）。"""
+    events = asyncio.run(_collect([
+        (("team:run-1", "researcher:run-2", "model:run-3"), (_Msg(content="专家正文"), {})),
+    ]))
+    assert _text(events) == "专家正文", f"专家正文被过滤掉了: {_text(events)!r}"
+
+def test_supervisor_body_stays_hidden_in_a_deep_path():
+    """总指挥换深一层后也不能漏出来 —— 它的收尾话是要丢掉的那一份。"""
+    events = asyncio.run(_collect([
+        (("team:run-1", "supervisor:run-2", "agent:run-3"), (_Msg(content="总指挥的收尾话"), {})),
+        _sub("正文"),
+    ]))
+    assert _text(events) == "正文", f"总指挥的话漏进正文: {_text(events)!r}"

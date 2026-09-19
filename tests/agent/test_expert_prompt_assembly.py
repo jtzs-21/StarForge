@@ -11,35 +11,26 @@ profile 非空时（有画像的用户，即绝大多数真实用户）系统提
 """
 
 from starforge.orchestration import multiagent
-from starforge.orchestration.multiagent import AgentState, researcher_node
+from starforge.orchestration.multiagent import AgentState
 
 CONV = ["用户：我想看今天的天文图", "助手：# 今日天文图（NASA APOD）…M83…"]
 PROFILE = [{"key": "兴趣", "value": "天文爱好者"}]
 
-class _FakeAgent:
-    """只把 messages 记下来，不调模型。"""
-
-    def __init__(self):
-        self.messages = None
-
-    def invoke(self, payload):
-        self.messages = payload["messages"]
-        # 形状要跟真 agent 一致：researcher_node 会倒着找最后一条有内容的 ai 消息
-        return {"messages": [type("M", (), {"type": "ai", "content": "（假回答）"})()]}
 
 def _run(monkeypatch, *, conversation, profiles, summary="", request="补充一下",
          memory_text=""):
-    fake = _FakeAgent()
-    monkeypatch.setattr(multiagent, "researcher_agent", fake)
-    monkeypatch.setattr(multiagent, "researcher_agent_memory", fake)
+    """拼一次研究员的上下文，返回 `(全部系统提示词, 最后那条消息)`。
+
+    拼装本身是纯函数（`_prefix_researcher`），不调模型 —— 中间件在模型调用前调它，
+    这里直接调它，钉的就是中间件实际会送出去的那份提示词。
+    """
     monkeypatch.setattr(multiagent, "load_profiles", lambda _uid: profiles)
     state = AgentState(request=request, user_id="u", memory_text=memory_text,
                        summary=summary, conversation=conversation)
-    researcher_node(state)
-    assert fake.messages, "节点没给 agent 传 messages"
-    sys_msg = fake.messages[0]
-    assert sys_msg["role"] == "system"
-    return sys_msg["content"], fake.messages[1]
+    messages = multiagent._prefix_researcher(state, memory=False)
+    sys_content = "".join(m.content for m in messages if m.type == "system")
+    assert sys_content, "专家没拿到系统提示词"
+    return sys_content, messages[-1]
 
 def test_history_survives_a_non_empty_profile(monkeypatch):
     """profile 非空是**常态**（用户有画像），也正是全部历史被丢掉的那种情况。断言必须
@@ -79,5 +70,5 @@ def test_summary_is_included(monkeypatch):
 def test_the_question_goes_in_the_user_message(monkeypatch):
     """用户那句问必须走 user 消息，不能塞进 system。"""
     _, user_msg = _run(monkeypatch, conversation=CONV, profiles=PROFILE)
-    assert user_msg["role"] == "user"
-    assert user_msg["content"] == "补充一下"
+    assert user_msg.type == "human"
+    assert user_msg.content == "补充一下"

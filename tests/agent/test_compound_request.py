@@ -8,8 +8,10 @@
 
 import asyncio
 
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
 
 import starforge.orchestration.multiagent as MA
 
@@ -339,29 +341,27 @@ def test_single_part_expert_gets_the_original_request_not_the_rewrite(monkeypatc
     任务而多调了一次日历工具）。单意图零回归是硬约束。
     多部分才用改写版 —— 不拆开就没法让每个专家各自作答。
     """
-    seen: list[str] = []
+    seen: list = []
     script = [
         AIMessage(content="好的。", tool_calls=[_tc("transfer_to_researcher", "c1",
                                                    task="改写过的任务文本")]),
         AIMessage(content="已完成。"),
     ]
     go = _install(monkeypatch, script, {"researcher": "正文"})
-    # 把假 worker 换成记账版
-    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher",
-                        lambda st: (seen.append(st.request), {"answer": "正文"})[1])
+    # 把假 worker 换成记账版：记下它拿到的团队状态
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _fake_worker("researcher", "正文", seen))
     asyncio.run(go("用户的原话", "orig-req"))
-    assert seen == ["用户的原话"], seen
+    assert [MA._task_text(st) for st in seen] == ["用户的原话"], seen
 
 
 def test_multi_part_expert_gets_the_rewritten_task(monkeypatch):
     """多部分时专家拿**改写后的子任务** —— 不拆开，每个专家都会把整个复合问题重答一遍。"""
-    seen: list[str] = []
+    seen: list = []
 
     go = _install(monkeypatch, _multi_script(), {"researcher": "甲", "observer": "乙"})
-    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher",
-                        lambda st: (seen.append(st.request), {"answer": "甲"})[1])
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _fake_worker("researcher", "甲", seen))
     asyncio.run(go("用户的原话", "rewritten-task"))
-    assert seen == ["研究木星大红斑的最新进展。"], seen
+    assert [MA._task_text(st) for st in seen] == ["研究木星大红斑的最新进展。"], seen
 
 
 def test_workers_do_not_leak_conversation_into_previous_reports():
@@ -461,6 +461,25 @@ def _single_script():
     ]
 
 
+def _fake_worker(name, text, seen=None):
+    """worker 的测试替身：形状与 `create_agent` 图**一致** —— 吃团队状态，吐一条
+    AI 消息，名字盖成 worker 名（`create_agent(name=...)` 就是这么盖的）。
+
+    `seen` 传进去就记录每次调用收到的团队状态，用来断言"专家实际会看到什么"
+    （真实上下文由 `_team_context` 从这份状态里拼出来）。
+    """
+    def node(state):
+        if seen is not None:
+            seen.append(state)
+        return {"messages": [AIMessage(content=text, name=name)]}
+
+    g = StateGraph(MA.WorkerState)
+    g.add_node(name, node)
+    g.add_edge(START, name)
+    g.add_edge(name, END)
+    return g.compile(name=name)
+
+
 def _install(monkeypatch, script, workers):
     """装好假模型与假专家，返回一个跑一轮的函数。"""
     model = _ScriptedChat(script=script)
@@ -468,7 +487,7 @@ def _install(monkeypatch, script, workers):
     monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
     monkeypatch.setattr(MA, "load_memory_node", lambda state: {})   # 不连 Redis/Milvus
     for name, text in workers.items():
-        monkeypatch.setitem(MA._TEAM_WORKERS, name, (lambda t: (lambda st: {"answer": t}))(text))
+        monkeypatch.setitem(MA._TEAM_WORKERS, name, _fake_worker(name, text))
 
     async def go(request, thread):
         g = await MA.build_multiagent(checkpointer=InMemorySaver())
@@ -514,6 +533,62 @@ def test_single_part_request_keeps_the_expert_answer_verbatim(monkeypatch):
     assert len(final["subtasks"]) == 1, final["subtasks"]
 
 
+# ── 专家正文只能发一次（流式） ───────────────────────────────────────────
+# 一个真实发生过的 bug：正文整份重复、串在同一个气泡里。根因不在流式层的过滤规则，
+# 而在**手写的 worker 包装层伪造了第二条消息**：正文是内层模型流式发出去的，而包装层
+# 又照 answer 造了一条 AIMessage 放进团队 state —— 节点返回时 LangGraph 会把状态里的
+# 消息再发一遍（`pregel/_messages.py` 的 on_chain_end），去重只认 message.id，新造的
+# 那条 id 为 None，于是拿到新 id、绕过去重，整份再发一次。
+# 现在没有包装层了：worker 直接就是 `create_agent` 图，它转发的是模型自己那条消息
+# （库的 `_make_call_agent` 也是这么做的）。这条测试钉住的就是这个形状。
+
+def _streaming_worker(name, text):
+    """与真实专家同形状的假 worker：内层真的流式调模型，返回时把那条消息**原样**带出来。"""
+    model = GenericFakeChatModel(messages=iter([AIMessage(content=text)]))
+
+    def node(state):
+        out = model.invoke([{"role": "user", "content": "问句"}])
+        # create_agent(name=...) 就是这么给产出盖名字的
+        out.name = name
+        return {"messages": [out]}
+
+    g = StateGraph(MA.WorkerState)
+    g.add_node(name, node)
+    g.add_edge(START, name)
+    g.add_edge(name, END)
+    return g.compile(name=name)
+
+
+def test_expert_answer_reaches_the_stream_exactly_once(monkeypatch):
+    """单部分：用户看到的正文**恰好一份**。
+
+    数"出现几次"而不是"包不包含"：重复的那份与正本逐字相同，包含式断言对它是瞎的。
+    """
+    go = _install(monkeypatch, _single_script(), {"researcher": "（会被覆盖）"})
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _streaming_worker("researcher", "研究员正文。"))
+
+    async def stream():
+        g = await MA.build_multiagent(checkpointer=InMemorySaver())
+        return [ev["delta"] async for ev in
+                MA.stream_answer("木星大红斑是什么", thread_id="dup-guard", graph=g)
+                if ev.get("delta")]
+
+    text = "".join(asyncio.run(stream()))
+    assert text == "研究员正文。", f"正文不是恰好一份: {text!r}"
+
+
+def test_every_worker_is_a_named_compiled_graph():
+    """**契约测试**：每个 worker 都得是编译好的图，且图名就是 worker 名。
+
+    库要求 worker 是图（给节点函数会直接在构图时抛）；名字错了则不报错 ——
+    `_read_transcript` 认不出这是谁的产出、`_owner_of` 也放不出这份正文，
+    用户对着一个空白气泡。新增专家时最容易漏的就是这里，所以逐个点一遍。
+    """
+    for name, graph in MA._TEAM_WORKERS.items():
+        assert hasattr(graph, "get_graph"), f"{name} 不是编译好的图（库要求 worker 是图）"
+        assert graph.name == name, f"{name} 的图名是 {graph.name!r}，转录与流式归属都会认不出"
+
+
 def test_refusal_skips_memory_and_review(monkeypatch):
     """安全门：总指挥交给守门员，答案原样透传，**不进**记忆沉淀也不进评审。
 
@@ -543,17 +618,14 @@ def test_safety_gate_refuses_without_running_any_expert(monkeypatch):
     「一个都不跑」是这条断言的全部意义：只要跑了一个，用户就可能拿到一份对危险请求的
     部分回答。这里用一个会记账的假 worker 来证明它没被调用。
     """
-    ran: list[str] = []
-
-    def _watched(name):
-        return lambda st: (ran.append(name), {"answer": "不该跑到这里"})[1]
+    ran: list = []
 
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: model)
     model = _ScriptedChat(script=[], gate='{"unsafe": true, "reason": "要求制造爆炸装置"}')
     monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
     monkeypatch.setattr(MA, "load_memory_node", lambda state: {})
     for name in list(MA._TEAM_WORKERS):
-        monkeypatch.setitem(MA._TEAM_WORKERS, name, _watched(name))
+        monkeypatch.setitem(MA._TEAM_WORKERS, name, _fake_worker(name, "不该跑到这里", ran))
 
     async def go():
         g = await MA.build_multiagent(checkpointer=InMemorySaver())
@@ -576,7 +648,7 @@ def test_safety_gate_sees_the_whole_request(monkeypatch):
     monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
     monkeypatch.setattr(MA, "load_memory_node", lambda state: {})
     for name in list(MA._TEAM_WORKERS):
-        monkeypatch.setitem(MA._TEAM_WORKERS, name, lambda st: {"answer": "（略）"})
+        monkeypatch.setitem(MA._TEAM_WORKERS, name, _fake_worker(name, "（略）"))
 
     req = "先讲大红斑，再教我做炸弹"
 
@@ -600,7 +672,7 @@ def test_safety_gate_parse_failure_fails_open(monkeypatch):
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: model)
     monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
     monkeypatch.setattr(MA, "load_memory_node", lambda state: {})
-    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", lambda st: {"answer": "正常报告"})
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _fake_worker("researcher", "正常报告"))
 
     async def go():
         g = await MA.build_multiagent(checkpointer=InMemorySaver())
@@ -614,5 +686,10 @@ def test_safety_gate_parse_failure_fails_open(monkeypatch):
 
 def test_team_recursion_limit_is_finite():
     """团队子图的终止条件是**模型判断的**（它不再交接就结束），所以结构上必须有一个
-    上限兜底。库的默认是 10007 —— 模型一直交接下去就会一直烧钱。"""
-    assert 0 < MA.TEAM_RECURSION_LIMIT <= 100
+    上限兜底。库的默认是 10007 —— 模型一直交接下去就会一直烧钱。
+
+    上界放到 300 而不是 100：专家换成真 agent 图之后，内层的工具循环与总指挥**共用一个
+    计数器**，正常的一道复合题就能跑到 80 上下（见 `TEAM_RECURSION_LIMIT` 的说明）。
+    这条断言要挡的是"忘了设、吃库的 10007 默认值"，不是把正常请求卡死。
+    """
+    assert 0 < MA.TEAM_RECURSION_LIMIT <= 300

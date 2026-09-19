@@ -183,17 +183,23 @@ def test_shared_tools_really_are_shared():
 
     哪天有人把 get_date_info 从某个专家的工具集里删掉，"它零鉴别力"这个前提就不成立了，
     这条断言会先炸 —— 比等它在某道题上悄悄放水好。
+
+    按**构建函数**逐个取工具集，而不是把全文的 `tools=[...]` 一次抓完：记忆子 agent 的
+    构建函数也有 `tools=`，混进来会误报。专家的工具集现在是**无条件给全**的
+    （记忆回答版由上下文中间件在运行时裁工具，见 `multiagent._team_context`）。
     """
     import re
 
     from starforge.eval.judge import SHARED_TOOLS
 
     src = open("src/starforge/orchestration/agents.py", encoding="utf-8").read()
-    tool_lists = re.findall(r"tools = \[(.*?)\] if enable_search else \[\]", src, re.S)
-    assert tool_lists, "没找到专家工具集，断言失效了"
-    for tl in tool_lists:
+    for name in ("build_researcher", "build_observer", "build_data_researcher",
+                 "build_science_teacher", "build_celebrity"):
+        body = src.split(f"def {name}(", 1)[1].split("\ndef ", 1)[0]
+        m = re.search(r"tools=\[(.*?)\]", body, re.S)
+        assert m, f"{name} 里没找到工具集，断言失效了"
         for t in SHARED_TOOLS:
-            assert t in tl, f"{t} 并不在每个专家的工具集里（{tl.strip()}）"
+            assert t in m.group(1), f"{t} 不在 {name} 的工具集里（{m.group(1).strip()}）"
 
 
 # ── 收敛性（新引入的风险：终止条件变成模型决定）────────────────────────────

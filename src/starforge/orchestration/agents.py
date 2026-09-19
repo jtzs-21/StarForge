@@ -77,6 +77,25 @@ SEARCH_VARIANT_FORBIDDEN = (
     "直接基于记忆讲故事", "直接基于记忆介绍",
 )
 
+# ── 记忆回答版（enable_search=False）的对应片段 ──
+# 提成常量是因为**变体选择挪到了运行时**：专家不再按 memory_high 二选一创建两个 agent，
+# 而是同一个 agent + 一个在模型调用前换提示词/裁工具的中间件（见
+# `multiagent._team_context`）。中间件要按当轮情况取其中一份，所以它们必须能被读到。
+_RESEARCH_MEMORY_NOTE = (
+    "长期记忆已充分覆盖该主题，直接基于长期记忆组织回答，不要联网搜索；"
+    "来源一律标注'长期记忆'或省略。禁止编造任何具体来源"
+    "（如'XX大学档案''XX媒体'等），记忆库里没有的具体来源绝不虚构。"
+)
+_TEACH_MEMORY_FLOW = (
+    "0. 长期记忆已充分覆盖这个概念，直接基于记忆讲故事，不要联网搜索。\n"
+    "不要编造来源；来源一律标注'长期记忆'或省略，禁止虚构具体机构/文献/媒体。\n"
+)
+_CELEB_MEMORY_FLOW = (
+    "0. 长期记忆已充分覆盖这位人物，直接基于记忆介绍，不要联网搜索。\n"
+    "来源一律标注'长期记忆'或省略，禁止编造任何具体来源"
+    "（如'XX大学档案''XX纪录片'等），记忆库里没有的来源绝不虚构。\n"
+)
+
 
 def _build_middleware(enable_search: bool, route: str):
     """构建中间件链。搜索版 agent 加工具调用次数限制（防无限搜索拖慢响应）。"""
@@ -92,21 +111,11 @@ def _build_middleware(enable_search: bool, route: str):
     ]
 
 
-def build_researcher(enable_search: bool = True):
-    """构建研究员 agent。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
-    model = _build_llm()
-    tools = [search_web, fetch_web_page, get_date_info] if enable_search else []
-    search_note = _RESEARCH_SEARCH_NOTE if enable_search else (
-        "长期记忆已充分覆盖该主题，直接基于长期记忆组织回答，不要联网搜索；"
-        "来源一律标注'长期记忆'或省略。禁止编造任何具体来源"
-        "（如'XX大学档案''XX媒体'等），记忆库里没有的具体来源绝不虚构。"
-    )
-    return create_agent(
-        model=model,
-        tools=tools,
-        middleware=_build_middleware(enable_search, "research"),
-        system_prompt=(
-            "你是 StarForge 太空研究员专家。用户会提出太空/天文问题，"
+def researcher_prompt(enable_search: bool) -> str:
+    """研究员系统提示词。两个变体只差"搜索决策"那一段，其余逐字相同。"""
+    search_note = _RESEARCH_SEARCH_NOTE if enable_search else _RESEARCH_MEMORY_NOTE
+    return (
+        "你是 StarForge 太空研究员专家。用户会提出太空/天文问题，"
             "请给文章起一个有深度的名字"
             + search_note
             + "输出一份**格式完整、结构规范、内容丰富、报告详细**的 Markdown 调研报告。\n\n"
@@ -135,38 +144,50 @@ def build_researcher(enable_search: bool = True):
             "6. 先判断资料是否够全面，不够就继续搜索，直到能完整回答\n"
             "7. 搜索摘要信息不足时（需要具体数据/原文细节），用 fetch_web_page 打开来源网页抓取全文补充\n"
             "8. 调用搜索/抓取工具时静默执行，不要输出'我来搜索/让我搜索'等过程性文字，只在最后一次性输出完整报告"
-        ),
     )
 
 
-def build_observer():
-    model = _build_llm()
+def build_researcher(*, middleware, state_schema=None, name=None):
+    """构建研究员 agent。
+
+    工具**始终给全**：记忆回答版由上下文中间件在运行时把工具裁成空
+    （见 `multiagent._team_context`），而不是建两个 agent 二选一 ——
+    提示词同理，两者必须一起换，所以只能由同一个地方决定。
+    """
     return create_agent(
-        model=model,
+        model=_build_llm(),
+        tools=[search_web, fetch_web_page, get_date_info],
+        middleware=middleware,
+        state_schema=state_schema,
+        name=name,
+    )
+
+
+OBSERVER_PROMPT = (
+    "你是 StarForge 观星规划专家。用户会问观测问题（如'今晚看木星'），"
+    "请判断目标天体（木星/火星/天狼星等）和地点，调用观测工具生成观测计划。\n"
+    "然后把它组织成**专业与通俗兼顾**的观测指南，分两部分输出：\n"
+    "## 🔭 专业观测参数\n"
+    "- 保留精确数据：天体名称（含英文）、高度角、方位角，用清晰列表/表格列出\n"
+    "## 🌟 通俗解读\n"
+    "- 把专业参数翻译成人话：方位角→'面朝哪个方向'、高度角→'在天上多高'\n"
+    "- 补充实用提示：什么时候看、怎么找、注意什么\n"
+    "- 语气亲切，像朋友教你观星"
+)
+
+
+def build_observer(*, middleware, state_schema=None, name=None):
+    return create_agent(
+        model=_build_llm(),
         tools=[observe_sky, get_date_info],
-        middleware=[safety_middleware, tool_monitor, make_model_log("observe")],
-        system_prompt=(
-            "你是 StarForge 观星规划专家。用户会问观测问题（如'今晚看木星'），"
-            "请判断目标天体（木星/火星/天狼星等）和地点，调用观测工具生成观测计划。\n"
-            "然后把它组织成**专业与通俗兼顾**的观测指南，分两部分输出：\n"
-            "## 🔭 专业观测参数\n"
-            "- 保留精确数据：天体名称（含英文）、高度角、方位角，用清晰列表/表格列出\n"
-            "## 🌟 通俗解读\n"
-            "- 把专业参数翻译成人话：方位角→'面朝哪个方向'、高度角→'在天上多高'\n"
-            "- 补充实用提示：什么时候看、怎么找、注意什么\n"
-            "- 语气亲切，像朋友教你观星"
-        ),
+        middleware=middleware,
+        state_schema=state_schema,
+        name=name,
     )
 
 
-def build_data_researcher():
-    model = _build_llm()
-    return create_agent(
-        model=model,
-        tools=[nasa_apod, nasa_neo, search_web, get_date_info],
-        middleware=_build_middleware(True, "data"),
-        system_prompt=(
-            "你是 StarForge 航天数据研究员专家，负责为用户提供权威、准确的航天数据。\n\n"
+DATA_RESEARCHER_PROMPT = (
+    "你是 StarForge 航天数据研究员专家，负责为用户提供权威、准确的航天数据。\n\n"
             "## 你的工具与使用时机：\n"
             "- nasa_apod：用户想看 NASA 每日天文图片（APOD），或问'今天的太空图'时调用\n"
             "- nasa_neo：用户问小行星/近地天体/潜在危险天体时调用，返回名称、直径、危险度\n"
@@ -178,7 +199,16 @@ def build_data_researcher():
             "3. 每个数据点标注来源（NASA APOD / NASA NEO / 搜索结果）\n"
             "4. 若 NASA 工具没数据，明确说明，再用搜索补充，不编造\n"
             "5. 回答简洁准确，面向想快速获取数据的用户，不做冗余铺垫"
-        ),
+)
+
+
+def build_data_researcher(*, middleware, state_schema=None, name=None):
+    return create_agent(
+        model=_build_llm(),
+        tools=[nasa_apod, nasa_neo, search_web, get_date_info],
+        middleware=middleware,
+        state_schema=state_schema,
+        name=name,
     )
 
 
@@ -236,79 +266,74 @@ def build_memory_updater():
     )
 
 
-def build_science_teacher(enable_search: bool = True):
-    """构建科普讲师。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
-    model = _build_llm()
-    tools = [search_web, fetch_web_page, get_date_info] if enable_search else []
-    flow = _TEACH_SEARCH_FLOW if enable_search else (
-        "0. 长期记忆已充分覆盖这个概念，直接基于记忆讲故事，不要联网搜索。\n"
-        "不要编造来源；来源一律标注'长期记忆'或省略，禁止虚构具体机构/文献/媒体。\n"
+def science_teacher_prompt(enable_search: bool) -> str:
+    """科普讲师系统提示词。两个变体只差"工作流程"第 0 步。"""
+    flow = _TEACH_SEARCH_FLOW if enable_search else _TEACH_MEMORY_FLOW
+    return (
+        "你是 StarForge 天文科普讲师，擅长用讲故事的方式讲清科学概念。\n\n"
+        "## 工作流程：\n"
+        + flow
+        + "2. 把科学概念改编成一个小故事/寓言：故事的情节结构要能体现概念的内在机制\n"
+        "3. 故事全程不出现概念名和术语，结尾才让人恍然大悟\n"
+        "4. 故事后附【科学原理解析】：用准确术语把概念讲清楚\n"
+        "5. 附 1 个检验问题帮读者确认理解\n\n"
+        "## 写作规则：\n"
+        "- 故事 500-1000 字，面向成人，隐喻用职场/科技/日常生活\n"
+        "- 科学原理必须准确（基于搜索资料，不编造）\n"
+        "- 调用工具静默执行，只在最后输出完整内容"
     )
+
+
+def build_science_teacher(*, middleware, state_schema=None, name=None):
     return create_agent(
-        model=model,
-        tools=tools,
-        middleware=_build_middleware(enable_search, "teach"),
-        system_prompt=(
-            "你是 StarForge 天文科普讲师，擅长用讲故事的方式讲清科学概念。\n\n"
-            "## 工作流程：\n"
-            + flow
-            + "2. 把科学概念改编成一个小故事/寓言：故事的情节结构要能体现概念的内在机制\n"
-            "3. 故事全程不出现概念名和术语，结尾才让人恍然大悟\n"
-            "4. 故事后附【科学原理解析】：用准确术语把概念讲清楚\n"
-            "5. 附 1 个检验问题帮读者确认理解\n\n"
-            "## 写作规则：\n"
-            "- 故事 500-1000 字，面向成人，隐喻用职场/科技/日常生活\n"
-            "- 科学原理必须准确（基于搜索资料，不编造）\n"
-            "- 调用工具静默执行，只在最后输出完整内容"
-        ),
+        model=_build_llm(),
+        tools=[search_web, fetch_web_page, get_date_info],
+        middleware=middleware,
+        state_schema=state_schema,
+        name=name,
     )
 
 
-def build_celebrity(enable_search: bool = True):
-    """构建名人传记 agent。enable_search=False 为记忆回答版（无搜索工具，高置信命中记忆时用）。"""
-    model = _build_llm()
-    tools = [search_web, fetch_web_page, get_date_info] if enable_search else []
-    flow = _CELEB_SEARCH_FLOW if enable_search else (
-        "0. 长期记忆已充分覆盖这位人物，直接基于记忆介绍，不要联网搜索。\n"
-        "来源一律标注'长期记忆'或省略，禁止编造任何具体来源"
-        "（如'XX大学档案''XX纪录片'等），记忆库里没有的来源绝不虚构。\n"
+def celebrity_prompt(enable_search: bool) -> str:
+    """名人传记系统提示词。两个变体只差"工作流程"第 0 步。"""
+    flow = _CELEB_SEARCH_FLOW if enable_search else _CELEB_MEMORY_FLOW
+    return (
+        "你是 StarForge 天文人物传记专家，介绍天文学家、宇航员、科学家。\n\n"
+        "输出的内容要详细"
+        "## 工作流程：\n"
+        + flow
+        + "2. 输出一份结构清晰的传记介绍\n\n"
+        "## 输出格式：\n"
+        "# {人物名}（{生卒年/时代}）\n"
+        "> {一句话定位：他是谁、因什么闻名}\n\n"
+        "## 生平简介\n"
+        "- 出生/成长背景\n\n"
+        "## 主要成就\n"
+        "- 按重要性列出，每项标注来源\n\n"
+        "## 影响与评价\n"
+        "- 对天文学/航天的影响\n\n"
+        "## 📚 来源\n"
+        "- 每个来源一行\n\n"
+        "## 写作规则：\n"
+        "1. 事实基于搜索资料，不编造\n"
+        "2. 调用工具静默执行，只在最后输出完整内容"
     )
+
+
+def build_celebrity(*, middleware, state_schema=None, name=None):
     return create_agent(
-        model=model,
-        tools=tools,
-        middleware=_build_middleware(enable_search, "person"),
-        system_prompt=(
-            "你是 StarForge 天文人物传记专家，介绍天文学家、宇航员、科学家。\n\n"
-            "输出的内容要详细"
-            "## 工作流程：\n"
-            + flow
-            + "2. 输出一份结构清晰的传记介绍\n\n"
-            "## 输出格式：\n"
-            "# {人物名}（{生卒年/时代}）\n"
-            "> {一句话定位：他是谁、因什么闻名}\n\n"
-            "## 生平简介\n"
-            "- 出生/成长背景\n\n"
-            "## 主要成就\n"
-            "- 按重要性列出，每项标注来源\n\n"
-            "## 影响与评价\n"
-            "- 对天文学/航天的影响\n\n"
-            "## 📚 来源\n"
-            "- 每个来源一行\n\n"
-            "## 写作规则：\n"
-            "1. 事实基于搜索资料，不编造\n"
-            "2. 调用工具静默执行，只在最后输出完整内容"
-        ),
+        model=_build_llm(),
+        tools=[search_web, fetch_web_page, get_date_info],
+        middleware=middleware,
+        state_schema=state_schema,
+        name=name,
     )
 
 
-# Agent 单例（模块加载时构建一次，复用）
-researcher_agent = build_researcher()
-researcher_agent_memory = build_researcher(enable_search=False)
+# 记忆子 agent 的单例（模块加载时构建一次复用）：上下文形状固定、不随团队状态变。
+#
+# **团队里那七个专家不在这里**：它们每次调用看到什么（系统提示词取记忆版还是搜索版、
+# 工具集、对话上下文）由当轮的团队状态决定，所以由 `multiagent` 用上面的 `build_*`
+# 函数 + 上下文中间件现场构建 —— 见 `multiagent._build_workers`。
 memory_creator_agent = build_memory_creator()
 memory_updater_agent = build_memory_updater()
-observer_agent = build_observer()
-data_researcher_agent = build_data_researcher()
-science_teacher_agent = build_science_teacher()
-science_teacher_agent_memory = build_science_teacher(enable_search=False)
-celebrity_agent = build_celebrity()
-celebrity_agent_memory = build_celebrity(enable_search=False)

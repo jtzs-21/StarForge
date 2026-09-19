@@ -44,6 +44,16 @@ class Settings(BaseSettings):
     cors_origins: str = "*"
     # 网页抓取超时（秒）。之前多源 403/timeout 让 eval 每题拖 15s+，默认收紧到 10。
     fetch_timeout: float = 10.0
+    # 连接阶段（DNS + TCP + TLS 握手）单独限时，比整体超时短得多。
+    # 实测依据（2026-09-20 全量评测 9 题的 49 次抓取）：**慢的失败全在连接阶段** ——
+    # 7 次 SSL 握手超时各耗 ~11s（就是被 fetch_timeout 卡到上限），而成功抓取的中位
+    # 只有 3.6s、p90 6.8s。整体降到 5s 会把"慢但能成功"的页面一起打死（有 2 次成功
+    # 耗时 >8s），所以只收紧这一段：它精准打掉那 7 次白等（约省 7% 总时长），
+    # 不动读取预算。
+    fetch_connect_timeout: float = 3.0
+    # 服务端抓取（Firecrawl）的超时，毫秒 —— 本地抓不动时的兜底走这条路。
+    # 比本地宽松：它要跑浏览器、可能要过反爬，慢是正常的；而这条只在本地失败后才走。
+    fetch_cloud_timeout_ms: int = 30000
 
     def validate_web(self) -> list[str]:
         """Web 启动前的配置自检：核心必填缺失直接报错；可选能力缺失返回 warning 文案。

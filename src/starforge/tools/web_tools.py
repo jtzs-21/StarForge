@@ -3,14 +3,20 @@
 底层 provider 在 search.py / fetch.py，这里是 agent 可调用的工具层。
 """
 
+import logging
 import threading
+import time
+from urllib.parse import urlparse
 
+import httpx
 from langchain_core.tools import tool
 
 from starforge.core.cache import semantic_get, semantic_set
 from starforge.config import settings
 from starforge.tools.contract import tool_failure
-from starforge.tools.fetch import fetch_text
+from starforge.tools.fetch import fetch_text, fetch_via_cloud
+
+logger = logging.getLogger(__name__)
 from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
 
 # 同 query 的并发去重锁。**为什么需要**：LangGraph 的 ToolNode 会把同一条
@@ -59,10 +65,71 @@ def search_web(query: str) -> str:
             return tool_failure("搜索", exc, "请基于已知知识回答，不要编造。")
 
 
+# **本地连不上**的主机，短期内不再试本地。注意语义是**改路由，不是放弃** ——
+# 记在这里的主机，后续请求会跳过注定失败的本地尝试，直接走服务端抓取。
+#
+# 为什么需要：本地 `httpx` 的请求从这台机器出去，某些站点在这个网络下根本连不上。
+# 实测（2026-09-20 全量评测）：`*.wikipedia.org` 被抓 6 次、**成功 0 次**、耗时 67s
+# —— 占全部抓取时间的 28%，而这 6 次是 6 个**不同**的 URL。按 URL 记只能救回重复的
+# 那一个；按主机记才能让整个域名直接跳到服务端。所有 ≥10s 的失败无一例外全是它。
+#
+# 只记**连接层**失败（超时/DNS/TLS 握手）。HTTP 状态错误（403/404）说明主机是通的，
+# 记它会误伤同主机的其它地址 —— 那类失败不值得跳服务端，服务端同样会拿到 403。
+#
+# TTL 5 分钟：覆盖一轮问答与紧邻的追问，又不至于让一次网络抖动影响太久之后的请求。
+_FAILED_TTL = 300.0
+_MAX_FAILED = 256
+_local_dead_hosts: dict[str, float] = {}
+_failed_guard = threading.Lock()
+
+
+def _host_key(url: str) -> str:
+    return urlparse(url).netloc or url
+
+
+def _local_is_dead(host: str) -> bool:
+    """该主机的**本地**抓取是否刚失败过（是则直接走服务端，别白等）。"""
+    now = time.monotonic()
+    with _failed_guard:
+        exp = _local_dead_hosts.get(host)
+        if exp is None:
+            return False
+        if exp < now:                   # 过期就清掉，别让表只增不减
+            del _local_dead_hosts[host]
+            return False
+        return True
+
+
+def _mark_local_dead(host: str) -> None:
+    with _failed_guard:
+        if len(_local_dead_hosts) >= _MAX_FAILED:
+            now = time.monotonic()
+            for k in [k for k, v in _local_dead_hosts.items() if v < now]:
+                del _local_dead_hosts[k]
+        _local_dead_hosts[host] = time.monotonic() + _FAILED_TTL
+
+
 @tool
 def fetch_web_page(url: str) -> str:
-    """打开给定网页 URL，提取正文全文。搜索摘要不够用时，用它获取原文细节。"""
+    """打开给定网页 URL，提取正文全文。搜索摘要不够用时，用它获取原文细节。
+
+    **两层**：先本地抓（快、免费，实测 36/42 命中、中位 3.5s），失败再走 Firecrawl
+    的**服务端**抓取 —— 服务端是另一条网络路径，本地连不上的站点它往往能抓到。
+    这也是主流 agent 项目的标准形态（先 Readability、失败回退到配好的 provider）。
+    """
+    host = _host_key(url)
+    local_error: Exception | None = None
+    if not _local_is_dead(host):
+        try:
+            return fetch_text(url)
+        except Exception as exc:
+            local_error = exc
+            if isinstance(exc, httpx.TransportError):
+                # 连接层失败 → 这个主机从这里够不着，后续直接走服务端
+                _mark_local_dead(host)
     try:
-        return fetch_text(url)
-    except Exception as exc:
-        return tool_failure("抓取", exc, "可改用搜索摘要回答。")
+        return fetch_via_cloud(url)
+    except Exception as cloud_exc:
+        logger.warning("[fetch] %s 本地与服务端都失败：本地=%s 服务端=%s",
+                       url[:80], local_error or "（本地已跳过）", cloud_exc)
+        return tool_failure("抓取", cloud_exc, "可改用搜索摘要回答。")

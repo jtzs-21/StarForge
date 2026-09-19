@@ -1,0 +1,90 @@
+# 复合请求数据集（supervisor 拆多个子任务 → 依次调度专家 → 合成一份答案）
+#
+# 这批题走的是**循环路径**：route_after_supervisor 见到 subtasks>1 就进 dispatcher，
+# 各专家跑完只把结果攒进 collect，最后由 synthesize 合成一份答案再沉淀。
+#
+# ## 断言策略（不需要改 judge.py）
+# - `required_tools` 是**证明每个子任务的专家都真跑了**的最强断言，比路由断言可靠得多。
+#   子任务永远会依次执行完（游标推进是结构性的），所以它们是确定性的。
+# - `allowed_tools` 必须列出**全部**子任务的工具并集：反向断言是**整轮全局**的
+#   （judge 用 `names - allowed_tools` 算 forbidden），漏一个工具整题直接 FAIL。
+# - `expected_route` 只能是**第一个**子任务的路由，而 judge 的路由判定是精确匹配 ——
+#   这是本数据集的**已知局限**。题目一律用「先……再……」把顺序写死，实测模型会照做；
+#   但模型若换了顺序，这题会假红。**看结果时先看 required_tools 那几项**。
+# - `must_contain` 确认合成答案把两部分都覆盖到了（合成漏掉一半是本方案的主要风险）。
+# - `must_have_sources` **只在含 research 子任务的题上开**：那条断言要求回答里有 URL，
+#   而 teach/data/observe 正常就不产出 URL（judge.py 里也是这么划的）。合成不会凭空
+#   造出 URL —— 来源清单是从各子任务原文里抓的并集。
+# - `expects_memory_high: null`：命中记忆会让 required/required_any 被**豁免**
+#   （judge 的 memory_high 分支），断言会变弱但不会假红。循环模式本来也不用记忆版
+#   agent（`_use_memory_agent`），所以搜索照跑。
+
+- id: "v2-compound-01"
+  name: "研究木星大红斑 + 今晚在北京观测木星"
+  input: "先帮我查一下木星大红斑的最新研究，然后告诉我今晚在北京几点能看到木星"
+  expected_route: "research"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "variant"
+  note: "两个互不依赖的意图：一份研究成果 + 一份观测计划。"
+  rationale: "复合请求的基准题。两半分别要 search_web（研究）与 observe_sky（观测），任一缺失都说明某个子任务没跑或被路由吃掉 —— 而单意图路径下后半句会**无声消失**。"
+  # 「北京」是观测那半的特征词：只用「木星」的话，一份**只答了研究**的答案也能通过
+  # —— 而这正是改动前那个"后半句无声消失"的行为。
+  must_have_sources: true
+  must_contain: ["大红斑", "北京"]
+  expected:
+    required_tools: ["observe_sky"]
+    required_any: ["search_web", "fetch_web_page"]
+    # researcher[search_web, fetch_web_page, get_date_info] ∪ observer[observe_sky, get_date_info]
+    allowed_tools: ["search_web", "fetch_web_page", "get_date_info", "observe_sky"]
+  mock_metadata:
+    route: "research"
+    raw_trajectory:
+      - ["search_web", {"query": "木星大红斑最新研究"}, 1.2]
+      - ["observe_sky", {"target": "木星", "location": "北京"}, 0.6]
+
+- id: "v2-compound-02"
+  name: "NASA 近地天体数据 + 引力弹弓原理（data 在前）"
+  input: "先看一下 NASA 今天的小行星近地天体数据，再给我讲讲引力弹弓是怎么回事"
+  expected_route: "data"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "variant"
+  note: "数据意图在前、科普意图在后，两者工具集完全不重叠。"
+  rationale: "验证调度器按子任务顺序扇出：第一个子任务进 data_researcher、第二个进 science_teacher。若调度读的是被钉成 subtasks[0].route 的 state.next，第二个子任务会被送错专家。"
+  # **不开 must_have_sources**：judge 里那条断言只给 research 开（teach 讲故事、
+  # data 报结构化数据，都不产出 URL）。实测过，开着的后果就是**正常行为被判失败**
+  # —— 这题的 data 半用 nasa_neo（无 URL）、teach 半讲原理（无 URL），
+  # 断言必然红，且红得毫无信息量。
+  must_contain: ["引力弹弓"]
+  expected:
+    required_tools: ["nasa_neo"]
+    required_any: ["search_web", "fetch_web_page"]
+    # data_researcher[nasa_apod, nasa_neo, search_web, get_date_info]
+    # ∪ science_teacher[search_web, fetch_web_page, get_date_info]
+    allowed_tools: ["nasa_apod", "nasa_neo", "search_web", "fetch_web_page", "get_date_info"]
+  mock_metadata:
+    route: "data"
+    raw_trajectory:
+      - ["nasa_neo", {}, 0.9]
+      - ["search_web", {"query": "引力弹弓原理"}, 1.1]
+
+- id: "v2-compound-03"
+  name: "引力弹弓原理 + NASA 近地天体数据（teach 在前）"
+  input: "先给我讲讲引力弹弓是怎么回事，再看看 NASA 今天的小行星近地天体数据"
+  expected_route: "teach"
+  stage: "neutral"
+  expects_memory_high: null
+  category: "variant"
+  note: "与 v2-compound-02 同一对意图，只把顺序反过来。"
+  rationale: "顺序反过来要得到同样的两份产出 —— 定位「调度只认第一个子任务」这类顺序绑定的 bug。"
+  must_contain: ["引力弹弓"]
+  expected:
+    required_tools: ["nasa_neo"]
+    required_any: ["search_web", "fetch_web_page"]
+    allowed_tools: ["nasa_apod", "nasa_neo", "search_web", "fetch_web_page", "get_date_info"]
+  mock_metadata:
+    route: "teach"
+    raw_trajectory:
+      - ["search_web", {"query": "引力弹弓原理"}, 1.1]
+      - ["nasa_neo", {}, 0.9]

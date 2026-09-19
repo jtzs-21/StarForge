@@ -17,7 +17,7 @@ import yaml
 
 #__file__ 是 dataset.py 所在路径，.parent 取上级目录（eval/），再用 / 拼出 datasets 子目录。
 DATASETS_DIR = Path(__file__).parent / "datasets"
-_YAML_FILES = ("research", "teach", "person", "observe", "data", "chat", "refuse")
+_YAML_FILES = ("research", "teach", "person", "observe", "data", "chat", "refuse", "compound")
 
 
 @dataclass(frozen=True)  #frozen=True：不可变——创建后不能改

@@ -131,6 +131,73 @@ def test_same_tool_call_status_only_once():
     ]))
     assert sum(1 for ev in events if "搜索" in (ev.get("status") or "")) == 1, f"{events}"
 
+# ── 复合请求：中间专家正文压制，只流合成答案 ──────────────────────────────
+
+_PLAN_2 = _main(
+    '{"next":"research","subtasks":['
+    '{"route":"research","request":"木星大红斑最新研究","label":"研究"},'
+    '{"route":"observe","request":"今晚在北京几点能看到木星","label":"观测"}]}',
+    "supervisor")
+
+
+def test_compound_request_hides_expert_bodies():
+    """复合请求：各专家的半成品正文一律不流，用户只看到末尾合成的**一份**答案。
+
+    压制的判据必须与图上调度同源（都走 count_subtasks）。两边一旦分叉，流式层会
+    以为后面还有个合成正文要放，而那张图上根本没跑 synthesize —— 用户拿到**空白回答**。
+    """
+    events = asyncio.run(_collect([
+        _PLAN_2,
+        _sub("这是研究员的半成品正文"),
+        _sub("这是观星专家的半成品正文", node="observer"),
+        _main("合成后的最终答案", "synthesize"),
+    ]))
+    assert _text(events) == "合成后的最终答案", f"中间正文漏出去了: {_text(events)!r}"
+
+
+def test_compound_request_announces_part_count():
+    """循环开始时推一条汇总进度 —— 中间正文被压，这条是唯一能让用户知道
+    "这次要跑几个部分"的信号。"""
+    events = asyncio.run(_collect([_PLAN_2, _sub("半成品"), _main("合成", "synthesize")]))
+    assert any("2 个部分" in (ev.get("status") or "") for ev in events), f"{events}"
+
+
+def test_compound_request_keeps_tool_progress_during_loop():
+    """压制只针对正文：工具进度与结果帧照常放行 —— 循环期间用户全靠它们知道还在干活。"""
+    events = asyncio.run(_collect([
+        _PLAN_2,
+        _tool_event("search_web", "- 标题: https://a\n摘要"),
+        _sub("半成品正文"),
+    ]))
+    assert any(ev.get("tool_result") for ev in events), f"工具结果帧被压掉了: {events}"
+    assert _text(events) == "", f"半成品正文漏了: {_text(events)!r}"
+
+
+def test_summarize_before_supervisor_does_not_lock_in_single_intent():
+    """supervisor 之前还有出 LLM 的主图节点（summarize 轮满 10 才跑）。
+
+    若在规划输出到达前就用**空** buffer 判一次并缓存，"1 个"会被永久钉死，
+    后面真来的复合请求就不再压制 —— 症状只是"中间正文多流了一段"，极难联想到这里。
+    """
+    events = asyncio.run(_collect([
+        _main("这是压缩后的对话摘要", "summarize"),
+        _PLAN_2,
+        _sub("这是研究员的半成品正文"),
+        _main("合成后的最终答案", "synthesize"),
+    ]))
+    assert _text(events) == "合成后的最终答案", f"前置节点把判定钉死了: {_text(events)!r}"
+
+
+def test_single_subtask_still_streams_expert_body():
+    """单意图（即使 supervisor 明确给了 1 项 subtasks）走今天那条边，正文照常逐字流出。"""
+    events = asyncio.run(_collect([
+        _main('{"next":"research","subtasks":['
+              '{"route":"research","request":"木星大红斑","label":"研究"}]}', "supervisor"),
+        _sub("研究员的正常报告正文"),
+    ]))
+    assert _text(events) == "研究员的正常报告正文", f"单意图被误压制: {_text(events)!r}"
+
+
 # ── 工具结果帧 ─────────────────────────────────────────────────────────────
 
 def _tool_event(name, content, node="researcher"):

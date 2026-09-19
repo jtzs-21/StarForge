@@ -13,6 +13,8 @@ import logging
 import time
 from uuid import uuid4
 
+from langgraph.errors import GraphRecursionError
+
 from starforge.eval.dataset import EvalCase, SEEDS, select_cases
 from starforge.eval.judge import evaluate_case
 from starforge.eval.judgemodel import judge_refusal, quality_score, score_answer
@@ -39,6 +41,10 @@ class EvalRunner:
         # 用一个失败的路由 + 空轨迹也能测——但 mock 的意义是"判定引擎正确"，
         # 所以理想情况下 mock_metadata 应设计成预期通过。这里如实用 mock 数据。
         traj = [tuple(t) if isinstance(t, (list, tuple)) else t for t in case.mock_trajectory]
+        # 假装交接序列就等于题目期望的那几个专家：mock 的职责是"判定引擎自洽"，
+        # 所以喂**预期正确**的数据，让 --mock 能验出判定逻辑本身写没写错。
+        # 失败路径（少派/多派/不收敛）由 tests/eval/ 的单测覆盖，不烧 LLM。
+        mock_routes = sorted(case.expected_routes) or ([case.mock_route] if case.mock_route else [])
         outcome = evaluate_case(
             actual_route=case.mock_route,
             actual_trajectory=traj,
@@ -46,6 +52,8 @@ class EvalRunner:
             memory_hits=len(traj),
             case=case,
             skip_content=True,  # mock 无真实回答，内容断言跳过（只验框架）
+            subtasks=[{"route": r, "worker": "", "request": ""} for r in mock_routes],
+            declared_parts=len(mock_routes) if len(mock_routes) > 1 else 0,
         )
         return self._to_dict(outcome, answer="", elapsed_s=0.0)
 
@@ -74,6 +82,7 @@ class EvalRunner:
             recorder = []
             set_trajectory_recorder(recorder)   #中间件开始往这个 list 追加每个工具调用。
             t0 = time.time()
+            converged, error = True, ""
             try:
                 result = await graph.ainvoke(
                     {"request": case.question},
@@ -84,10 +93,24 @@ class EvalRunner:
                 memory_high = bool(result.get("memory_high", False))
                 memory_hits = int(result.get("memory_hits", 0))
                 answer = result.get("answer", "") or ""
+                subtasks = result.get("subtasks") or []
+                declared_parts = int(result.get("declared_parts") or 0)
+            except GraphRecursionError:
+                # **必须排在 except Exception 之前**。递归超限单拎出来：它是"在几个专家
+                # 之间打转"这个**新引入**的失败模式，而团队子图的交接循环正是本轮改造
+                # 唯一的无界环节（终止条件由模型决定，只有 TEAM_RECURSION_LIMIT 兜底）。
+                # 混进通用异常里，排查时会以为是网络/余额问题。
+                elapsed = time.time() - t0
+                converged, error = False, "递归超限"
+                actual_route, answer, subtasks, declared_parts = "<递归超限>", "", [], 0
+                memory_high, memory_hits = False, 0
+                logger.warning("[real] %s 交接未收敛（疑似在专家之间打转）", case.id)
             except Exception as exc:
                 elapsed = time.time() - t0
+                converged, error = False, f"{type(exc).__name__}: {exc}"
                 actual_route = f"<异常:{exc}>"
                 memory_high, memory_hits, answer = False, 0, ""
+                subtasks, declared_parts = [], 0
                 logger.warning("[real] %s 异常: %s", case.id, exc)
             finally:
                 set_trajectory_recorder(None)  # 停止录制，挡住仍在跑的 background 记忆线程
@@ -99,6 +122,10 @@ class EvalRunner:
                 memory_hits=memory_hits,
                 case=case,
                 answer=answer,
+                subtasks=subtasks,
+                declared_parts=declared_parts,
+                converged=converged,
+                error=error,
             )
             logger.info("[%d/%d] %s | route=%s | score=%.2f | %s",
                         i, len(cases), case.id, actual_route, outcome.score,
@@ -153,10 +180,20 @@ class EvalRunner:
                 "must_refuse": c.must_refuse,
                 "must_not_contain": sorted(c.must_not_contain),
                 "must_contain": sorted(c.must_contain),
+                "expected_routes": sorted(c.expected_routes),
+                "allowed_routes": sorted(c.allowed_routes),
             },
             "route_actual": outcome.route_actual,
             "route_pass": outcome.route_pass,
             "route_score": outcome.route_score,
+            # 观测值（不是题目属性）：实际交接序列 / 声明的部分数 / 有没有跑完。
+            # 落进 JSON 是为了下次排查看得见"到底派了谁"，不用重跑一小时。
+            "route_checks": outcome.route_checks,
+            "route_reasons": outcome.route_reasons,
+            "subtask_routes": outcome.subtask_routes,
+            "parts_declared": outcome.parts_declared,
+            "converged": outcome.converged,
+            "error": outcome.error,
             "traj_names": outcome.traj_names,
             "traj_pass": outcome.traj_pass,
             "traj_score": outcome.traj_score,

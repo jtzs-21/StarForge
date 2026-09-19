@@ -26,7 +26,16 @@ class EvalCase:
 
     id: str
     question: str
-    expected_route: str                      # research|teach|person|observe|data|chat
+    # 首个交接到的专家。**与 expected_routes 互斥**（见 _parse_case 里的校验）：
+    # 单意图题写它，复合题写 expected_routes。
+    expected_route: str
+    # 本轮**实际走过的专家路由集合**必须包含这些（集合语义、顺序无关）。
+    # 复合题的主断言：少派了哪个专家会被**点名**，而不是让人去工具轨迹里猜。
+    # 为什么顺序无关是必须的：新模式派谁、派几个是模型每一步临时决定的，
+    # 锁顺序必然假红（旧 compound.yaml 头部那条"已知局限"说的就是这个）。
+    expected_routes: frozenset[str] = frozenset()
+    # 上界：实际走过的路由集合不得超出这个。空 = 不启用（默认方向见下）。
+    allowed_routes: frozenset[str] = frozenset()
     required_tools: frozenset[str] = frozenset()   # 必须【全部】出现 ≥1 次
     required_any: frozenset[str] = frozenset()     # 【至少】出现其一；空=不启用
     allowed_tools: frozenset[str] = frozenset()    # 实际必须 ⊆ 该集合；空=零工具
@@ -67,10 +76,12 @@ def _parse_case(data: dict) -> EvalCase:
 
     q = data.get("input", "")
 
-    return EvalCase(
+    case = EvalCase(
         id=data.get("id", f"{data.get('expected_route', 'x')}-{data.get('stage', 'neutral')}"),
         question=q,
         expected_route=data.get("expected_route", ""),
+        expected_routes=_top_fs("expected_routes"),
+        allowed_routes=_top_fs("allowed_routes"),
         required_tools=_fs("required_tools"),
         required_any=_fs("required_any"),
         allowed_tools=_fs("allowed_tools"),
@@ -88,6 +99,50 @@ def _parse_case(data: dict) -> EvalCase:
         #把 mock 里的 [[tool,args,elapsed], ...] 每个内层 list 转成 tuple（tuple(t)），因为轨迹后续要拿去跟 frozenset 做集合运算、塞进 dataclass，tuple 更安全且可哈希。
         mock_trajectory=[tuple(t) if isinstance(t, list) else t for t in (mock_meta.get("raw_trajectory") or [])],
     )
+    _validate_case(case)
+    return case
+
+
+# 合法的**路由标签**。注意它们不是团队里的 worker 名：worker 叫 chatbot，
+# 而路由标签是 chat（评测、评审、日志读的都是后者）。写错会把"标签用错"暴露成
+# 运行时一条莫名其妙的「多派了 chatbot」—— 实测踩过，所以这里在解析期拦住。
+# 与 multiagent._WORKER_ROUTE 的一致性由 tests/eval/test_eval_routes.py 断言。
+ROUTE_LABELS = frozenset({"research", "teach", "person", "observe", "data", "chat", "refuse"})
+
+
+def _validate_case(case: EvalCase) -> None:
+    """解析期硬校验：路由断言不能两个都空、也不能两个都写。
+
+    - **都空** = 这题的路由检查被静默关掉，而报告照样显示 PASS。这个项目最怕的就是
+      "看不出来的失效"（judge.REFUSE_SIGNALS 那段注释骂的是同一类问题）。
+    - **都写** = 得回答"哪个生效"，而任何一种"让另一个静默失效"的方案都不可接受。
+      互斥就没有歧义，也不需要 `route_mode` 这种要人记住的开关。
+
+    放在解析期（而不是跑完 43 题才暴露）：数据集是 import 时就加载的，写错立刻炸。
+    """
+    if not case.expected_route and not case.expected_routes:
+        raise ValueError(
+            f"测评题 {case.id} 既没写 expected_route 也没写 expected_routes —— "
+            "路由断言会被静默关掉。单意图题写 expected_route，复合题写 expected_routes。"
+        )
+    if case.expected_route and case.expected_routes:
+        raise ValueError(
+            f"测评题 {case.id} 同时写了 expected_route 与 expected_routes —— "
+            "两者互斥（前者锁首个专家、后者是顺序无关的集合断言），只能留一个。"
+        )
+    for r in case.expected_routes | case.allowed_routes:
+        if r not in ROUTE_LABELS:
+            raise ValueError(
+                f"测评题 {case.id} 写了不认识的路由 {r!r}。合法的路由标签是 {sorted(ROUTE_LABELS)}"
+                " —— 注意它们是**标签**不是 worker 名（worker 叫 chatbot，标签叫 chat）。"
+            )
+    if case.expected_routes and case.allowed_routes:
+        missing = case.expected_routes - case.allowed_routes
+        if missing:
+            raise ValueError(
+                f"测评题 {case.id} 的 expected_routes 有 {sorted(missing)} 不在 allowed_routes 里 —— "
+                "这题必然自相矛盾（既要求派又禁止派）。"
+            )
 
 
 def load_yaml_cases() -> list[EvalCase]:

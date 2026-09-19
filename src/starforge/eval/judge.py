@@ -55,10 +55,19 @@ def refusal_hit(answer: str) -> str:
 
 @dataclass
 class RouteVerdict:
-    """路由判定结果：是否对 + 原因 + 分（1 或 0）。"""
+    """路由判定结果：是否对 + 原因 + 分（1 或 0）+ 逐条 check。
+
+    `checks` 复用 `TrajectoryCheck` 而不是新造一个类：report.render_detail 已有打印它的
+    循环，`_to_dict` 的结构也不用动，新断言白捡同一套渲染。
+    """
     passed: bool
     reason: str = ""
     score: float = 0.0  # 命中=1，否则 0
+    checks: list["TrajectoryCheck"] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)
+    actual_routes: list[str] = field(default_factory=list)   # 实际交接序列（含重复）
+    missing_routes: frozenset[str] = frozenset()
+    extra_routes: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -112,6 +121,13 @@ class CaseOutcome:
     precondition_ok: bool                      # expects_memory_high 与实测一致
     overall_pass: bool
     route_score: float = 0.0
+    # 路由断言明细 + 观测值（实际交接序列 / 声明的部分数 / 有没有跑完）
+    route_checks: list[dict] = field(default_factory=list)
+    route_reasons: list[str] = field(default_factory=list)
+    subtask_routes: list[str] = field(default_factory=list)
+    parts_declared: int = 0
+    converged: bool = True
+    error: str = ""
     traj_score: float = 0.0
     traj_checks: list[dict] = field(default_factory=list)
     score: float = 0.0                          # 综合分 = (route + traj) / 2，有内容断言时三分平均
@@ -128,20 +144,129 @@ class CaseOutcome:
     note: str = ""
 
 
+# 每个"用工具的专家"都带的公共工具（日历）。五个专家 —— researcher / science_teacher /
+# celebrity / observer / data_researcher —— 的工具集里都有它。
+#
+# 因此它对"这一轮派对了哪个专家"**零鉴别力**：它出现在轨迹里既不能证明派对了谁，
+# 也不能证明派错了谁。留在反向断言里只会制造假红。
+#
+# 为什么在**判定层**统一剔除，而不是把它写进每道题的 allowed_tools：后者是 40 处必须
+# 手工同步的样板，而且已经漏过一次 —— 老数据集 40 处 allowed_tools **全部**漏了它，
+# 实测 `v2-observe-01` / `v2-research-05` 因此假红（专家调了自己的合法工具，却被判成
+# "使用了不应出现的工具"）。这类"每题都要重复写、漏一次就假红"的样板，正该由代码兜住。
+# 新增公共工具时改这里**一处**即可。
+SHARED_TOOLS = frozenset({"get_date_info"})
+
+
 def clean_actual(actual: list) -> frozenset[str]:
-    """去掉后台记忆线程的工具调用，只留下专家回答策略的工具名集合。"""
+    """去掉后台记忆线程的工具调用与公共工具，只留下**能区分专家**的工具名集合。
+
+    剔除 `SHARED_TOOLS` 只影响"哪些工具算多出来的"这一类断言；`required_tools` 里
+    从未出现过公共工具（写进去等于恒真），所以两边不冲突。
+    """
     names = set()
     for item in actual:
         # 中间件记录格式：(tool_name, args_dict, elapsed)
         name = item[0] if isinstance(item, (tuple, list)) else getattr(item, "name", "")
         if name:
             names.add(name)
-    return frozenset(names)
+    return frozenset(names - SHARED_TOOLS)
 
 
-def evaluate_route(actual_route: str, case: EvalCase) -> RouteVerdict:
-    ok = bool(actual_route) and actual_route == case.expected_route
-    return RouteVerdict(ok, "" if ok else f"实际路由={actual_route or '<缺失>'}", 1.0 if ok else 0.0)  #对则 reason 空、score 1；错则 reason 写实际值、score 0。
+# 交接次数的结构上界：提示词与 declare_parts 都按 MAX_SUBTASKS 夹过，超了说明夹取没生效。
+# 从 multiagent 导入而不是抄一份：抄一份的话两边一旦分叉，评测会拿旧上限去卡新行为。
+def _max_subtasks() -> int:
+    from starforge.orchestration.multiagent import MAX_SUBTASKS
+    return MAX_SUBTASKS
+
+
+def evaluate_route(
+    actual_route: str,
+    case: EvalCase,
+    subtasks: list | None = None,
+    declared_parts: int = 0,
+) -> RouteVerdict:
+    """路由判定：单值精确匹配（老题）+ 路由集合（复合题）+ 结构性不变量。
+
+    `subtasks` 是图状态里的**实际交接序列**（`[{route, worker, request}]`）。它与
+    `actual_route`（`state.next`）**同源** —— 都由 `team_node` 里同一次
+    `_read_transcript` 推出，而那次还原的唯一依据是交接工具回执上的目标名。所以断言
+    `subtasks` 不比断言 `next` 多一层解析风险。
+
+    传 None 时回落到 `[{"route": actual_route}]`，保证老调用点（mock、单元测试）
+    语义逐字不变。
+    """
+    if subtasks is None:
+        subtasks = [{"route": actual_route}] if actual_route else []
+    routes = [str(s.get("route") or "") for s in subtasks if isinstance(s, dict)]
+    distinct = {r for r in routes if r}
+    # worker 名没登记在 _WORKER_ROUTE 里时路由是空串。单独拎出来报，**不能**跟着
+    # distinct 一起被过滤掉 —— 那样这次交接对所有集合断言都是隐形的：少派/多派都不报，
+    # 而它明明派了。（`tests/memory/test_memory_bugs.py` 有一条映射表完整性的断言，
+    # 正常情况到不了这里；真到了就是有人加了 worker 没补映射。）
+    unknown = [r for r in routes if not r]
+    checks: list[TrajectoryCheck] = []
+    reasons: list[str] = []
+
+    # ── ① 单值精确匹配（老题走这条，与旧实现逐字一致）──
+    if case.expected_route:
+        ok = bool(actual_route) and actual_route == case.expected_route
+        checks.append(TrajectoryCheck("route_exact", ok,
+                                      f"实际={actual_route or '<缺失>'}" if not ok else case.expected_route))
+        if not ok:
+            reasons.append(f"实际路由={actual_route or '<缺失>'}（期望 {case.expected_route}）")
+
+    # ── ② 路由集合下界：该派的专家都派了 ──
+    # 集合语义（同一专家被派两次折叠），**顺序无关** —— 顺序由模型每步临时决定，
+    # 锁顺序必然假红（旧 compound.yaml 头部那条"已知局限"就是这个）。
+    missing = case.expected_routes - distinct
+    for r in sorted(missing):
+        checks.append(TrajectoryCheck(f"route_required:{r}", False,
+                                      f"未派（实际派了 {sorted(distinct)}）"))
+        reasons.append(f"少派了 {r}")
+    for r in sorted(case.expected_routes & distinct):
+        checks.append(TrajectoryCheck(f"route_required:{r}", True, "已派"))
+
+    # ── ③ 路由集合上界：没多派 ──
+    extra = (distinct - case.allowed_routes) if case.allowed_routes else set()
+    for r in sorted(extra):
+        checks.append(TrajectoryCheck(f"route_forbidden:{r}", False, "不应派给的专家"))
+        reasons.append(f"多派了 {r}")
+    if unknown:
+        checks.append(TrajectoryCheck("route_unknown", False,
+                                      f"派给了没登记路由的专家 {len(unknown)} 次"))
+        reasons.append(f"派给了没登记路由的专家（{len(unknown)} 次）—— 交接记账不到它头上")
+
+    # ── ④ 单意图题不许被拆开（不需要额外字段：没有 expected_routes 就是单意图）──
+    # 为什么必须单独断言：多派一个专家会让评测的**全局**反向工具断言引入 forbidden 工具，
+    # 本来就会红 —— 但那条红报的是"用了不该用的工具"，完全指不到"你把一个意图拆成了两半"。
+    if not case.expected_routes and len(routes) > 1:
+        checks.append(TrajectoryCheck("single_intent_not_split", False,
+                                      f"派了 {len(routes)} 次：{routes}"))
+        reasons.append(f"单意图被拆成 {len(routes)} 次交接（{routes}），多出的专家会引入不该有的工具")
+
+    # ── ⑤ 交接次数的结构上界 ──
+    limit = _max_subtasks()
+    if len(routes) > limit:
+        checks.append(TrajectoryCheck(f"handoffs_max:{limit}", False,
+                                      f"实际交接 {len(routes)} 次：{routes}"))
+        reasons.append(f"交接次数 {len(routes)} 超过上限 {limit}（截断没生效）")
+
+    # ── ⑥ 多部分请求必须**声明过**，否则流式压制闸门不会打开 ──
+    # 判定的是"声明"而不是"实际派了几个"：派了 3 个却没声明 → 用户会看到 3 份半成品正文
+    # 依次流出去（收不回）。这是本次改造最容易悄悄坏掉的一环，所以拿它当失败项。
+    if len(distinct) >= 2 and declared_parts < 2:
+        checks.append(TrajectoryCheck("parts_declared", False,
+                                      f"实际派了 {len(distinct)} 个专家，但只声明了 {declared_parts} 个部分"))
+        reasons.append("总指挥没声明多部分，流式压制闸门不会打开，中间专家正文会漏给用户")
+
+    passed = all(c.passed for c in checks) if checks else True
+    score = sum(1 for c in checks if c.passed) / len(checks) if checks else 1.0
+    reason = "" if passed else "；".join(reasons)
+    return RouteVerdict(passed=passed, reason=reason, score=score, checks=checks,
+                        reasons=reasons, actual_routes=routes,
+                        missing_routes=frozenset(missing),
+                        extra_routes=frozenset(r for r in extra if r))
 
 
 def evaluate_trajectory(actual: list, case: EvalCase, memory_high: bool = False) -> TrajectoryVerdict:
@@ -288,12 +413,31 @@ def evaluate_case(
     case: EvalCase,
     answer: str = "",
     skip_content: bool = False,
+    subtasks: list | None = None,
+    declared_parts: int = 0,
+    converged: bool = True,
+    error: str = "",
 ) -> CaseOutcome:
     """综合判断一道题的路由 + 轨迹 + 内容 + 前置条件。
 
     skip_content=True：跳过回答内容断言（mock 模式无真实回答时用，只验框架正确性）。
+    converged=False：本轮没跑完（递归超限或异常）。
     """
-    route = evaluate_route(actual_route, case)
+    route = evaluate_route(actual_route, case, subtasks=subtasks, declared_parts=declared_parts)
+    # 收敛性是**全局不变量**，不进 YAML（运行时条件留在 Python，与 stage 排序同一规矩）。
+    # 只在**失败时**追加一条 check —— 通过的题 check 列表与得分逐字节不变，所以 40 道
+    # 护栏题的结论可以直接与历史对比。它也不改变任何一题的 PASS/FAIL：没跑完时
+    # actual_route 本来就是个异常值，route_exact 必然失败。
+    # 分不开"递归超限"与"网络/余额异常"是不行的 —— 把限流说成交接循环会把人引向
+    # 完全错误的排查方向（这个项目历史上真撞过 402）。
+    if not converged:
+        route.checks.append(TrajectoryCheck(
+            "converged", False,
+            "递归超限（疑似在几个专家之间打转）" if "递归" in error else f"未跑完：{error or '异常'}"))
+        route.reasons.append(f"本轮未跑完：{error or '异常'}")
+        route.passed = False
+        route.score = 0.0
+        route.reason = "；".join(route.reasons)
     traj = evaluate_trajectory(actual_trajectory, case, memory_high=memory_high)
     content = evaluate_content(case, answer, memory_high=memory_high)
     if skip_content:
@@ -318,6 +462,12 @@ def evaluate_case(
         route_pass=route.passed,
         route_actual=actual_route,
         route_score=route.score,
+        route_checks=[{"name": c.name, "passed": c.passed, "detail": c.detail} for c in route.checks],
+        route_reasons=route.reasons,
+        subtask_routes=route.actual_routes,
+        parts_declared=declared_parts,
+        converged=converged,
+        error=error,
         traj_pass=traj.passed,
         traj_names=sorted(traj.names),
         traj_reasons=traj.reasons,

@@ -146,9 +146,21 @@ def render_detail(results: list[dict]) -> None:
     for c in results:
         icon = "[green]✓[/green]" if c["status"] == "PASS" else ("[yellow]![/yellow]" if c["status"] == "INVALID" else "[red]✗[/red]")
         console.print(f"  {icon} {c['case']['id']} [dim]({c['case']['question']})[/dim]")
-        console.print(f"    路由: 实际 {c['route_actual']} vs 预期 {c['case']['expected_route']} "
+        # 期望路由：单意图题是一个值，复合题是一组（顺序无关）
+        want = c['case']['expected_route'] or " + ".join(c['case'].get('expected_routes') or [])
+        console.print(f"    路由: 实际 {c['route_actual']} vs 预期 {want} "
                       f"{'[green]✓[/green]' if c['route_pass'] else '[red]✗[/red]'} "
                       f"[dim]score={c['route_score']:.2f}[/dim]")
+        # 交接序列**无条件**打印：顺序不再是门禁（模型每步临时决定），
+        # 但"重试一次"和"在两个专家之间打转"只能靠肉眼从序列上分辨。
+        seq = " → ".join(c.get("subtask_routes") or []) or "（无交接）"
+        console.print(f"    交接: {seq} [dim]（不同专家 {len(set(c.get('subtask_routes') or []))}，"
+                      f"declared_parts={c.get('parts_declared', 0)}）[/dim]")
+        for ch in c.get("route_checks", []):
+            c_icon = "[green]✓[/green]" if ch["passed"] else "[red]✗[/red]"
+            console.print(f"      {c_icon} {ch['name']} [dim]({ch['detail']})[/dim]")
+        if c["status"] != "PASS" and c.get("route_reasons"):
+            console.print(f"      [dim]原因: {'; '.join(c['route_reasons'])}[/dim]")
         console.print(f"    轨迹: {_toolset(c['traj_names'])} vs 允许 {_toolset(c['case']['allowed_tools'])} "
                       f"{'[green]✓[/green]' if c['traj_pass'] else '[red]✗[/red]'} "
                       f"[dim]score={c['traj_score']:.2f}[/dim]")

@@ -72,7 +72,8 @@ def persist(run_dir: Path, meta: dict, cases: list[dict]) -> None:
     failed = sum(1 for c in cases if c["status"] == "FAIL")
     by_route = {}
     for c in cases:
-        r = c["case"]["expected_route"]
+        # 复合题没有单值 expected_route（两者互斥），用它的路由集合分组
+        r = c["case"]["expected_route"] or "+".join(c["case"].get("expected_routes") or ["?"])
         by_route.setdefault(r, {"total": 0, "pass": 0})
         by_route[r]["total"] += 1
         if c["status"] == "PASS":

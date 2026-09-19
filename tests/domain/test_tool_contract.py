@@ -51,12 +51,20 @@ def test_search_web_returns_sentinel_on_failure(monkeypatch):
     assert is_failure(out), f"搜索失败未返回哨兵: {out!r}"
 
 def test_fetch_web_page_returns_sentinel_on_failure(monkeypatch):
+    """**两层都失败**才返回哨兵 —— 本地与服务端都要打断。
+
+    只 stub 本地那层的话，`fetch_web_page` 会接着去调**真实的** Firecrawl：
+    测试变成依赖网络，而且在有额度、能抓到 example.com 的环境里会**直接失败**
+    （那时返回的是正文，不是哨兵）。抓取是两层的（见 web_tools.fetch_web_page），
+    测它就得把两层一起按住。
+    """
     import starforge.tools.web_tools as W
 
-    def boom(url):
+    def boom(*a, **kw):
         raise RuntimeError("403 Forbidden")
 
     monkeypatch.setattr(W, "fetch_text", boom)
+    monkeypatch.setattr(W, "fetch_via_cloud", boom)
     out = W.fetch_web_page.invoke({"url": "https://example.com"})
     assert is_failure(out), f"抓取失败未返回哨兵: {out!r}"
 

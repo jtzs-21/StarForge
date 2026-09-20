@@ -68,6 +68,81 @@ def test_fetch_web_page_returns_sentinel_on_failure(monkeypatch):
     out = W.fetch_web_page.invoke({"url": "https://example.com"})
     assert is_failure(out), f"抓取失败未返回哨兵: {out!r}"
 
+def test_fetch_reports_the_local_error_not_our_billing_problem(monkeypatch):
+    """两层都失败时，报给模型的是**本地**那个错误。
+
+    曾经报的是服务端的 `Payment Required: Insufficient credits` —— 那是在告诉模型
+    **我们没付钱**。它对模型毫无信息量（页面到底存不存在？不知道），反而会怂恿它换个
+    URL 再试，实测把递归预算吃光。真实的 403/404/超时才能让它决定换 URL 还是放弃。
+    """
+    import starforge.tools.web_tools as W
+
+    monkeypatch.setattr(W, "fetch_text", lambda url: (_ for _ in ()).throw(
+        RuntimeError("403 Forbidden for url 'https://example.com'")))
+    monkeypatch.setattr(W, "fetch_via_cloud", lambda url: (_ for _ in ()).throw(
+        RuntimeError("Payment Required: Insufficient credits to perform this request")))
+    W._cloud_dead_until = 0.0        # 熔断状态是全局的，测试之间不许互相影响
+
+    out = W.fetch_web_page.invoke({"url": "https://example.com"})
+    assert is_failure(out), out
+    assert "403 Forbidden" in out, f"没报本地那个错误: {out!r}"
+    assert "Payment Required" not in out, f"把我们的账单问题报给模型了: {out!r}"
+    assert "credits" not in out, f"把我们的账单问题报给模型了: {out!r}"
+
+
+def test_cloud_fetch_is_skipped_after_a_quota_error(monkeypatch):
+    """服务端额度用尽 → **整条跳过**，后续 URL 不再白撞。
+
+    不熔断的代价是每个本地抓不到的 URL 都要多等 3~5 秒才拿到那个付款错误 ——
+    而且它按**主机**记不了：额度是账号级的，每个新站点都会重新撞一次 402。
+    """
+    import starforge.tools.web_tools as W
+
+    calls: list[str] = []
+
+    def local_boom(url):
+        raise RuntimeError("connect timed out")
+
+    def cloud_boom(url):
+        calls.append(url)
+        raise RuntimeError("Payment Required: Insufficient credits")
+
+    monkeypatch.setattr(W, "fetch_text", local_boom)
+    monkeypatch.setattr(W, "fetch_via_cloud", cloud_boom)
+    W._cloud_dead_until = 0.0
+
+    W.fetch_web_page.invoke({"url": "https://a.example/1"})
+    assert calls == ["https://a.example/1"], calls      # 第一次照常尝试
+
+    # 换个**主机**再问：额度是账号级的，不该因为换了站点就重新撞一次
+    out = W.fetch_web_page.invoke({"url": "https://b.example/2"})
+    assert calls == ["https://a.example/1"], f"额度用尽后仍在打服务端: {calls}"
+    assert is_failure(out), out
+    assert "connect timed out" in out, f"熔断后没把本地错误报出来: {out!r}"
+
+    W._cloud_dead_until = 0.0        # 别把熔断状态漏给别的测试
+
+
+def test_a_normal_cloud_failure_does_not_trip_the_breaker(monkeypatch):
+    """服务端**抓不到这个 URL**（不是没额度）不该熔断 —— 换一个 URL 它可能就抓到了。"""
+    import starforge.tools.web_tools as W
+
+    calls: list[str] = []
+
+    def cloud_boom(url):
+        calls.append(url)
+        raise RuntimeError("Failed to scrape: 404")
+
+    monkeypatch.setattr(W, "fetch_text", lambda url: (_ for _ in ()).throw(RuntimeError("404")))
+    monkeypatch.setattr(W, "fetch_via_cloud", cloud_boom)
+    W._cloud_dead_until = 0.0
+
+    W.fetch_web_page.invoke({"url": "https://a.example/1"})
+    W.fetch_web_page.invoke({"url": "https://a.example/2"})
+    assert calls == ["https://a.example/1", "https://a.example/2"], \
+        f"普通失败被误判成额度用尽、把服务端熔断了: {calls}"
+
+
 def test_observe_sky_returns_sentinel_on_failure(monkeypatch):
     import starforge.tools.observe_tools as O
 

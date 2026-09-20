@@ -39,6 +39,22 @@ def fetch_text(url: str, timeout: float | None = None) -> str:
     return extract_text_from_html(resp.text)
 
 
+# 服务端抓取"额度用尽"的判据。Firecrawl 没额度时返回 HTTP 402，但 SDK 把它包装成
+# 什么异常类型随版本变（实测消息就是下面第一、二条）。所以匹配消息文本而不是认类型 ——
+# 换个 SDK 版本它照样认得出。**只认额度，不认限流**：限流是暂时的，熔断掉反而误伤。
+_QUOTA_MARKERS = ("payment required", "insufficient credits", "out of credits")
+
+
+def is_quota_error(exc: Exception | str) -> bool:
+    """这个服务端抓取失败是"没额度"（而不是"这个 URL 抓不到"）吗。
+
+    区分这两者是因为处置完全不同：URL 抓不到就该把真实原因告诉模型，让它决定换 URL
+    还是放弃；没额度则是**整条服务端路径暂时不可用**，对每一个 URL 都会同样失败，
+    该做的是把它整个跳过一段时间（见 `web_tools._mark_cloud_dead`）。
+    """
+    return any(m in str(exc).lower() for m in _QUOTA_MARKERS)
+
+
 def fetch_via_cloud(url: str) -> str:
     """用 Firecrawl 的**服务端**抓取拿正文（本地抓不动时的兜底）。
 

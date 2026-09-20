@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import time
 
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, ToolMessage
@@ -245,11 +246,51 @@ def test_declared_parts_takes_the_latest_declaration():
     assert MA.declared_parts([_declared(2), _declared(3)]) == 3
 
 
+def _declare(parts):
+    """直接调工具函数，绕过注入参数（与交接工具那几条测试同一个手法）。"""
+    return MA.declare_parts.func(parts=parts, state={"messages": [AIMessage(content="用户问题")]},
+                                 tool_call_id="d1")
+
+
 def test_declare_parts_clamps_to_max_subtasks():
     """模型幻觉出十几个部分时夹到上限：这个数是流式层压不压制的开关，越界会让它抖。"""
-    assert MA.declare_parts.invoke({"count": 99, "labels": []}) == "已声明共 3 个部分："
-    assert MA.declare_parts.invoke({"count": 0, "labels": []}) == "已声明共 1 个部分："
+    plan = [{"worker": "researcher", "task": f"任务{i}"} for i in range(9)]
+    cmd = _declare(plan)
+    assert len(cmd.update["plan"]) == MA.MAX_SUBTASKS, cmd.update["plan"]
     assert MA.declared_parts([_declared(99)]) == MA.MAX_SUBTASKS
+
+
+def test_declare_parts_ends_the_team_graph_with_the_plan():
+    """填出合法计划 → 工具返回 `Command(goto=END)`，把计划与回执一起交出去。
+
+    这是并行的**发车信号**：那张图必须当场结束（否则总指挥会接着逐个交接，又变回串行），
+    而计划必须落在状态里（`team_node` 从那儿取）。
+    """
+    cmd = _declare([{"worker": "researcher", "task": "查木星"},
+                    {"worker": "observer", "task": "看木星"}])
+    assert cmd.goto is MA.END, cmd.goto
+    assert [p["worker"] for p in cmd.update["plan"]] == ["researcher", "observer"]
+    # 回执正文必须保持 `共 N 个部分`：declared_parts 靠它解析，而流式层靠它决定压不压制
+    receipt = cmd.update["messages"][-1]
+    assert receipt.name == "declare_parts", receipt.name
+    assert MA.declared_parts([receipt]) == 2, receipt.content
+
+
+def test_declare_parts_falls_back_instead_of_erroring_on_a_bad_plan():
+    """计划填坏（专家名不认识、凑不满 2 个）→ **不给计划，回落成逐个交接**，不报错。
+
+    报错会让总指挥整轮卡住；而"这次没并起来"只是慢一点，用户拿到的答案不变。
+    这是兜底方向的选择，与 `safety_gate` 的"解析失败按 safe 放行"同向。
+    """
+    assert isinstance(_declare([{"worker": "不存在", "task": "x"}]), str)
+    assert isinstance(_declare([{"worker": "researcher", "task": ""}]), str)
+    assert isinstance(_declare([{"worker": "researcher", "task": "只有一个"}]),
+                      str), "只有一个合法部分时不该发车"
+    # 三个里坏一个 → 剩两个仍能发车
+    cmd = _declare([{"worker": "researcher", "task": "甲"},
+                    {"worker": "不存在", "task": "乙"},
+                    {"worker": "observer", "task": "丙"}])
+    assert [p["worker"] for p in cmd.update["plan"]] == ["researcher", "observer"]
 
 
 # ── 合成 ──────────────────────────────────────────────────────────────────
@@ -440,16 +481,16 @@ def _tc(name, cid, **args):
 
 
 def _multi_script():
-    # 注意正文只写过渡话（实测模型就是这么干的），任务全在 `task` 参数里 ——
-    # 这正是这次改动的意义：**正文不可靠，参数才可靠**。
+    """多部分：总指挥**一次**调 `declare_parts` 把计划填全，然后那张图就结束了。
+
+    没有交接那两条了 —— 计划里已经写明交给谁、干什么，`team_node` 拿到它直接并发跑。
+    """
     return [
-        AIMessage(content="我会按顺序处理这两个部分。",
-                  tool_calls=[_tc("declare_parts", "c0", count=2, labels=["研究", "观测"])]),
-        AIMessage(content="先研究。",
-                  tool_calls=[_tc("transfer_to_researcher", "c1", task="研究木星大红斑的最新进展。")]),
-        AIMessage(content="再看观测。",
-                  tool_calls=[_tc("transfer_to_observer", "c2", task="今晚在北京几点能看到木星。")]),
-        AIMessage(content="已完成。"),
+        AIMessage(content="我会同时处理这两个部分。",
+                  tool_calls=[_tc("declare_parts", "c0", parts=[
+                      {"worker": "researcher", "task": "研究木星大红斑的最新进展。"},
+                      {"worker": "observer", "task": "今晚在北京几点能看到木星。"},
+                  ])]),
     ]
 
 
@@ -515,6 +556,88 @@ def test_multi_part_request_runs_the_whole_team(monkeypatch):
     assert "半成品正文" not in final["answer"], "专家半成品混进了最终答案"
     assert "https://nasa.gov/a" in final["answer"], "来源清单没合并进最终答案"
     assert final["conversation"][-1].startswith("助手："), final["conversation"]
+
+
+# ── 并行：真并发 / 保序 / 失败隔离 ────────────────────────────────────────
+# 这三件都是并行**引入**的新风险，且三份参考实现里两个没做（见 docs）。
+# 注意"两个专家都跑了"这种断言测不出并行 —— 串行跑也会两个都跑。
+
+def _sleepy_worker(name, seconds, text):
+    """会睡一会儿的假专家：并发不并发，看**总耗时**才知道。"""
+    def node(_state):
+        time.sleep(seconds)
+        return {"messages": [AIMessage(content=text, name=name)]}
+
+    g = StateGraph(MA.WorkerState)
+    g.add_node(name, node)
+    g.add_edge(START, name)
+    g.add_edge(name, END)
+    return g.compile(name=name)
+
+
+def _plan():
+    return [{"worker": "researcher", "task": "研究木星大红斑。"},
+            {"worker": "observer", "task": "今晚在北京几点能看到木星。"}]
+
+
+def test_the_two_experts_really_run_at_the_same_time(monkeypatch):
+    """**这条是并行的证明**：两位各睡 0.8s，总耗时必须是 `max`(≈0.8s) 而不是 `sum`(≈1.6s)。
+
+    阈值取 1.3s 是**两条线的中点**：串行 1.6s 过不去，并行 0.8s 有 0.5s 余量。
+    之前写成"慢 0.5 + 快 0.1，断言 < 0.9"是**假测试** —— 串行的 0.6s 照样通过。
+    """
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _sleepy_worker("researcher", 0.8, "甲"))
+    monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _sleepy_worker("observer", 0.8, "乙"))
+
+    started = time.monotonic()
+    asyncio.run(MA._run_plan(MA.AgentState(request="问句"), _plan(), {}))
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.3, f"两位专家是串行跑的（{elapsed:.2f}s ≈ 1.6s 而不是 0.8s）"
+
+
+def test_answers_come_back_in_plan_order_not_completion_order(monkeypatch):
+    """保序：**快的先跑完，但必须排在后面**。
+
+    收错顺序不会报错，只会让 `_synthesize` 把 A 部分的任务标签贴在 B 部分的正文上 ——
+    合成出来的答案看着完全正常，内容是张冠李戴。靠 `asyncio.gather` 的保序拿到
+    （它返回的顺序 = 传入顺序，与完成先后无关），不靠事后排序。
+    """
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _sleepy_worker("researcher", 0.5, "慢的先发车"))
+    monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _sleepy_worker("observer", 0.05, "快的后发车"))
+
+    out = asyncio.run(MA._run_plan(MA.AgentState(request="问句"), _plan(), {}))
+
+    assert out["subtask_answers"] == ["慢的先发车", "快的后发车"], out["subtask_answers"]
+    assert [s["worker"] for s in out["subtasks"]] == ["researcher", "observer"]
+
+
+def test_one_failed_expert_does_not_take_down_the_others(monkeypatch):
+    """一个专家挂掉，其余照常出结果 —— 复合题里"少答一部分"远好过"整轮没有回答"。
+
+    三份参考实现里两个没做这层隔离（open_deep_research 的 gather 没加
+    `return_exceptions=True`，任一分支抛异常整批作废），所以这是我们自己要钉住的行为。
+    """
+    def boom(_state):
+        raise RuntimeError("搜索服务 503")
+
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _sleepy_worker("researcher", 0.01, "甲"))
+    monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _failing_worker("observer", boom))
+
+    out = asyncio.run(MA._run_plan(MA.AgentState(request="问句"), _plan(), {}))
+
+    assert out["subtask_answers"][0] == "甲", "没挂的那个也丢了"
+    assert out["subtask_answers"][1] == MA._PART_FAILED, out["subtask_answers"][1]
+    # 报给用户的是中性的一句，不能把内部异常（可能含我们的账单/地址）塞进答案
+    assert "503" not in out["subtask_answers"][1], out["subtask_answers"][1]
+
+
+def _failing_worker(name, node_fn):
+    g = StateGraph(MA.WorkerState)
+    g.add_node(name, node_fn)
+    g.add_edge(START, name)
+    g.add_edge(name, END)
+    return g.compile(name=name)
 
 
 def test_single_part_request_keeps_the_expert_answer_verbatim(monkeypatch):

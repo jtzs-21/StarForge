@@ -1,7 +1,7 @@
 """安全中间件 — 工具调用前置检查 + 操作审计。
 
-基于 LangChain AgentMiddleware 的 @wrap_tool_call 钩子。检查通过才执行工具，
-违规直接返回拦截的 ToolMessage（不让工具真正运行），并记录审计日志。
+基于 LangChain AgentMiddleware 的 wrap_tool_call 钩子（同步/异步各一份）。检查通过
+才执行工具，违规直接返回拦截的 ToolMessage（不让工具真正运行），并记录审计日志。
 审计日志（audit log）是安全监控的"留痕"——记录"agent 在什么时候、执行了什么工具操作、结果如何"，供事后追溯和审查
 
 默认检查规则：
@@ -12,13 +12,11 @@
 import ipaddress
 import logging
 import time
-from typing import Callable
 from urllib.parse import urlparse
 
-from langchain.agents.middleware import wrap_tool_call
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
-from langgraph.types import Command
 
 logger = logging.getLogger("starforge")
 
@@ -89,37 +87,58 @@ def blocked_message(reason: str, tool_call_id: str) -> ToolMessage:
     return ToolMessage(content=f"[安全拦截] {reason}", tool_call_id=tool_call_id)
 
 
-@wrap_tool_call
-def safety_middleware(
-    request: ToolCallRequest,
-    handler: Callable[[ToolCallRequest], ToolMessage | Command],
-):
-    """工具调用前置检查（拦截违规）+ 操作审计。"""
-    tool_name = request.tool_call["name"]
-    args = request.tool_call.get("args", {})
-    tool_call_id = request.tool_call["id"]
+class _SafetyMiddleware(AgentMiddleware):
+    """工具调用前置检查（拦截违规）+ 操作审计。
 
-    # ── 前置检查 ──
-    reason = None
-    if tool_name == "fetch_web_page":
-        reason = _check_url(args.get("url", ""))
-    elif tool_name == "search_web" and BLOCKED_KEYWORDS:
-        query = args.get("query", "")
-        hit = next((w for w in BLOCKED_KEYWORDS if w in query), None)
-        if hit:
-            reason = f"搜索词含敏感内容: {hit}"
+    **同步与异步两个钩子都实现**，共用下面 `_pre` / `_audit` 两份逻辑。这不是可有可无
+    的对称：同一个专家会被**两条路径**调到 —— 串行的总指挥那条路走库的 `call_agent`
+    （同步 `agent.invoke`），并行的多部分那条路走 `ainvoke`。只实现同步钩子的话，
+    异步那条路会直接抛 `awrap_tool_call is not available`，而**检查根本没跑**。
+    """
 
-    if reason:
+    def _pre(self, request: ToolCallRequest) -> tuple[str, str | None]:
+        """前置检查。返回 `(工具名, 拦截原因或 None)`。"""
+        tool_name = request.tool_call["name"]
+        args = request.tool_call.get("args", {})
+        reason = None
+        if tool_name == "fetch_web_page":
+            reason = _check_url(args.get("url", ""))
+        elif tool_name == "search_web" and BLOCKED_KEYWORDS:
+            query = args.get("query", "")
+            hit = next((w for w in BLOCKED_KEYWORDS if w in query), None)
+            if hit:
+                reason = f"搜索词含敏感内容: {hit}"
+        return tool_name, reason
+
+    def _audit(self, request: ToolCallRequest, result, elapsed: float) -> None:
+        tool_name = request.tool_call["name"]
+        args = request.tool_call.get("args", {})
+        content = result.content if hasattr(result, "content") else str(result)
+        logger.info("[audit] %s | args=%s → %.2fs → %s...",
+                    tool_name, str(args)[:100], elapsed, str(content)[:80])
+
+    def _blocked(self, request: ToolCallRequest) -> ToolMessage | None:
+        tool_name, reason = self._pre(request)
+        if not reason:
+            return None
         logger.warning("[safety] 拦截 %s | %s", tool_name, reason)
-        return blocked_message(reason, tool_call_id)
+        return blocked_message(reason, request.tool_call["id"])
 
-    # ── 执行工具 ──
-    t0 = time.time()
-    result = handler(request)
+    def wrap_tool_call(self, request, handler):
+        if (blocked := self._blocked(request)) is not None:
+            return blocked
+        t0 = time.time()
+        result = handler(request)
+        self._audit(request, result, time.time() - t0)
+        return result
 
-    # ── 操作审计 ──
-    elapsed = time.time() - t0
-    content = result.content if hasattr(result, "content") else str(result)
-    logger.info("[audit] %s | args=%s → %.2fs → %s...",
-                tool_name, str(args)[:100], elapsed, str(content)[:80])
-    return result
+    async def awrap_tool_call(self, request, handler):
+        if (blocked := self._blocked(request)) is not None:
+            return blocked
+        t0 = time.time()
+        result = await handler(request)
+        self._audit(request, result, time.time() - t0)
+        return result
+
+
+safety_middleware = _SafetyMiddleware()

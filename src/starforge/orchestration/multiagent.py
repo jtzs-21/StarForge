@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import operator
 import re
@@ -23,7 +24,7 @@ def set_memory_persistence(enabled: bool) -> None:
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentState as LibraryAgentState
-from langchain.agents.middleware import wrap_model_call
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import InjectedToolCallId, tool
@@ -131,6 +132,13 @@ class TeamState(TypedDict):
     memory_high: bool
     summary: str
     conversation: list[str]
+    # 多部分请求的**计划**：`[{"worker", "task"}]`，由 `declare_parts` 一次写全。
+    # 写了它就说明这轮走"同时开跑"那条路 —— `team_node` 拿到它就不再让总指挥逐个交接，
+    # 而是直接并发跑这些专家（见 team_node）。单部分请求这个通道一直是空的。
+    #
+    # **普通通道，不加 reducer**：只有一个写者（`declare_parts`），而团队图每轮都是
+    # 新起的一份状态（`_team_graph` 没挂 checkpointer），所以不会跨轮累积。
+    plan: list[dict]
 
 
 #把 next / answer / review_pass / review_comment / save_type / topic / profiles 一次性清空。
@@ -233,7 +241,7 @@ def _history_text(state) -> str:
 # 而去重只认 `message.id`（`pregel/_messages.py`）：另造那条 id 是 None、拿到一个新
 # uuid，于是同一份回答被推给了用户两遍。转发真消息就没有这个问题，库自己也是这么做的。
 #
-# 专家"该看到什么"不写在这层包装里，而由 `_team_context` 中间件在**模型调用前**决定：
+# 专家"该看到什么"不写在这层包装里，而由 `_TeamContext` 中间件在**模型调用前**决定：
 # 库给 `wrap_model_call` 留了 `request.override(...)`，可以整体换掉送模型的
 # messages / 系统提示词 / 工具表。这正是"记忆回答版"该有的形状 —— 不是建两个 agent
 # 二选一（提示词与工具必须一起换，两处各选一次迟早不同步），而是一次调用一次决定。
@@ -428,7 +436,7 @@ def _prefix_refuse(state, memory: bool) -> list:
     ]
 
 
-def _team_context(prefix_fn, own_messages: bool = True):
+class _TeamContext(AgentMiddleware):
     """把团队的当轮上下文还原成"这个专家该看到的对话"的中间件。
 
     拦在模型调用前，做三件事：
@@ -443,18 +451,31 @@ def _team_context(prefix_fn, own_messages: bool = True):
        实测过）。走 messages 才能逐字复现原来的形状。
     3. **工具**：`_memory_variant` 为真时裁成空表 —— 记忆回答版是"提示词+工具"一起换的，
        分两处各决定一次迟早不同步。
+
+    **同步与异步两个钩子都实现**（而不是用 `@wrap_model_call` 装饰器）：装饰器按
+    `iscoroutinefunction` **选边**，只会登记其中一个。而我们的专家**两条路都会被跑到** ——
+    串行的总指挥那条路由库的 `call_agent` 用 `agent.invoke` 调（同步），并行那条路
+    （`_run_worker`）用 `ainvoke`（异步）。只实现一个，另一条路会直接抛
+    "Asynchronous implementation of awrap_model_call is not available"。
     """
-    @wrap_model_call
-    def middleware(request, handler):
+
+    def __init__(self, prefix_fn, own_messages: bool = True):
+        self._prefix_fn = prefix_fn
+        self._own_messages = own_messages
+
+    def _rewrite(self, request):
         state = request.state or {}
         memory = _memory_variant(state)
-        messages = list(prefix_fn(state, memory))
-        if own_messages:
+        messages = list(self._prefix_fn(state, memory))
+        if self._own_messages:
             messages.extend(_own_messages(list(request.messages)))
-        tools = [] if memory else request.tools
-        return handler(request.override(messages=messages, tools=tools))
+        return request.override(messages=messages, tools=[] if memory else request.tools)
 
-    return middleware
+    def wrap_model_call(self, request, handler):
+        return handler(self._rewrite(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(self._rewrite(request))
 
 
 def _build_workers() -> dict:
@@ -479,7 +500,7 @@ def _build_workers() -> dict:
         ("celebrity", build_celebrity, _prefix_celebrity),
     ):
         agents[name] = builder(
-            middleware=[_team_context(prefix), *_build_middleware(True, name)],
+            middleware=[_TeamContext(prefix), *_build_middleware(True, name)],
             state_schema=WorkerState,
             name=name,
         )
@@ -489,7 +510,7 @@ def _build_workers() -> dict:
         agents[name] = create_agent(
             model=_build_llm(),
             tools=[],
-            middleware=[_team_context(prefix, own_messages=False), *_build_middleware(True, name)],
+            middleware=[_TeamContext(prefix, own_messages=False), *_build_middleware(True, name)],
             state_schema=WorkerState,
             name=name,
         )
@@ -1095,19 +1116,48 @@ _PARTS_RE = re.compile(r"共\s*(\d+)\s*个部分")
 
 
 @tool
-def declare_parts(count: int, labels: list[str]) -> str:
-    """用户这一个请求里包含**多个互不相同**的部分时，先调用本工具声明要处理几个部分，再开始交接。
+def declare_parts(parts: list[dict], state: Annotated[dict, InjectedState],
+                  tool_call_id: Annotated[str, InjectedToolCallId]) -> Command | str:
+    """用户这一个请求里包含**多个互不相同**的部分时调用，把计划一次说清。
 
-    单部分请求**不要**调用本工具。
+    **调用它之后各个部分会同时开始跑**，所以每条的 `task` 都必须自包含、互不依赖
+    —— 不要写"基于上面的结果""接着刚才那个"，那些话在并行的世界里没有意义。
+
+    单部分请求**不要**调用本工具，直接用交接工具。
 
     Args:
-        count: 这一请求包含几个独立部分。
-        labels: 每个部分的一句话标签，顺序与稍后交接的顺序一致。
+        parts: 按用户提问的顺序排列，每条形如
+            {"worker": "researcher", "task": "交给它的一句自包含问题"}。
     """
-    # 模型偶尔会多报/报 0，夹到合法区间：这是给**流式层**用的判据，越界会让
-    # "要不要压制中间正文"这个开关跟着抖。
-    n = max(1, min(int(count), MAX_SUBTASKS))
-    return f"已声明共 {n} 个部分：{'、'.join(str(x) for x in labels)}"
+    # 模型填坏的兜底：专家名不认识、或凑不满 2 个部分 → **不给计划**，回落成它照常
+    # 逐个交接（那就是改动之前的行为）。这里刻意不报错：报错会让总指挥整轮卡住，
+    # 而"这次没并起来"只是慢一点，用户拿到的答案不变。
+    plan: list[dict] = []
+    for part in parts or []:
+        if not isinstance(part, dict):
+            continue
+        worker = str(part.get("worker") or "").strip()
+        task = str(part.get("task") or "").strip()
+        if worker in _TEAM_WORKERS and task:
+            plan.append({"worker": worker, "task": task})
+    plan = plan[:MAX_SUBTASKS]
+    if len(plan) < 2:
+        return (f"未采纳（需要至少 2 个部分，且 worker 只能取 "
+                f"{'、'.join(_TEAM_WORKERS)} 之一）。请改用交接工具逐个处理。")
+
+    # 回执正文保持 `共 N 个部分` 这个形状：`declared_parts` 靠它解析，而**流式层**
+    # 又靠 `declared_parts` 决定要不要压掉中间专家正文（见该函数的说明）。
+    names = "、".join(p["worker"] for p in plan)
+    receipt = ToolMessage(
+        content=f"已声明共 {len(plan)} 个部分（{names}），将同时开始。",
+        name="declare_parts",
+        tool_call_id=tool_call_id,
+    )
+    return Command(
+        goto=END,
+        graph=Command.PARENT,
+        update={**state, "plan": plan, "messages": state["messages"] + [receipt]},
+    )
 
 
 def declared_parts(messages: list) -> int:
@@ -1192,20 +1242,31 @@ _SUPERVISOR_PROMPT = (
     "此外一律正常派专家，**不要过度拒绝**。\n\n"
     "## 判断有几个部分\n"
     "看这一句里包含**几个互不相同的意图**：\n"
-    "  - 只有一个意图 → 什么都不要声明，直接交接（**绝大多数请求都是这种**）\n"
-    f"  - 确有多个互不相同的意图 → **先调用 `declare_parts` 声明**（最多 {MAX_SUBTASKS} 个），"
-    "再按用户提问的顺序逐个交接\n"
-    "  - 不要为了凑数硬拆：两件事属于同一类（比如两个都是查资料）就算一个部分\n\n"
-    "## 交接怎么做\n"
+    "  - 只有一个意图 → 什么都不要声明，直接用交接工具交给一位专家"
+    "（**绝大多数请求都是这种**）\n"
+    f"  - 确有多个互不相同的意图 → **调用一次 `declare_parts`，把计划一次填全**"
+    f"（最多 {MAX_SUBTASKS} 个），然后**到此为止**：系统会把它们**同时**跑起来\n"
+    "  - 不要为了凑数硬拆：两件事属于同一类（比如两个都是查资料）就算一个部分\n"
+    "  - 声明之后**不要再调交接工具** —— 交给谁已经写在计划里了\n\n"
+    "## 多部分的计划怎么写（`declare_parts`）\n"
+    "`parts` 按用户提问的顺序排列，每条形如 "
+    '`{"worker": "researcher", "task": "..."}`：\n'
+    f"  - `worker` 取交接工具名去掉 `transfer_to_` 的那一段，只能是："
+    f"{'、'.join(_TEAM_WORKERS)}\n"
+    "  - `task` 写成一句**自包含**的话，把'它 / 那个 / 上面说的'还原成具体的天体或话题\n"
+    "  - **各部分会同时开跑、互相看不到对方的产出**，所以 task 里不要出现"
+    "'基于上面的结果''接着刚才那个'这类依赖前文的话，否则那位专家答不出来\n\n"
+    "## 交接怎么做（只处理**单部分**请求）\n"
     "用 `transfer_to_<专家>` 工具，**任务写在工具的 `task` 参数里**"
     "（不要写在消息正文里 —— 专家看不到你的正文，它只收得到 `task`）：\n"
     "  - `task` 写成一句**自包含**的话，把'它 / 那个 / 上面说的'还原成具体的天体或话题，"
     "让只看得到这一句的专家也能答对\n"
     "  - 一次只交接一个专家；上一个专家返回后，再决定下一个交给谁\n"
     "  - 多部分请求**一个都不要漏**，按用户提问的顺序依次交接\n\n"
-    "## 全部交接完之后\n"
-    "所有部分都拿到后，**不要再重复专家的内容**（最终答案由系统组装，你写了也是白写）：\n"
-    "只回一句极简的收尾，例如「已完成」。**绝对不要**把专家的报告重抄一遍或改写一遍。"
+    "## 专家返回之后\n"
+    "拿到产出后，**不要再重复专家的内容**（最终答案由系统组装，你写了也是白写）：\n"
+    "只回一句极简的收尾，例如「已完成」。**绝对不要**把专家的报告重抄一遍或改写一遍。\n"
+    "（多部分那条路不经过这里 —— 调完 `declare_parts` 就结束了。）"
 )
 
 
@@ -1245,19 +1306,28 @@ def _build_team_graph():
 _team_graph = None
 
 
-def team_node(state: AgentState, config: RunnableConfig) -> dict:
-    """跑团队子图：派谁、派几个、要不要再来一轮，全由总指挥自己决定。
+async def team_node(state: AgentState, config: RunnableConfig) -> dict:
+    """跑团队：分**两条路**，由总指挥第一步的动作决定。
 
-    `subtasks` 记的是**实际发生过的交接**（不是计划）—— 库的调度是模型每步临时决定的，
-    没有事先的计划可读。评测读的 `next` 取**第一个**交接到的专家。
+    **单部分**（绝大多数请求）：总指挥直接调交接工具，逐个派专家，每个回来它再决定
+    下一个交给谁 —— 就是 `create_supervisor` 的串行交接。`subtasks` 记的是**实际发生
+    过的交接**，评测读的 `next` 取第一个交接到的专家。
+
+    **多部分**：总指挥调 `declare_parts` 一次把计划填全（每条写明交给哪位专家、任务
+    是什么），那张图**当场结束**（工具返回 `Command(goto=END)`），于是我们拿到计划，
+    在这里**同时**把各位专家跑起来（`_run_plan`）。
+
+    为什么多部分是"计划"而不是"边跑边定"：并行要求"交给谁、干什么"在发车**之前**就
+    全部确定，边跑边定做不到。代价是后面那位看不到前一位的产出 —— 实测现有的复合题
+    都是互不依赖的部分，而并行省下的时间是可以量出来的（见 `_run_plan` 的说明）。
 
     `config` 必须由 LangGraph 注入并**原样传下去**：团队子图不是挂在图上的节点、而是
-    这里手工 `.invoke()` 的，不带父运行的 config 就等于换了一条回调链 —— token 级增量
+    这里手工 `.ainvoke()` 的，不带父运行的 config 就等于换了一条回调链 —— token 级增量
     再也冒不到 `stream_answer`，用户会对着空白等一整轮。只在其上叠加递归上限。
     """
     if _team_graph is None:      # 理论上不会：_build_graph() 一定先跑过
         raise RuntimeError("团队子图未初始化（应先调用 build_multiagent）")
-    result = _team_graph.invoke(
+    result = await _team_graph.ainvoke(
         {
             "messages": [{"role": "user", "content": state.request}],
             "request": state.request,
@@ -1271,6 +1341,11 @@ def team_node(state: AgentState, config: RunnableConfig) -> dict:
         {**config, "recursion_limit": TEAM_RECURSION_LIMIT},
     )
     messages = result.get("messages", [])
+    plan = result.get("plan") or []
+    if len(plan) > 1:
+        # 先看 plan：万一模型在同一轮里既声明了计划又调了交接（实测出现过），
+        # 计划仍然作准 —— 那条交接白跑一次，但答案是对的。
+        return await _run_plan(state, plan, config)
     records = _read_transcript(messages)
     workers = [r["worker"] for r in records]
     logger.info("[team] 交接 %d 次：%s", len(records),
@@ -1284,6 +1359,86 @@ def team_node(state: AgentState, config: RunnableConfig) -> dict:
         "subtask_answers": [r["answer"] for r in records],
         "declared_parts": declared_parts(messages),
         "answer": _supervisor_final(messages),
+    }
+
+
+# 并发跑的分支数上界。分支数其实已经被 `declare_parts` 夹在 MAX_SUBTASKS 以内，
+# 这里显式设一遍是把上界**钉在配置上**：将来放开 MAX_SUBTASKS 时不会连带把并发
+# 一起放开（每个分支都会打外部搜索，同时打太多是当初 8000 端口那类问题的成因）。
+MAX_PARALLEL_EXPERTS = MAX_SUBTASKS
+
+# 某个分支**彻底失败**时放进 answer 的那一句。刻意不提真实异常：那是我们这边的
+# 故障细节，交给合成模型毫无用处（账单错误那次就是这么污染进去的），用户要的只是
+# "这部分没答上"这个事实。真实原因在日志里。
+_PART_FAILED = "（这一部分没能查到结果）"
+
+
+async def _run_worker(state: AgentState, part: dict, config: RunnableConfig) -> str:
+    """并发跑计划里的**一个**专家，返回它的正文。"""
+    worker = _TEAM_WORKERS[part["worker"]]
+    task = part["task"]
+    result = await worker.ainvoke(
+        {
+            # 空列表：专家该看到什么全由 `_TeamContext` 中间件从下面这些字段现拼
+            # （它会把 request 作为一条 HumanMessage 接上去）。这里若把 task 当消息
+            # 传进去，中间件拼的与它拼的是同一条，模型会看到两遍。
+            "messages": [],
+            # **这一句就是这位专家的"原始请求"**：并行分支各自看自己那部分是单意图的，
+            # 所以 `_task_text` 照它的单部分规则取 request 即可，不必特判。
+            "request": task,
+            "task": task,
+            "user_id": state.user_id,
+            "memory_text": state.memory_text,
+            # **强制关掉记忆回答版**：`memory_text` 是用**原始整句请求**检索的，而复合
+            # 请求横跨多个主题 —— 命中记忆的可能是 A 部分，却会让 B 部分（比如问最新
+            # 进展的那个）也禁用搜索。这与改并行之前 `_make_worker` 的处理一致。
+            "memory_high": False,
+            "summary": state.summary,
+            "conversation": list(state.conversation),
+        },
+        {**config, "max_concurrency": MAX_PARALLEL_EXPERTS},
+    )
+    for msg in reversed(result.get("messages") or []):
+        if getattr(msg, "type", "") == "ai" and msg.content:
+            return msg.content
+    return ""
+
+
+async def _run_plan(state: AgentState, plan: list[dict], config: RunnableConfig) -> dict:
+    """多部分：把计划里的专家**同时**跑起来，收齐后按**计划顺序**交给 compose。
+
+    顺序：`asyncio.gather` 的返回顺序 = 传入顺序，与完成先后无关。这一点**必须**靠它，
+    不能按完成顺序收 —— `compose_node` 是拿 `subtasks[i]` 配 `subtask_answers[i]` 的
+    （见 `_synthesize`），乱一个位置就会把 A 部分的任务标签贴在 B 部分的正文上，
+    合成出来的答案看着正常、内容却是张冠李戴。
+
+    失败隔离：`return_exceptions=True` 让**一个专家挂掉不影响其他人**。这是刻意选的
+    兜底方向 —— 三个项目里两个没做（open_deep_research 的 gather 没加这个参数，一个
+    分支抛异常整批作废），而复合题里"少答一部分"远好过"整轮没有回答"。
+    """
+    results = await asyncio.gather(
+        *[_run_worker(state, part, config) for part in plan],
+        return_exceptions=True,
+    )
+    answers: list[str] = []
+    for part, res in zip(plan, results):
+        if isinstance(res, BaseException):
+            logger.warning("[team] 并行分支 %s 失败：%s", part["worker"], res)
+            answers.append(_PART_FAILED)
+        else:
+            answers.append(res)
+    logger.info("[team] 并行跑 %d 位专家：%s", len(plan),
+                " + ".join(p["worker"] for p in plan))
+    return {
+        "next": _WORKER_ROUTE.get(plan[0]["worker"], "chat"),
+        "subtasks": [{"route": _WORKER_ROUTE.get(p["worker"], ""),
+                      "worker": p["worker"], "request": p["task"]} for p in plan],
+        "subtask_answers": answers,
+        "declared_parts": len(plan),
+        # 多部分没有"总指挥的收尾话"可给：计划一填完那张图就结束了。compose 单部分
+        # 那条回落（parts 为空时用 answer）在这条路上取不到东西，但那条回落本来就
+        # 只服务于"一个专家都没派"的情形，这里计划至少有两位。
+        "answer": "",
     }
 
 
@@ -1350,7 +1505,7 @@ def compose_node(state: AgentState) -> dict:
     return {
         "answer": answer,
         # conversation 由这里统一补：这是"跨轮历史"的**唯一**写入点。专家节点在团队里
-        # 跑，但它们根本读不到 conversation（专家的上下文由 `_team_context` 现拼，
+        # 跑，但它们根本读不到 conversation（专家的上下文由 `_TeamContext` 现拼，
         # 只有自己的工具往返 + 当轮任务）—— 否则会把前一份长报告当成"上一轮对话"
         # 喂给下一个专家。summarize_node 按它数轮次。
         "conversation": [f"用户：{state.request}", f"助手：{answer}"],

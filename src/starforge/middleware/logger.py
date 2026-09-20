@@ -1,7 +1,7 @@
 """日志中间件 — 工具调用监控 + 模型前日志。
 
 基于 LangChain 1.x 官方 AgentMiddleware API：
-- @wrap_tool_call：拦截每次工具调用（记录参数、耗时、结果摘要）
+- wrap_tool_call：拦截每次工具调用（记录参数、耗时、结果摘要；同步/异步各一份）
 - @before_model：每次模型调用前记录（消息数、时间）
 
 通过 create_agent(..., middleware=[safety_middleware, tool_monitor, make_model_log(route)]) 挂载。
@@ -12,12 +12,9 @@ import logging.handlers
 import os
 import time
 from pathlib import Path
-from typing import Callable
 
-from langchain.agents.middleware import AgentState, after_model, before_model, wrap_tool_call
-from langchain_core.messages import ToolMessage
+from langchain.agents.middleware import AgentMiddleware, AgentState, after_model, before_model
 from langgraph.prebuilt.tool_node import ToolCallRequest
-from langgraph.types import Command
 
 logger = logging.getLogger("starforge")
 # 不冒泡到 root：否则同一条日志会被自己 handler 打一遍、又被 eval 里 logging.basicConfig
@@ -59,27 +56,51 @@ if not logger.handlers:  # 只配置一次，避免重复 handler
         pass
 
 
-@wrap_tool_call
-def tool_monitor(
-    request: ToolCallRequest,
-    handler: Callable[[ToolCallRequest], ToolMessage | Command],
-):
-    """记录每次工具调用的参数、耗时、结果摘要（工具调用监控）。"""
-    tool_name = request.tool_call["name"]
-    args_preview = str(request.tool_call.get("args", {}))[:100]
-    t0 = time.time()
-    try:
-        result = handler(request)
-        elapsed = time.time() - t0
+class _ToolMonitor(AgentMiddleware):
+    """记录每次工具调用的参数、耗时、结果摘要（工具调用监控）。
+
+    **同步与异步两个钩子都实现**，共用 `_record`。同一个专家有两条调用路径（串行的
+    总指挥走库的同步 `agent.invoke`，并行的多部分走 `ainvoke`），只实现同步那个的话，
+    异步那条路的工具监控会整个失效 —— 而它正是评测读工具轨迹的地方
+    （`set_trajectory_recorder`）。
+    """
+
+    def _record(self, request: ToolCallRequest, result, elapsed: float) -> None:
+        tool_name = request.tool_call["name"]
         content = result.content if hasattr(result, "content") else str(result)
         preview = str(content)[:80].replace("\n", " ")
-        logger.info("[tool] %s | %s → %.2fs → %s...", tool_name, args_preview, elapsed, preview)
+        logger.info("[tool] %s | %s → %.2fs → %s...", tool_name,
+                    str(request.tool_call.get("args", {}))[:100], elapsed, preview)
         if _trajectory_recorder is not None:
-            _trajectory_recorder.append((tool_name, dict(request.tool_call.get("args", {})), round(elapsed, 3)))
+            _trajectory_recorder.append(
+                (tool_name, dict(request.tool_call.get("args", {})), round(elapsed, 3)))
+
+    def _failed(self, request: ToolCallRequest, exc: Exception) -> None:
+        logger.error("[tool] %s | %s 调用异常: %s", request.tool_call["name"],
+                     str(request.tool_call.get("args", {}))[:100], exc)
+
+    def wrap_tool_call(self, request, handler):
+        t0 = time.time()
+        try:
+            result = handler(request)
+        except Exception as exc:
+            self._failed(request, exc)
+            raise
+        self._record(request, result, time.time() - t0)
         return result
-    except Exception as exc:
-        logger.error("[tool] %s | %s 调用异常: %s", tool_name, args_preview, exc)
-        raise
+
+    async def awrap_tool_call(self, request, handler):
+        t0 = time.time()
+        try:
+            result = await handler(request)
+        except Exception as exc:
+            self._failed(request, exc)
+            raise
+        self._record(request, result, time.time() - t0)
+        return result
+
+
+tool_monitor = _ToolMonitor()
 
 
 def usage_line(message) -> str | None:

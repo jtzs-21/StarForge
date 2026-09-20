@@ -63,7 +63,13 @@ function onPick(id: string) {
 async function onDelete(id: string, ev: Event) {
   ev.stopPropagation()
   if (!confirm('删除这个会话？')) return
-  await removeSession(id)
+  try {
+    await removeSession(id)
+  } catch (e) {
+    // 服务端没删成功时**不能静默**：会话此时还在列表里（removeSession 是服务端优先），
+    // 用户得知道为什么没删掉、还能重试。用原生弹窗与本文件里既有的 confirm 一致。
+    alert('删除失败：' + (e as Error).message + '\n会话仍在列表中，可稍后重试。')
+  }
 }
 </script>
 

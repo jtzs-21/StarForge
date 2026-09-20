@@ -459,6 +459,82 @@ async function main() {
     check('自定义会话名刷新后仍在',
       (await text(page, '.item .item-text')) === '大红斑研究')
 
+    // ── 删除会话：服务端必须真的收到，失败必须看得见 ──
+    // 守的是一个真实 bug：`deleteThread` 原先不检查 `resp.ok`，而 `fetch` **只在断网时
+    // reject**（401/500 是正常返回的），于是服务端报错时前端照样把会话从列表里抹掉 ——
+    // 用户以为删了，Redis 里的检查点原封不动。孤儿会话就是这么攒出来的。
+    // 两条断言各守一半：正常路径要**真的发出请求**，失败路径要**把会话留下**。
+    page.on('dialog', d => d.accept())     // 接掉 confirm（删除确认）与 alert（失败提示）
+
+    await page.evaluate(() => {
+      // 捕获**当前**的 fetch 作为下游，而不是 window.__origFetch —— 后者是
+      // installStreamStub 存的"最初的原生 fetch"，直接用它会把那一层桩绕过去。
+      const prev = window.fetch.bind(window)
+      window.__deleteCalls = []
+      window.__deleteStatus = 200
+      window.fetch = (url, init = {}) => {
+        if (init.method === 'DELETE' && String(url).includes('/api/ask/threads/')) {
+          window.__deleteCalls.push(String(url))
+          return Promise.resolve(new Response('{"ok":true}', {
+            status: window.__deleteStatus,
+            headers: { 'Content-Type': 'application/json' },
+          }))
+        }
+        return prev(url, init)
+      }
+    })
+
+    // 一律用**新建的临时会话**做实验，不碰前面那个有正文的会话 ——
+    // 下面的导出测试依赖"当前会话里有回答"，删掉它会变成假通过。
+    // 也不用 waitOrFalse：它的 fn 是序列化到浏览器里跑的，取不到这里的变量，
+    // 而第三个形参是**超时**不是参数。这里用固定等待 + 数元素更直白。
+    const countBefore = (await page.$$('.item')).length
+    await page.click('.icon-btn[title="新建会话"]')
+    await new Promise(r => setTimeout(r, 400))
+    const countNew = (await page.$$('.item')).length
+    check('新建会话进了列表（否则下面两条是假通过）', countNew === countBefore + 1,
+      `${countBefore} → ${countNew}`)
+
+    await page.hover('.item')
+    await page.click('.item .item-action[title="删除会话"]')
+    await new Promise(r => setTimeout(r, 700))
+    const countDel = (await page.$$('.item')).length
+    const calls1 = await page.evaluate(() => window.__deleteCalls)
+    check('删除会话真的发了 DELETE 到服务端', calls1.length === 1, calls1[0] ?? '一个请求都没发出去')
+    check('删除成功后会话从列表消失', countDel === countBefore, `${countNew} → ${countDel}`)
+
+    // 失败路径：服务端返回 401 时**会话必须留在列表里**。
+    // 这正是原实现的失效形状（本地先删、再把 401 吞掉），所以这条一变红就说明
+    // 有人把"服务端优先"改回去了。
+    await page.click('.icon-btn[title="新建会话"]')
+    await new Promise(r => setTimeout(r, 400))
+    const countFailBefore = (await page.$$('.item')).length
+    await page.evaluate(() => { window.__deleteStatus = 401 })
+    await page.hover('.item')
+    await page.click('.item .item-action[title="删除会话"]')
+    await new Promise(r => setTimeout(r, 700))
+    const calls2 = await page.evaluate(() => window.__deleteCalls)
+    const countFailAfter = (await page.$$('.item')).length
+    check('删除失败时也请求了服务端（不是只在本地抹掉）', calls2.length === 2, `共 ${calls2.length} 次`)
+    check('删除失败时会话仍留在列表里', countFailAfter === countFailBefore,
+      `${countFailBefore} → ${countFailAfter}`)
+
+    // 收尾：把失败那条清理掉，并**切回有正文的会话** —— 后面的导出测试从
+    // `.msg.assistant` 上取导出按钮，导的是"当前选中的会话"。
+    await page.evaluate(() => { window.__deleteStatus = 200 })
+    await page.hover('.item')
+    await page.click('.item .item-action[title="删除会话"]')
+    await new Promise(r => setTimeout(r, 700))
+    await page.evaluate(() => {
+      const it = [...document.querySelectorAll('.item')].find(e => e.textContent.includes('大红斑'))
+      if (it) it.click()
+    })
+    await new Promise(r => setTimeout(r, 400))
+    check('收尾后列表回到实验前的条数', (await page.$$('.item')).length === countBefore)
+    check('收尾后切回了有正文的会话',
+      (await text(page, '.item.active .item-text')) === '大红斑研究',
+      `当前选中 ${await text(page, '.item.active .item-text')}`)
+
     // ── 导出 .md：真的把文件下载下来看内容 ──
     // 只断言"按钮在不在"是不够的 —— 导出走的是 Blob + a[download] 这条路，
     // 它有一堆只在真实浏览器里才暴露的失效方式（Blob 类型不对、objectURL 提前

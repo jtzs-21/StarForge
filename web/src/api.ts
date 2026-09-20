@@ -64,10 +64,19 @@ export async function* askStream(
   }
 }
 
+/**
+ * 删除某会话的服务端 checkpoint。
+ *
+ * **必须检查 `resp.ok`**：`fetch` 只在网络层失败（断网/DNS）时 reject，
+ * **HTTP 401/500 是正常返回的** —— 不检查的话，鉴权没配上、服务端报错，
+ * 调用方都以为删成功了，而 Redis 里的检查点一个没动。
+ * 这正是"界面删了、服务端还留着"那种孤儿会话的成因。
+ */
 export async function deleteThread(id: string): Promise<void> {
-  await fetch('/api/ask/threads/' + encodeURIComponent(id), {
+  const resp = await fetch('/api/ask/threads/' + encodeURIComponent(id), {
     method: 'DELETE', headers: authHeaders(),
   })
+  if (!resp.ok) throw new Error(`服务端删除失败 ${resp.status}`)
 }
 
 // ── 记忆库 ────────────────────────────────────────────────────────────────

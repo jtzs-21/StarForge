@@ -123,9 +123,17 @@ export function newSession(): void {
 }
 
 export async function removeSession(id: string): Promise<void> {
+  // **先让服务端删成功，再动本地状态。**
+  //
+  // 原实现是反过来的（本地先删、服务端失败 `catch {}` 吞掉），那个 `catch` 其实
+  // 防不住任何东西 —— `fetch` 只在断网时 reject，401/500 是正常返回的。于是服务端
+  // 报错时用户看到会话消失、以为删成功了，而 Redis 里的检查点原封不动，就成了
+  // 「界面里没有、后端还记得」的孤儿会话。
+  //
+  // 现在失败会抛出去，调用方负责提示；本地状态不动，会话还在列表里，可以重试。
+  await deleteThread(id)
   state.sessions = state.sessions.filter(x => x.id !== id)
   persist()
-  try { await deleteThread(id) } catch { /* 服务端删不掉不影响本地体验 */ }
   if (id === state.curId) {
     setCurrent(state.sessions[0]?.id ?? mkId())
   }

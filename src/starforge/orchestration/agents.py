@@ -54,6 +54,16 @@ def _build_llm(thinking: bool = True) -> ChatDeepSeek:
         model=settings.deepseek_model,
         api_key=settings.deepseek_api_key,
         temperature=0.3,
+        # **显式给超时**，不吃 OpenAI SDK 的默认值（connect=5 / read=600 / write=600）：
+        # 那个 600 秒等于没有上限，而且流式下 read 是**按块**计的 —— 连接只要还在慢慢吐字
+        # 就永远不会触发。一个卡住的调用会把这一轮一直吊着（并行时还占着分支槽）。
+        # 取值依据见 config.py 的 `llm_timeout_read`（实测最长单次生成约 33s，给 5 倍余量）。
+        timeout=httpx.Timeout(
+            connect=settings.llm_timeout_connect,
+            read=settings.llm_timeout_read,
+            write=settings.llm_timeout_read,
+            pool=settings.llm_timeout_connect,
+        ),
         http_client=httpx.Client(trust_env=False),
         **extra,
     )

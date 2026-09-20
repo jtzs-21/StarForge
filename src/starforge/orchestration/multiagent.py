@@ -1388,10 +1388,19 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     }
 
 
-# 并发跑的分支数上界。分支数其实已经被 `declare_parts` 夹在 MAX_SUBTASKS 以内，
-# 这里显式设一遍是把上界**钉在配置上**：将来放开 MAX_SUBTASKS 时不会连带把并发
-# 一起放开（每个分支都会打外部搜索，同时打太多是当初 8000 端口那类问题的成因）。
-MAX_PARALLEL_EXPERTS = MAX_SUBTASKS
+# 并行分支的并发上界**没有单独的参数**，就是 `MAX_SUBTASKS` —— 计划在发车前被它
+# 夹过（见 `declare_parts`），分支数是它的函数。
+#
+# 曾经这里有个 `MAX_PARALLEL_EXPERTS`，连同 `config["max_concurrency"]` 一起传下去，
+# 本意是"把上界钉在配置上"。**它是个摆设，已经删掉**：
+# - 官方文档写明 `max_concurrency` 是给 **batch 操作**（`batch()`/`abatch()`）用的，
+#   由 `gather_with_concurrency` / `ThreadPoolExecutor` 实施 —— 我们的图不是 batch；
+# - 实测它对工具并发**毫无影响**：5 个各睡 1s 的工具，`None` / `3` / `10` 三档都是 1.0s；
+# - 分支是我在 `_run_plan` 里用 `asyncio.gather` 拉起来的，走的是**我们自己的 Python**，
+#   不过 LangGraph 的调度器。
+#
+# 那三行"并发上限"当初是照 AgentFlow 的结论加的，而那条结论是给 `Send` 扇出用的，
+# 形状不同。**留着一个不生效的上限比没有上限更危险** —— 它让后面的人以为这里有防线。
 
 # 某个分支**彻底失败**时放进 answer 的那一句。刻意不提真实异常：那是我们这边的
 # 故障细节，交给合成模型毫无用处（账单错误那次就是这么污染进去的），用户要的只是
@@ -1422,7 +1431,7 @@ async def _run_worker(state: AgentState, part: dict, config: RunnableConfig) -> 
             "summary": state.summary,
             "conversation": list(state.conversation),
         },
-        {**config, "max_concurrency": MAX_PARALLEL_EXPERTS},
+        config,
     )
     for msg in reversed(result.get("messages") or []):
         if getattr(msg, "type", "") == "ai" and msg.content:

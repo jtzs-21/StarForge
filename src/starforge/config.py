@@ -55,6 +55,21 @@ class Settings(BaseSettings):
     # 比本地宽松：它要跑浏览器、可能要过反爬，慢是正常的；而这条只在本地失败后才走。
     fetch_cloud_timeout_ms: int = 30000
 
+    # ── LLM 调用超时（秒）──
+    # **不设的话走的是 OpenAI SDK 的默认值**：connect=5 / read=600 / write=600。
+    # 那个 600 秒等于没有上限，而且**流式下 read 是按块计的** —— 连接只要还在慢慢吐字
+    # 就永远不会触发。一个卡住的模型调用会一直占着位置（并行时占的是分支槽）。
+    # 实测最长的单次生成约 33s（5306 token 的报告），所以 read 取 180s = 5 倍余量，
+    # 既不会误杀正常的长报告，又把"卡住"从 10 分钟压到 3 分钟。
+    llm_timeout_read: float = 180.0
+    llm_timeout_connect: float = 10.0
+
+    # 同时在跑的**模型调用**上界（进程级）。超出的排队等待，不是丢弃。
+    # 为什么需要它：分支数被 MAX_SUBTASKS 夹死在 3，但**并发请求数没有上界** ——
+    # 每个请求都要调模型、打外部搜索，没人挡着。这是 n 个用户同时问时唯一会爆的地方。
+    # 数值是保守起点，不是量出来的：DeepSeek 的速率上限我们没测过，等有并发数据再调。
+    max_concurrent_llm_calls: int = 8
+
     def validate_web(self) -> list[str]:
         """Web 启动前的配置自检：核心必填缺失直接报错；可选能力缺失返回 warning 文案。
 

@@ -99,6 +99,18 @@ def _key_hash(s: str) -> str:
 
 SEMANTIC_PREFIX = "semantic:"
 
+# `scan_iter` 的 COUNT。**必须显式给** —— 不给的话 redis-py 用服务端默认值 10，
+# 于是"扫完一轮"要走上千次往返。
+#
+# 根因：`SCAN` 遍历的是**整个键空间**，`MATCH` 只过滤"返回哪些"，不减少遍历量。
+# 所以扫 8 个缓存键的成本，取决于这个库里一共有多少个键（绝大多数是 LangGraph
+# 的检查点）—— 实测 30698 键时 1.233s、5555 键时 0.233s，几乎成正比。
+#
+# 500 的依据（2026-09-20 实测 + 社区经验）：同一次扫描，默认 COUNT 1.233s、
+# COUNT=500 0.035s（35 倍）。redis-cli --scan 自己也是 1000，取 500 是在
+# "减少往返"与"单次不让服务端扫太久"之间折中。见 redis/redis-py#1102。
+_SCAN_COUNT = 500
+
 _embed_client = None
 _embed_lock = threading.Lock()
 
@@ -164,7 +176,7 @@ def semantic_get(query: str, threshold: float = 0.7):
     if r is None:
         return None
     entries = []
-    for key in r.scan_iter(f"{SEMANTIC_PREFIX}*"):
+    for key in r.scan_iter(f"{SEMANTIC_PREFIX}*", count=_SCAN_COUNT):
         try:
             entries.append(json.loads(r.get(key)))
         except Exception:
@@ -253,7 +265,7 @@ def invalidate_qa_for_topic(topic: str) -> None:
     if r is None:
         return
     try:
-        for k in r.scan_iter(f"{QA_PREFIX}*"):
+        for k in r.scan_iter(f"{QA_PREFIX}*", count=_SCAN_COUNT):
             try:
                 d = json.loads(r.get(k))
                 # topics（新格式）或 old_topic（旧格式兜底）命中即失效：
@@ -281,7 +293,7 @@ def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
     if r is None:
         return None
     entries = []
-    for key in r.scan_iter(f"{QA_PREFIX}{user_id}:*"):
+    for key in r.scan_iter(f"{QA_PREFIX}{user_id}:*", count=_SCAN_COUNT):
         try:
             entries.append(json.loads(r.get(key)))
         except Exception:

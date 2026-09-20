@@ -43,6 +43,7 @@ def _sse(obj: dict) -> str:
     return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
 
 
+#SSE：每隔一段时间往连接里塞一个没用的字符，证明"这条连接还活着"。
 # SSE 注释帧（以 `:` 开头）。按规范客户端必须忽略它 —— 前端 api.ts 也是
 # `if (!line.startsWith('data:')) continue`，不会当成坏帧。
 _SSE_HEARTBEAT = ": ping\n\n"

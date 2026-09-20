@@ -69,7 +69,7 @@ def test_qa_get_does_not_embed_when_cache_is_empty(monkeypatch):
 
     class FakeRedis:
         @staticmethod
-        def scan_iter(_pattern):
+        def scan_iter(_pattern, count=None):
             return iter([])                      # 缓存是空的
 
     monkeypatch.setattr(C, "_SEMANTIC_CACHE", True)
@@ -89,7 +89,7 @@ def test_semantic_get_does_not_embed_when_cache_is_empty(monkeypatch):
 
     class FakeRedis:
         @staticmethod
-        def scan_iter(_pattern):
+        def scan_iter(_pattern, count=None):
             return iter([])                      # 缓存是空的
 
     monkeypatch.setattr(C, "_SEMANTIC_CACHE", True)

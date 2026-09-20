@@ -1589,8 +1589,16 @@ def route_after_compose(state: AgentState) -> str:
 
 #path 是 LangGraph 在流式输出时，给每条消息贴的一个“地址标签”，告诉你这条消息是哪一层、哪个节点发出来的。
 # ========== 会话 checkpoint：Redis 持久化（纯异步） ==========
-# 会话状态存 Redis（AsyncRedisSaver），键前缀 ckpt:/write:，与 cache.py 的 semantic:/qa:/mem: 分离，
-# 不冲突。Redis 需开持久化（AOF/RDB）否则重启丢会话。连接失败时回退内存 InMemorySaver（与 cache 降级风格一致）。
+# 会话状态存 Redis（AsyncRedisSaver），与 cache.py 的 semantic:/qa: 靠**前缀**分离、不冲突。
+# 实际前缀是 checkpoint: / checkpoint_write: / checkpoint_latest: / write_keys_zset:
+# （原先这里写的是 ckpt:/write:，**照着去 Redis 里找会一个都找不到**；名字由库决定，
+# 见 langgraph/checkpoint/redis/aio.py 的 checkpoint_write_prefix 默认值）。
+# Redis 需开持久化（AOF/RDB）否则重启丢会话。连接失败时回退内存 InMemorySaver（与 cache 降级风格一致）。
+#
+# **这些键目前没有 TTL，也不受限于会话数**：一轮 `你好` 实测就写 164 个键（28 checkpoint +
+# 108 checkpoint_write + 23 write_keys_zset + 5 latest），且每轮递增、永不回收 ——
+# 而 cache.py 的 scan 成本正比于**全库键数**，等于每问一句自己把记忆查询拖慢一点。
+# 保留策略（TTL / aprune / ShallowRedisSaver）见 docs/changes/2026-09-20-会话检查点与缓存.md。
 
 _async_checkpointer = None
 

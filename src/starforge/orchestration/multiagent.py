@@ -1595,23 +1595,41 @@ def route_after_compose(state: AgentState) -> str:
 # 见 langgraph/checkpoint/redis/aio.py 的 checkpoint_write_prefix 默认值）。
 # Redis 需开持久化（AOF/RDB）否则重启丢会话。连接失败时回退内存 InMemorySaver（与 cache 降级风格一致）。
 #
-# **这些键目前没有 TTL，也不受限于会话数**：一轮 `你好` 实测就写 164 个键（28 checkpoint +
-# 108 checkpoint_write + 23 write_keys_zset + 5 latest），且每轮递增、永不回收 ——
-# 而 cache.py 的 scan 成本正比于**全库键数**，等于每问一句自己把记忆查询拖慢一点。
-# 保留策略（TTL / aprune / ShallowRedisSaver）见 docs/changes/2026-09-20-会话检查点与缓存.md。
+# **保留策略**（2026-09-20 加，见 docs/changes/2026-09-20-会话检查点与缓存.md）：
+# 一轮 `你好` 实测写 164 个键（28 checkpoint + 108 checkpoint_write + 23 write_keys_zset
+# + 5 latest），每轮递增、永不回收 —— 而 cache.py 的 scan 成本正比于**全库键数**，
+# 等于每问一句自己把记忆查询拖慢一点。两层：
+#
+#   ① `aprune(keep_latest)` —— 压**会话内部的**历史快照。两轮 327 键 → 18 键（-94.5%），
+#      **会话本身永远不消失、接着聊仍然记得**（实测：压完第二轮仍报得出第一轮的名字）。
+#      每轮结束后在后台跑，不阻塞回答。
+#   ② TTL —— 清**真废弃的**会话（`refresh_on_read` 让在用的会话不过期）。
+#      注意 TTL **单独用是不够的**：它管不到"天天在用的那个会话"的无界增长。
 
 _async_checkpointer = None
 
 
 async def _get_async_checkpointer():
-    """进程级单例：异步 AsyncRedisSaver。失败回退 InMemorySaver。"""
+    """进程级单例：异步 AsyncRedisSaver（带 TTL）。失败回退 InMemorySaver。"""
     global _async_checkpointer
     if _async_checkpointer is None:
         try:
-            _async_checkpointer = AsyncRedisSaver(redis_url=settings.redis_url)
+            _async_checkpointer = AsyncRedisSaver(
+                redis_url=settings.redis_url,
+                # `default_ttl` 的单位是**分钟**；`refresh_on_read` 让在用的会话续命，
+                # 否则一个天天聊的会话也会在第 30 天整批消失。
+                ttl={
+                    "default_ttl": settings.checkpoint_ttl_minutes,
+                    "refresh_on_read": True,
+                },
+            )
             # setup() 建 RedisJSON 表 + RediSearch 索引（checkpoint_write 等），不建则 FT.SEARCH 报错
             await _async_checkpointer.setup()
-            logger.info("会话 checkpoint 已持久化(异步, Redis): %s", settings.redis_url)
+            logger.info(
+                "会话 checkpoint 已持久化(异步, Redis): %s（TTL %d 天）",
+                settings.redis_url,
+                settings.checkpoint_ttl_minutes // (24 * 60),
+            )
         except Exception as exc:
             logger.warning("Redis checkpoint 不可用，回退内存 InMemorySaver: %s", exc)
             _async_checkpointer = InMemorySaver()
@@ -1629,6 +1647,61 @@ async def delete_thread(thread_id: str) -> bool:
     except Exception as exc:
         logger.warning("删除会话 checkpoint 失败: %s", exc)
     return False
+
+
+# 后台压缩任务的强引用。**必须持有** —— asyncio 只对任务持弱引用，不存的话可能在
+# 跑完之前被 GC 掉（官方文档明写的坑）。这里只做防回收，不做取消管理：
+# 它是尽力而为的维护动作，失败不影响任何回答。
+_prune_tasks: set = set()
+
+
+async def _prune_bg(thread_id: str) -> None:
+    cp = await _get_async_checkpointer()
+    if hasattr(cp, "aprune"):
+        await cp.aprune(
+            [thread_id],
+            strategy="keep_latest",
+            keep_last=settings.checkpoint_keep_last,
+        )
+
+
+def schedule_prune(thread_id: str) -> None:
+    """每轮结束后在**后台**压一次该会话的检查点。不阻塞回答 —— 它是维护动作。
+
+    失败只记日志：压缩没跑成，下一轮还会再试，而用户不该为它等一秒。
+    """
+    async def _run():
+        try:
+            await _prune_bg(thread_id)
+        except Exception as exc:
+            logger.warning("压缩会话检查点失败(%s): %s", thread_id, exc)
+
+    try:
+        task = asyncio.create_task(_run())
+    except RuntimeError:
+        return          # 没有运行中的事件循环（同步调用/单测直调），跳过
+    _prune_tasks.add(task)
+    task.add_done_callback(_prune_tasks.discard)
+
+
+async def thread_exists(thread_id: str) -> bool:
+    """这个会话在 Redis 里还有上下文吗？
+
+    给前端的"上下文已过期"提示用 —— TTL 到期后检查点整批消失，而浏览器那份会话
+    记录还在，用户点进去**界面上看着历史都在、agent 却失忆**。所以要让前端问得出
+    "它还在不在"。
+
+    **用 `aget_tuple` 而不是查索引**：RediSearch 里部分文档的 `thread_id` 字段被写成了
+    `<thread>:<命名空间>`（见文档 §3.4），按裸 UUID 搜不到，会误报"已过期"。
+    """
+    try:
+        cp = await _get_async_checkpointer()
+        if not hasattr(cp, "aget_tuple"):
+            return True          # 内存 saver：进程还活着就当作在
+        return (await cp.aget_tuple({"configurable": {"thread_id": thread_id}})) is not None
+    except Exception as exc:
+        logger.warning("查询会话是否存活失败(%s): %s", thread_id, exc)
+        return True              # 查不出来时按"在"处理，宁可少提示也不要误报过期
 
 
 def _build_graph() -> StateGraph:

@@ -6,8 +6,15 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from starforge.config import settings
-from starforge.schemas.ask import AskRequest, AskResponse
-from starforge.orchestration.multiagent import build_multiagent, stream_answer, delete_thread, format_review
+from starforge.schemas.ask import AskRequest, AskResponse, ThreadsExistRequest
+from starforge.orchestration.multiagent import (
+    build_multiagent,
+    stream_answer,
+    delete_thread,
+    format_review,
+    schedule_prune,
+    thread_exists,
+)
 
 logger = logging.getLogger("starforge")
 
@@ -118,6 +125,10 @@ async def ask(req: AskRequest):
         # 非流式没有"已流出的半截"可言，直接给 504 比 200 带半截答案干净
         logger.warning("[ask] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
         raise HTTPException(status_code=504, detail="回答超时，已中止本轮") from None
+    finally:
+        # 每轮结束后在**后台**压一次检查点（见 multiagent.schedule_prune）。
+        # 放 finally 而不是成功路径：超时/报错也该压，而且它不阻塞任何响应。
+        schedule_prune(req.thread_id)
     return AskResponse(
         route=result["next"],
         # 必须传 review_pass：漏传走默认值 False，会把「通过」那轮的评语也拼上
@@ -169,6 +180,9 @@ async def ask_stream(req: AskRequest, request: Request):
         except Exception as exc:
             yield _sse({"error": str(exc)})
         finally:
+            # 每轮结束后在**后台**压一次检查点。放 finally：客户端中途断开、超时中止，
+            # 这一轮该写的检查点也已经写了，同样值得压。
+            schedule_prune(req.thread_id)
             # **显式关上游**，不靠 GC。包装层的收尾里有 `await`，而 GC 触发的 close
             # 是异步跑完的 —— 既不确定及时，也不会把取消送进 graph.astream。
             await evs.aclose()
@@ -193,4 +207,17 @@ async def delete_session(thread_id: str):
     """删除某会话：清掉 Redis checkpoint（前端删除会话时调用）。"""
     ok = await delete_thread(thread_id)
     return {"ok": ok, "thread_id": thread_id}
+
+
+@router.post("/threads/exists")
+async def threads_exist(req: ThreadsExistRequest):
+    """批量问"这些会话在后端还有上下文吗"。
+
+    会话列表只存在浏览器 localStorage，而检查点会因 TTL 到期（默认 30 天没用过）
+    整批消失 —— 那时前端界面上历史看着都在、agent 却失忆。前端拿这份结果标出
+    "上下文已过期"，免得用户白问一句才发现。
+
+    单个 id 查不出来时按"存在"返回（宁可少提示，也不要误报过期）。
+    """
+    return {"exists": {t: await thread_exists(t) for t in req.thread_ids}}
 

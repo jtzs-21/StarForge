@@ -1,7 +1,8 @@
+import asyncio
 import json
 import logging
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from starforge.config import settings
@@ -12,6 +13,7 @@ logger = logging.getLogger("starforge")
 
 router = APIRouter(prefix="/api/ask", tags=["ask"])
 _multiagent = None
+_ask_gate = None
 
 
 async def _get_multiagent():
@@ -22,21 +24,99 @@ async def _get_multiagent():
     return _multiagent
 
 
+def _gate() -> asyncio.Semaphore:
+    """进程级并发闸：同时在跑的回答轮数上界（见 config 的 `max_concurrent_asks`）。
+
+    超出的请求在这里排队等待，**不是被拒**。单用户下永远撞不到；它的意义是被脚本
+    扫或多人同时用时有个封顶 —— 没有它的话每个进来的请求都会立刻去打模型和搜索。
+
+    懒建而不是模块级常量：`asyncio.Semaphore` 要绑在运行中的事件循环上，而本模块
+    在 import 期还没有循环（图本身也是同样的理由才懒加载的）。
+    """
+    global _ask_gate
+    if _ask_gate is None:
+        _ask_gate = asyncio.Semaphore(settings.max_concurrent_asks)
+    return _ask_gate
+
+
+def _sse(obj: dict) -> str:
+    return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+
+# SSE 注释帧（以 `:` 开头）。按规范客户端必须忽略它 —— 前端 api.ts 也是
+# `if (!line.startsWith('data:')) continue`，不会当成坏帧。
+_SSE_HEARTBEAT = ": ping\n\n"
+
+# 心跳间隔（秒）。15 是照着最常见的网关空闲超时定的：nginx 的 `proxy_read_timeout`
+# 默认 60s，四倍余量足够，又不会把连接刷得太吵。
+_SSE_HEARTBEAT_SECONDS = 15.0
+
+
+async def _with_heartbeat(agen, every: float):
+    """在事件之间的空档里补发心跳，让 SSE 连接不至于被判空闲而掐断。
+
+    为什么需要：两次事件之间可能静默很久 —— 模型在思考、并行分支在等，还有（加了整轮
+    墙钟上界之后）一轮卡死的回答最长会静默到超时为止。中间若有 nginx/网关，空闲连接
+    会被**掐断**，用户看到的是"回答突然没了"，而且**拿不到我们那条超时提示**。
+
+    写法上有个坑：**超时时不能去取消 `__anext__()`**。取消会把 CancelledError 抛进
+    生成器体内，直接把 `stream_answer` 打死 —— 它还等着被继续消费。所以这里用
+    `asyncio.wait` 等**同一个已经建好的 task**：超时就发个心跳，然后接着等它，
+    一个字都不打断上游。
+    """
+    it = agen.__aiter__()
+    pending = None
+    try:
+        while True:
+            if pending is None:
+                pending = asyncio.ensure_future(it.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=every)
+            if not done:
+                yield _SSE_HEARTBEAT
+                continue
+            pending = None
+            try:
+                yield done.pop().result()
+            except StopAsyncIteration:
+                return
+    finally:
+        # 收尾时**可能**还有一次 `__anext__` 挂在飞：挂在心跳帧上被关闭时，或者这道
+        # 包装层在 `asyncio.wait` 上被超时取消时。（注意：在事件帧上被 break 掉时
+        # `pending` 已经是 None —— 别按那个直觉理解这段。）
+        #
+        # **顺序不能反**：`aclose()` 撞上正在运行的 `__anext__` 会抛
+        # "asynchronous generator is already running"。
+        if pending is not None:
+            pending.cancel()
+            try:
+                await pending
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
+        await agen.aclose()
+
+
 @router.post("", response_model=AskResponse)
 async def ask(req: AskRequest):
     """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
-    result = await (await _get_multiagent()).ainvoke(
-        # 按轮字段的重置交给图里的 begin_turn 节点（一处集中，入口不用各记一遍）
-        {"request": req.request, "user_id": settings.user_id},
-        config={
-            "configurable": {"thread_id": req.thread_id},
-            "metadata": {
-                "thread_id": req.thread_id,
-                "user_id": settings.user_id,
-                "request": req.request[:200],
-            },
-        },
-    )
+    graph = await _get_multiagent()
+    try:
+        async with _gate(), asyncio.timeout(settings.answer_deadline_seconds):
+            result = await graph.ainvoke(
+                # 按轮字段的重置交给图里的 begin_turn 节点（一处集中，入口不用各记一遍）
+                {"request": req.request, "user_id": settings.user_id},
+                config={
+                    "configurable": {"thread_id": req.thread_id},
+                    "metadata": {
+                        "thread_id": req.thread_id,
+                        "user_id": settings.user_id,
+                        "request": req.request[:200],
+                    },
+                },
+            )
+    except TimeoutError:
+        # 非流式没有"已流出的半截"可言，直接给 504 比 200 带半截答案干净
+        logger.warning("[ask] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
+        raise HTTPException(status_code=504, detail="回答超时，已中止本轮") from None
     return AskResponse(
         route=result["next"],
         # 必须传 review_pass：漏传走默认值 False，会把「通过」那轮的评语也拼上
@@ -53,31 +133,57 @@ async def ask(req: AskRequest):
 async def ask_stream(req: AskRequest, request: Request):
     """SSE 流式：按 thread_id 挂上下文，逐字推送 agent 回答。
 
-    客户端断开时**中断本轮**（on_disconnect=cancel）—— 见 gen() 里的说明。
+    两种中止：客户端断开（on_disconnect=cancel）、单轮超过 `answer_deadline_seconds`。
+    后者补一条 error 事件收尾，已流出的正文保留 —— 两者都见 gen() 里的说明。
     """
     async def gen():
+        evs = _with_heartbeat(
+            stream_answer(req.request, thread_id=req.thread_id), _SSE_HEARTBEAT_SECONDS
+        )
         try:
-            async for ev in stream_answer(req.request, thread_id=req.thread_id):
-                # **每个事件后查一次客户端还在不在**（deer-flow 的做法：轮询
-                # `request.is_disconnected()` 而不是等 task 抛异常）。
-                # 用户关掉页面/刷新时，agent 不该继续把这一轮跑完 —— 一次研究要
-                # 联网十几秒、烧掉真实的搜索与模型额度，而没人会看到结果。
-                # 断开即中断：跳出循环会让 stream_answer 的异步生成器被关闭，
-                # 从而把取消传播进 graph.astream（本轮就此停下）。
-                if await request.is_disconnected():
-                    logger.info("[stream] 客户端断开，中断本轮（on_disconnect=cancel）")
-                    break
-                # stream_answer 已产出结构化事件 {status|delta}，原样透传给前端
-                yield "data: " + json.dumps(ev, ensure_ascii=False) + "\n\n"
+            # `_gate()` 先于 `asyncio.timeout` —— 排队等并发闸的时间不该算进这一轮的
+            # 墙钟预算里，用户等的是"开始跑之后多久"，不是"从提交到出结果"。
+            #
+            # `asyncio.timeout` 挡的是**整轮总时长**：`llm_timeout_read` 只管块与块的
+            # 间隔，一个"每 60 秒吐一个字"的流永远不会触发它；而一轮复合请求串起
+            # 总指挥 → 专家 → 合成 → 评审，每段各自都在预算内，加起来没有上界。
+            async with _gate(), asyncio.timeout(settings.answer_deadline_seconds):
+                async for ev in evs:
+                    # **每个事件后查一次客户端还在不在**（deer-flow 的做法：轮询
+                    # `request.is_disconnected()` 而不是等 task 抛异常）。
+                    # 用户关掉页面/刷新时，agent 不该继续把这一轮跑完 —— 一次研究要
+                    # 联网十几秒、烧掉真实的搜索与模型额度，而没人会看到结果。
+                    # 断开即中断：跳出循环会让 stream_answer 的异步生成器被关闭，
+                    # 从而把取消传播进 graph.astream（本轮就此停下）。
+                    if await request.is_disconnected():
+                        logger.info("[stream] 客户端断开，中断本轮（on_disconnect=cancel）")
+                        break
+                    # stream_answer 已产出结构化事件 {status|delta}，原样透传给前端
+                    yield _sse(ev)
+        except TimeoutError:
+            # 流已经开了，HTTP 状态码改不了 —— 补一条事件让前端把这一轮收尾。
+            # 已经流出去的正文保留：半份研究比空屏有用。
+            logger.warning("[stream] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
+            yield _sse({"error": "回答超时，已中止本轮"})
         except Exception as exc:
-            yield "data: " + json.dumps({"error": str(exc)}, ensure_ascii=False) + "\n\n"
+            yield _sse({"error": str(exc)})
+        finally:
+            # **显式关上游**，不靠 GC。包装层的收尾里有 `await`，而 GC 触发的 close
+            # 是异步跑完的 —— 既不确定及时，也不会把取消送进 graph.astream。
+            await evs.aclose()
 
     return StreamingResponse(
         gen(),
         media_type="text/event-stream",
-        # 响应头照 deer-flow：no-cache 防中间层缓存；X-Accel-Buffering 关掉
+        # 响应头照 deer-flow：Cache-Control 防中间层缓存；X-Accel-Buffering 关掉
         # nginx 的响应缓冲 —— 不关的话 SSE 会被攒成一批才发，流式就没了。
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        # 补 `no-store, must-revalidate` 跟 SuperMew 对齐：`no-cache` 只说"每次都要
+        # 回源验证"，仍允许存；这条回答是逐次生成的，**一份都不该落盘**。
+        # （没有照抄它的 `Connection: keep-alive` —— 那是逐跳头，由 ASGI 服务器管。）
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 

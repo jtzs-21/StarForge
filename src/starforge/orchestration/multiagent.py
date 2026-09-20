@@ -993,6 +993,28 @@ def _meta(msg) -> dict:
     return getattr(msg, "response_metadata", None) or {}
 
 
+# 团队子图在主图里的节点名。并行的分支只在**命名空间**里能认出来（见 _is_parallel_branch）。
+_TEAM_NS = "team"
+
+
+def _is_parallel_branch(path) -> bool:
+    """这条消息出自**多部分并行**的某个分支吗。
+
+    并行的分支是 `team_node` 里 `asyncio.gather` 直接调起来的，命名空间里**没有专家名** ——
+    LangGraph 给并发子调用的第二段是**任务序号**，实测就是 `('team', '1')` /
+    `('team', '2')`，而不是串行那条路的 `('team', 'researcher')`。所以 `_owner_of` 取出来
+    的 `'1'` 不在 `_TEAM_WORKERS` 里，按名字判会把这些消息**整条丢掉**：专家跑了 90 秒、
+    调了十几次工具，用户连一句"正在搜索"都看不到（实测 98.5 秒完全空白）。
+
+    判据：在团队图里、又不是总指挥、又对不上任何专家名 —— 那就是并行分支。团队图里
+    只可能有这三类节点，所以这个判据不依赖序号的具体格式。
+    """
+    segs = [str(p).split(":", 1)[0] for p in path]
+    if len(segs) < 2 or segs[0] != _TEAM_NS:
+        return False
+    return segs[1] not in _TEAM_WORKERS and segs[1] != "supervisor"
+
+
 def _owner_of(path) -> str:
     """流式消息出自团队图里的哪个节点。`path` 是 subgraphs 给的命名空间链。
 
@@ -1766,6 +1788,13 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 没声明 → 1（不压制）：见 declared_parts 的说明，这个默认值的方向不能反。
     _subtask_n = 1
     _parts_announced = False
+    # 见到过并行分支没有。**这是多部分唯一可靠的判据** —— `declare_parts` 那句
+    # "已声明"回执进不了流（它是工具返回的 `Command.update` 里的消息，LangGraph 的
+    # 消息流只发节点产出的消息和 token，不发 Command 的 update），所以
+    # `declared_parts([msg])` 永远拿不到东西、`_subtask_n` 恒为 1。
+    # 而并行分支**只可能**出现在多部分那条路上（`_run_plan` 是唯一的调用方），
+    # 所以见到它就等于见到多部分。
+    _seen_parallel = False
 
     def _take_tool_span(key: str) -> int:
         """结掉这一批工具的耗时（取走即清空，不会重复计入）。"""
@@ -1827,9 +1856,18 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     yield {"status": f"这个请求包含 {_subtask_n} 个部分，正在依次处理…"}
             # ── 多部分请求：正文压制闸门 ──
             # 只压**专家正文**：status / tool_result / usage 照常放行 —— 用户选的
-            # "不展示中间输出"指半成品正文，而依次处理期间"🔍 正在联网搜索…"
+            # "不展示中间输出"指半成品正文，而处理期间"🔍 正在联网搜索…"
             # 正是唯一能证明还在干活的东西。
-            _suppress = _subtask_n > 1
+            #
+            # 判据有两个，缺一不可：`declared_parts` 那条路（串行多部分，总指挥声明过）
+            # 与**并行分支**（见 `_seen_parallel` 的说明 —— 并行那条路的申明回执进不了流）。
+            if path and _is_parallel_branch(path):
+                if not _seen_parallel:
+                    _seen_parallel = True
+                    if not _parts_announced:
+                        _parts_announced = True
+                        yield {"status": "正在同时处理多个部分…"}
+            _suppress = _subtask_n > 1 or _seen_parallel
 
             if path:  # 子图消息
                 path_str = str(path)
@@ -1842,8 +1880,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 # 组装，总指挥写的那份是要丢掉的那份 —— 放行会让用户看到两份答案。
                 if owner == "supervisor":
                     continue
-                # 只放行专家子图（研究员/观星/数据/闲聊/守门员）
-                if owner not in _TEAM_WORKERS:
+                # 只放行专家子图（研究员/观星/数据/闲聊/守门员）与**多部分的并行分支**
+                # （后者在命名空间里只有任务序号、没有专家名，见 _is_parallel_branch）
+                if owner not in _TEAM_WORKERS and not _is_parallel_branch(path):
                     continue
                 if getattr(msg, "type", "") == "tool":
                     # 工具结果不再静默丢弃：先说"正在搜"，再说"搜到了没有"。

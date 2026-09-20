@@ -6,7 +6,7 @@
 """
 import asyncio
 
-from starforge.orchestration.multiagent import _owner_of, stream_answer
+from starforge.orchestration.multiagent import _is_parallel_branch, _owner_of, stream_answer
 
 class _Msg:
     def __init__(self, content="", type="AIMessageChunk", tool_call_chunks=None,
@@ -482,3 +482,46 @@ def test_supervisor_body_stays_hidden_in_a_deep_path():
         _sub("正文"),
     ]))
     assert _text(events) == "正文", f"总指挥的话漏进正文: {_text(events)!r}"
+
+
+# ── 多部分并行分支的归属（真跑才暴露的一类问题）──────────────────────────
+# 并行的分支是 `team_node` 里 `asyncio.gather` 直接调起来的，命名空间里**没有专家名** ——
+# LangGraph 给并发子调用的第二段是任务序号（实测 `('team', '1')` / `('team', '2')`），
+# 而不是串行那条路的 `('team', 'researcher')`。按名字判会把它们整条丢掉：
+# 实测复合题里专家跑了 90 秒、调了十几次工具，用户**连一句"正在搜索"都看不到**。
+
+def test_parallel_branch_is_recognized_by_shape_not_by_name():
+    """并行分支的名字对不上任何专家，只能按"在团队图里、又不是总指挥、又对不上专家名"认。"""
+    assert _is_parallel_branch(("team:abc", "1")) is True
+    assert _is_parallel_branch(("team:abc", "2")) is True
+    # 串行那条路仍然按名字认，不能被误判成并行
+    assert _is_parallel_branch(("team:abc", "researcher")) is False
+    assert _is_parallel_branch(("team:abc", "supervisor")) is False
+    # 团队图自己那一条不算
+    assert _is_parallel_branch(("team:abc",)) is False
+    # 别的子图（记忆）不能混进来
+    assert _is_parallel_branch(("memory_creator:q",)) is False
+    assert _is_parallel_branch(()) is False
+
+
+def test_parallel_branch_progress_reaches_the_user():
+    """并行分支的**进度**要放行 —— 正文可以压，但"正在联网搜索…"是唯一证明还在干活的东西。"""
+    events = asyncio.run(_collect([
+        (("team:run-1", "1"), (_Msg(content="", tool_call_chunks=[
+            {"name": "search_web", "id": "t1", "args": ""}]), {})),
+    ]))
+    kinds = [k for ev in events for k in ev]
+    assert "status" in kinds, f"并行分支的进度被吞了: {events}"
+
+
+def test_parallel_branch_body_is_suppressed():
+    """并行分支的**正文**要压掉：那条路只可能是多部分，用户等的是合成本。
+
+    这也是多部分唯一可靠的判据 —— `declare_parts` 那句回执进不了流（它是工具返回的
+    `Command.update` 里的消息，消息流不发 Command 的 update），所以按 `declared_parts`
+    判永远判不出来。
+    """
+    events = asyncio.run(_collect([
+        (("team:run-1", "1"), (_Msg(content="专家半成品正文"), {})),
+    ]))
+    assert _text(events) == "", f"多部分的专家半成品漏给了用户: {_text(events)!r}"

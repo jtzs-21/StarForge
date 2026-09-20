@@ -131,8 +131,19 @@ def test_trailing_delta_only_when_review_failed():
         except Exception as exc:
             import pytest
             pytest.skip(f"Redis 不可用，跳过生产路径测试: {exc}")
-        return (await run_case(cp, False, "t-fail"),
-                await run_case(cp, True, "t-pass"))
+        try:
+            return (await run_case(cp, False, "t-fail"),
+                    await run_case(cp, True, "t-pass"))
+        finally:
+            # **必须清掉**。这里用的是**真的** Redis saver（为了测生产路径），
+            # 不清理的话每跑一次 pytest 就往生产库多写约 164 个检查点键、永不回收 ——
+            # 2026-09-20 排查 Redis 时清掉的那 2.5 万个"测试残留"，源头就是这里
+            # 和同类的几个测试。会话 id 是 `u:<tag>`，与 run_case 里传的一致。
+            for tag in ("t-fail", "t-pass"):
+                try:
+                    await cp.adelete_thread(f"u:{tag}")
+                except Exception:
+                    pass          # 清理失败不该让测试变红
 
     failed, ok = asyncio.run(main())
 

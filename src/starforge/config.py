@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
-    deepseek_model: str = "deepseek-v4-flash"
+    deepseek_model: str = "deepseek-flash"
     tavily_api_key: str = ""
     firecrawl_api_key: str = ""
     bocha_api_key: str = ""

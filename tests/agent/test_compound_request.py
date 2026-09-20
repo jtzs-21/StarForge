@@ -302,6 +302,10 @@ class _FakeLLM:
     def invoke(self, _prompt):
         return type("R", (), {"content": self.payload})()
 
+    async def ainvoke(self, _prompt):
+        # 节点现在是 async、走 ainvoke（主图统一成异步之后）
+        return self.invoke(_prompt)
+
 
 def _synth_state(**kw):
     return MA.AgentState(
@@ -322,7 +326,7 @@ def test_compose_merges_sources_even_if_the_llm_drops_them(monkeypatch):
     must_have_sources 会一起静默失败 —— 而"少写了一节"看起来完全正常，没人会发现。
     """
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("合成后的一份答案，没写来源小节。"))
-    out = MA.compose_node(_synth_state())
+    out = asyncio.run(MA.compose_node(_synth_state()))
     assert "https://nasa.gov/a" in out["answer"]
     assert "https://b.com/b" in out["answer"]
     assert out["answer"].count("📚 来源") == 1, out["answer"]
@@ -332,7 +336,7 @@ def test_compose_falls_back_to_concatenation_on_empty_output(monkeypatch):
     """合成输出为空 → 退回直接拼接：分开看着乱，但内容全在。
     返回空串会让用户对着一个空白气泡，还往记忆里沉淀一条空记录。"""
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("   "))
-    out = MA.compose_node(_synth_state())
+    out = asyncio.run(MA.compose_node(_synth_state()))
     assert "研究报告正文" in out["answer"] and "观测计划正文" in out["answer"]
 
 
@@ -341,7 +345,7 @@ def test_compose_appends_no_sources_section_when_there_are_none(monkeypatch):
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("合成答案。"))
     s = MA.AgentState(request="x", subtasks=_synth_state().subtasks,
                       subtask_answers=["甲", "乙"])
-    assert "📚 来源" not in MA.compose_node(s)["answer"]
+    assert "📚 来源" not in asyncio.run(MA.compose_node(s))["answer"]
 
 
 def test_compose_single_part_is_verbatim_and_calls_no_llm(monkeypatch):
@@ -356,7 +360,7 @@ def test_compose_single_part_is_verbatim_and_calls_no_llm(monkeypatch):
     s = MA.AgentState(request="木星大红斑是什么", next="research",
                       subtasks=[{"route": "research", "worker": "researcher", "request": "x"}],
                       subtask_answers=["研究员报告正文\n\n## 📚 来源\n- https://nasa.gov/a"])
-    out = MA.compose_node(s)
+    out = asyncio.run(MA.compose_node(s))
     assert out["answer"] == "研究员报告正文\n\n## 📚 来源\n- https://nasa.gov/a", out["answer"]
 
 
@@ -368,7 +372,7 @@ def test_compose_writes_the_conversation_once(monkeypatch):
     观测专家看到"木星已经研究过了"可能直接跳过 observe_sky（评测那关必挂）。
     """
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("合成"))
-    out = MA.compose_node(_synth_state())
+    out = asyncio.run(MA.compose_node(_synth_state()))
     assert len(out["conversation"]) == 2, out["conversation"]
     assert out["conversation"][0] == "用户：研究木星大红斑，然后今晚在北京看木星"
     # 存的必须与展示的**同一份文本**（含末尾补的来源小节），否则记忆里的出处对不上

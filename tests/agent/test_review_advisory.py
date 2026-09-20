@@ -37,7 +37,7 @@ def test_reviewer_outputs_pass_only():
     """reviewer_node 不得再返回 retry_count（字段已从 AgentState 移除）。"""
     state = AgentState(answer="木星大红斑是一次持续数百年的巨型反气旋风暴，"
                               "由哈勃与朱诺号观测证实，详见 NASA 与 ESA 公报。")
-    out = reviewer_node(state)
+    out = asyncio.run(reviewer_node(state))
     assert "retry_count" not in out, "reviewer 不应再操作 retry_count"
     assert set(out) == {"review_pass", "review_comment"}, \
         f"reviewer 只应产出 review_pass/review_comment，实际 {set(out)}"

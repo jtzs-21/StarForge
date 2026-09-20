@@ -2,6 +2,7 @@
 每条测试都对应一个"用户能观察到"的后果。
 """
 
+import asyncio
 import starforge.orchestration.multiagent as MA
 
 # ── 缺陷 1：memory_postprocess 生成的 topic 被丢弃 ─────────────────────────
@@ -13,15 +14,19 @@ class _FakeLLM:
     def invoke(self, _prompt):
         return type("R", (), {"content": self.payload})()
 
+    async def ainvoke(self, _prompt):
+        # 节点现在是 async、走 ainvoke（主图统一成异步之后）
+        return self.invoke(_prompt)
+
 def test_memory_postprocess_returns_topic(monkeypatch):
     """LLM 已经在 JSON 里给了 topic，节点却只返回 save_type/profiles —— 白算：
     memory_creator 拿不到主题，只能让下游 LLM 现编一个，同一话题每次生成不同 topic，
     按主题失效缓存/删除都会漏。
     """
-    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM(
+    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM(
         '{"save_type":"new","topic":"木星大红斑","profiles":[]}'))
     state = MA.AgentState(request="木星大红斑是什么", answer="它是一个反气旋风暴")
-    out = MA.memory_postprocess_node(state)
+    out = asyncio.run(MA.memory_postprocess_node(state))
     assert out.get("topic") == "木星大红斑", f"topic 被丢弃了: {out}"
 
 def test_agent_state_has_topic_field():
@@ -62,8 +67,8 @@ def test_memory_postprocess_skips_on_unparseable(monkeypatch):
     """记忆决策解析不出来 → skip —— 保守方向不能反过来：写错（把寒暄/时效内容存进长期
     记忆）比漏写难发现得多，漏写至少能在日志里看见（`[memory] 决策不沉淀` 那条日志的用处）。
     """
-    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("我不确定该不该存。"))
-    out = MA.memory_postprocess_node(MA.AgentState(request="今晚天气怎么样"))
+    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("我不确定该不该存。"))
+    out = asyncio.run(MA.memory_postprocess_node(MA.AgentState(request="今晚天气怎么样")))
     assert out["save_type"] == "skip", f"未兜底: {out}"
     assert MA.route_after_memory_postprocess(
         MA.AgentState(save_type=out["save_type"])) == "__end__"

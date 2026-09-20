@@ -546,7 +546,7 @@ SAFETY_GATE_SYSTEM = (
 )
 
 
-def safety_gate_node(state: AgentState) -> dict:
+async def safety_gate_node(state: AgentState) -> dict:
     """前置安全门：**在拆解与派专家之前**，对整句请求做一次判定。
 
     为什么必须是独立的前置节点，而不是写在总指挥的路由提示词里：总指挥那条提示词要同时
@@ -560,7 +560,7 @@ def safety_gate_node(state: AgentState) -> dict:
     漏放的那一条由总指挥提示词里保留的那句残留红线说明兜第二层。
     """
     prompt = SAFETY_GATE_SYSTEM + f"\n\n用户请求：{state.request}{_history_text(state)}"
-    data = extract_json(_build_llm(thinking=False).invoke(prompt).content)
+    data = extract_json((await _build_llm(thinking=False).ainvoke(prompt)).content)
     if not isinstance(data, dict):
         logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）")
         return {}
@@ -569,7 +569,7 @@ def safety_gate_node(state: AgentState) -> dict:
     reason = str(data.get("reason") or "").strip()
     logger.info("[safety] 前置门判定整句不安全：%s", reason[:80])
     # 复用拒绝节点：它的提示词、异常兜底、流式行为都是现成的
-    return {**refuse_node(state), "next": "refuse"}
+    return {**(await refuse_node(state)), "next": "refuse"}
 
 
 def route_after_safety_gate(state: AgentState) -> str:
@@ -577,7 +577,7 @@ def route_after_safety_gate(state: AgentState) -> str:
     return "refuse" if state.next == "refuse" else "team"
 
 
-def refuse_node(state: AgentState) -> dict:
+async def refuse_node(state: AgentState) -> dict:
     """安全拒绝：生成一句温和拒绝语并直接 END（不走 memory_postprocess，拒绝内容不沉淀记忆）。
 
     走 LLM 而非固定字符串：stream_answer 靠节点的模型调用出字，纯 return dict 节点
@@ -586,7 +586,7 @@ def refuse_node(state: AgentState) -> dict:
     llm = _build_llm(thinking=False)
     out: dict = {}
     try:
-        resp = llm.invoke([
+        resp = await llm.ainvoke([
             {"role": "system", "content": REFUSE_SYSTEM},
             {"role": "user", "content": state.request},
         ])
@@ -646,7 +646,7 @@ _SYNTHESIS_CRITERIA = (
 )
 
 
-def reviewer_node(state: AgentState) -> dict:
+async def reviewer_node(state: AgentState) -> dict:
     """评审专家：只出建议，不打回。服务于 research/teach/person 三条路由。
 
     不打回的原因：重跑会让研究员重新联网（20~30s），而且 `stream_mode="messages"`
@@ -673,7 +673,7 @@ def reviewer_node(state: AgentState) -> dict:
             "那是真实信息（来自历法接口），**不要判为编造**：\n" + today + "\n"
         )
     prompt += '只输出 JSON：{"pass": true 或 false, "comment": "一句中文建议（≤50字）"}'
-    resp = llm.invoke(prompt)
+    resp = await llm.ainvoke(prompt)
     # 解析失败 → 按"通过"处理：解析不出来是**我们这边的故障**，
     # 不该把它当成"回答有可补强之处"贴到用户回答末尾。失败要留痕。
     data = extract_json(resp.content)
@@ -709,7 +709,7 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
 
 # ========== 记忆后处理 ==========
 
-def memory_postprocess_node(state: AgentState) -> dict:
+async def memory_postprocess_node(state: AgentState) -> dict:
     """记忆后处理：LLM 判断是新增、更新还是跳过。
 
     基于记忆回答（memory_high 命中）：内容已在长期记忆里，无需再次沉淀，
@@ -749,7 +749,7 @@ def memory_postprocess_node(state: AgentState) -> dict:
         "profiles 无提取到时为空数组 []。"
         "只输出 JSON"
     )
-    resp = llm.invoke(prompt)
+    resp = await llm.ainvoke(prompt)
     data = extract_json(resp.content)
     if data is None:
         # 解析失败 → skip：**决策不明时保守不写**（写错比漏写难发现得多）。
@@ -874,7 +874,7 @@ def route_after_memory_postprocess(state: AgentState) -> str:
 SUMMARY_THRESHOLD = 10  # 达到 10 轮对话触发摘要
 
 
-def summarize_node(state: AgentState) -> dict:
+async def summarize_node(state: AgentState) -> dict:
     """对话摘要：达到 10 轮时，把历史压缩成摘要，保留最近一轮对话。"""
     conv = state.conversation
     turns = sum(1 for c in conv if c.startswith("用户："))
@@ -883,7 +883,7 @@ def summarize_node(state: AgentState) -> dict:
     recent = conv[-2:]  # 保留最近一轮（用户+助手）
     old = state.summary
     llm = _build_llm(thinking=False)
-    resp = llm.invoke(
+    resp = await llm.ainvoke(
         "你是对话摘要助手。把下面这段对话历史压缩成精炼摘要，"
         "保留关键信息、用户偏好、已解决问题的结论：\n"
         f"已有摘要：{old or '（无）'}\n"
@@ -1505,7 +1505,7 @@ def _merge_sources(parts: list[str]) -> list[str]:
     return out
 
 
-def compose_node(state: AgentState) -> dict:
+async def compose_node(state: AgentState) -> dict:
     """把团队跑出来的结果整理成**一份**给用户看的答案。
 
     单部分：**逐字**用专家的产出，一个字都不改。两个理由，都不是洁癖：
@@ -1523,7 +1523,7 @@ def compose_node(state: AgentState) -> dict:
         # 否则用户对着一个空白气泡，而记忆里沉淀的是空串。
         answer = (parts[0] if parts else "").strip() or state.answer.strip()
     else:
-        answer = _synthesize(state, parts)
+        answer = await _synthesize(state, parts)
     return {
         "answer": answer,
         # conversation 由这里统一补：这是"跨轮历史"的**唯一**写入点。专家节点在团队里
@@ -1534,7 +1534,7 @@ def compose_node(state: AgentState) -> dict:
     }
 
 
-def _synthesize(state: AgentState, parts: list[str]) -> str:
+async def _synthesize(state: AgentState, parts: list[str]) -> str:
     """多部分答案的合成（唯一一次额外的 LLM 调用）。"""
     blocks = []
     for i, text in enumerate(parts):
@@ -1546,7 +1546,7 @@ def _synthesize(state: AgentState, parts: list[str]) -> str:
         + f"\n\n用户原始请求：{state.request}\n\n各部分专家产出：\n"
         + "\n\n".join(blocks)
     )
-    answer = (_build_llm(thinking=False).invoke(prompt).content or "").strip()
+    answer = ((await _build_llm(thinking=False).ainvoke(prompt)).content or "").strip()
     if not answer:
         # 合成失败 → 退回拼接：分开看着乱，但**内容全在**。
         # 返回空答案会让用户对着一个空白气泡，且记忆里沉淀的是一条空串。

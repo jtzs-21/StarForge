@@ -25,6 +25,8 @@ class _FakeGraph:
         self._final = final or {}
 
     async def astream(self, *a, **kw):
+        # 真图现在用 stream_mode=["messages","custom"]，产出 (path, mode, payload)
+        # 三元组。假图照同样形状喂，否则测的就不是真代码走的那条路。
         for e in self._events:
             yield e
 
@@ -33,11 +35,20 @@ class _FakeGraph:
 
 def _sub(content, node="researcher"):
     """一条子图消息事件。"""
-    return ((f"{node}:run-1",), (_Msg(content=content), {"langgraph_node": node}))
+    return ((f"{node}:run-1",), "messages", (_Msg(content=content), {"langgraph_node": node}))
 
 def _main(content, node):
     """一条主图消息事件（path 为空）。"""
-    return ((), (_Msg(content=content), {"langgraph_node": node}))
+    return ((), "messages", (_Msg(content=content), {"langgraph_node": node}))
+
+def _progress(name, path=("researcher:run-1",), content=None):
+    """一条**进度自定义事件** —— 由中间件 `emit_progress` 发出，与路径形状无关。
+
+    `content=None` 表示"工具开始"（tool_start），给了内容表示"工具结束"（tool_result）。
+    """
+    if content is None:
+        return (path, "custom", {"progress": "tool_start", "name": name})
+    return (path, "custom", {"progress": "tool_result", "name": name, "content": content})
 
 async def _collect(events, final=None):
     out = []
@@ -82,7 +93,7 @@ def test_only_first_chunk_is_filtered():
 def test_tool_result_messages_are_skipped():
     """工具返回（type="tool"）不能混进正文。"""
     events = asyncio.run(_collect([
-        (("researcher:run-1",), (_Msg(content="搜索结果一大段", type="tool"), {})),
+        (("researcher:run-1",), "messages", (_Msg(content="搜索结果一大段", type="tool"), {})),
         _sub("正文"),
     ]))
     assert _text(events) == "正文"
@@ -90,7 +101,7 @@ def test_tool_result_messages_are_skipped():
 def test_memory_subagent_is_always_excluded():
     """记忆子 agent 的输出永远不进正文。"""
     events = asyncio.run(_collect([
-        (("memory_creator:run-1",), (_Msg(content="已存入记忆"), {})),
+        (("memory_creator:run-1",), "messages", (_Msg(content="已存入记忆"), {})),
         _sub("正文"),
     ]))
     assert _text(events) == "正文"
@@ -115,26 +126,22 @@ def test_initial_status_is_always_emitted():
     events = asyncio.run(_collect([]))
     assert events and events[0].get("status"), f"没有初态事件: {events}"
 
-def test_tool_call_emits_status_not_content():
-    """工具调用只推进度提示，不把参数/结果混进正文。"""
-    chunk = {"name": "search_web", "id": "call-1", "args": "", "index": 0}
-    events = asyncio.run(_collect([
-        (("researcher:run-1",), (_Msg(content="", tool_call_chunks=[chunk]), {})),
-        _sub("正文"),
-    ]))
+def test_tool_start_emits_status_not_content():
+    """工具**开始**推一条进度提示，正文不受影响。
+
+    进度现在是中间件显式发的自定义事件，**不再从 `tool_call_chunks` 反推** ——
+    反推那套要按命名空间判归属，而并行分支的命名空间里没有专家名（`('team','1')`），
+    整条会被丢掉（实测用户对着 98.5 秒空白）。显式事件与路径形状无关。
+    """
+    events = asyncio.run(_collect([_progress("search_web"), _sub("正文")]))
     assert any("搜索" in (ev.get("status") or "") for ev in events), f"没有搜索进度提示: {events}"
     assert _text(events) == "正文"
 
-def test_same_tool_call_status_only_once():
-    """同一次工具调用分多个 chunk 到达，进度提示只推一次。"""
-    chunks = [
-        {"name": "search_web", "id": "c1", "args": "", "index": 0},
-        {"name": None, "id": "c1", "args": '{"query"', "index": 0},
-        {"name": None, "id": "c1", "args": ': "木星"}', "index": 0},
-    ]
-    events = asyncio.run(_collect([
-        (("researcher:run-1",), (_Msg(content="", tool_call_chunks=[c]), {})) for c in chunks
-    ]))
+
+def test_one_tool_call_yields_exactly_one_status():
+    """一次工具调用只推一条进度 —— 去重现在是**中间件的天然属性**（每次调用发一次），
+    不再需要流式层自己拿 `工具名:id` 去记集合。"""
+    events = asyncio.run(_collect([_progress("search_web")]))
     assert sum(1 for ev in events if "搜索" in (ev.get("status") or "")) == 1, f"{events}"
 
 # ── 多部分请求：中间专家正文压制，只流合成答案 ──────────────────────────
@@ -146,14 +153,15 @@ def _declared(n=2):
     """总指挥调 declare_parts 的工具回执（走总指挥子图）。"""
     m = _Msg(content=f"已声明共 {n} 个部分：研究、观测", type="tool")
     m.name = "declare_parts"
-    return (("team:run-1", "supervisor:run-2"), (m, {"langgraph_node": "tools"}))
+    return (("team:run-1", "supervisor:run-2"), "messages",
+            (m, {"langgraph_node": "tools"}))
 
 def _sup_node(content, node="agent"):
     """总指挥（库的 react agent，内部节点名是 agent）的一条消息。"""
-    return (("team:run-1", "supervisor:run-2"), (_Msg(content=content), {"langgraph_node": node}))
+    return (("team:run-1", "supervisor:run-2"), "messages", (_Msg(content=content), {"langgraph_node": node}))
 
 def _expert(content, node="researcher"):
-    return (("team:run-1", f"{node}:run-3"), (_Msg(content=content), {"langgraph_node": node}))
+    return (("team:run-1", f"{node}:run-3"), "messages", (_Msg(content=content), {"langgraph_node": node}))
 
 def _compose(content):
     return _main(content, "compose")
@@ -247,9 +255,8 @@ def test_summarize_before_declare_does_not_lock_in_single_part():
 # ── 工具结果帧 ─────────────────────────────────────────────────────────────
 
 def _tool_event(name, content, node="researcher"):
-    m = _Msg(content=content, type="tool")
-    m.name = name
-    return ((f"{node}:run-1",), (m, {}))
+    """工具**结束**的进度事件（与真图同形状：走 custom 模式）。"""
+    return _progress(name, path=(f"{node}:run-1",), content=content)
 
 def test_tool_result_frame_reports_success():
     """工具跑完要报结果 —— 只报"正在搜"、把结果整条丢弃的话，
@@ -302,7 +309,7 @@ def test_tool_result_content_never_enters_the_answer():
 def _usage_event(node="researcher", content="", **um):
     """带用量的那一块。**内容为空**是它的常态 —— 这正是它容易被静默丢掉的原因。"""
     m = _Msg(content=content, usage_metadata=um)
-    return ((f"{node}:run-1",), (m, {"langgraph_node": node}))
+    return ((f"{node}:run-1",), "messages", (m, {"langgraph_node": node}))
 
 _USAGE = dict(input_tokens=1000, output_tokens=120,
               input_token_details={"cache_read": 710})
@@ -471,14 +478,14 @@ def test_owner_of_the_supervisor_at_any_depth():
 def test_expert_body_survives_a_deep_worker_path():
     """端到端落点：更深那条路径也要把正文放行（上面几条纯函数断言的实际后果）。"""
     events = asyncio.run(_collect([
-        (("team:run-1", "researcher:run-2", "model:run-3"), (_Msg(content="专家正文"), {})),
+        (("team:run-1", "researcher:run-2", "model:run-3"), "messages", (_Msg(content="专家正文"), {})),
     ]))
     assert _text(events) == "专家正文", f"专家正文被过滤掉了: {_text(events)!r}"
 
 def test_supervisor_body_stays_hidden_in_a_deep_path():
     """总指挥换深一层后也不能漏出来 —— 它的收尾话是要丢掉的那一份。"""
     events = asyncio.run(_collect([
-        (("team:run-1", "supervisor:run-2", "agent:run-3"), (_Msg(content="总指挥的收尾话"), {})),
+        (("team:run-1", "supervisor:run-2", "agent:run-3"), "messages", (_Msg(content="总指挥的收尾话"), {})),
         _sub("正文"),
     ]))
     assert _text(events) == "正文", f"总指挥的话漏进正文: {_text(events)!r}"
@@ -507,7 +514,7 @@ def test_parallel_branch_is_recognized_by_shape_not_by_name():
 def test_parallel_branch_progress_reaches_the_user():
     """并行分支的**进度**要放行 —— 正文可以压，但"正在联网搜索…"是唯一证明还在干活的东西。"""
     events = asyncio.run(_collect([
-        (("team:run-1", "1"), (_Msg(content="", tool_call_chunks=[
+        (("team:run-1", "1"), "messages", (_Msg(content="", tool_call_chunks=[
             {"name": "search_web", "id": "t1", "args": ""}]), {})),
     ]))
     kinds = [k for ev in events for k in ev]
@@ -522,6 +529,6 @@ def test_parallel_branch_body_is_suppressed():
     判永远判不出来。
     """
     events = asyncio.run(_collect([
-        (("team:run-1", "1"), (_Msg(content="专家半成品正文"), {})),
+        (("team:run-1", "1"), "messages", (_Msg(content="专家半成品正文"), {})),
     ]))
     assert _text(events) == "", f"多部分的专家半成品漏给了用户: {_text(events)!r}"

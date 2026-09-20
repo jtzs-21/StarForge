@@ -1709,6 +1709,9 @@ _TOOL_LABEL = {
     "observe_sky": "天象计算",
     "nasa_apod": "NASA 每日天文图",
     "nasa_neo": "NASA 近地天体",
+    # 五个专家都在用它（查当天历法）。没有它的话界面上会露出生工具名
+    # —— 它几乎每次都被调用，所以这个缺口很显眼。
+    "get_date_info": "查询今日历法",
     # 总指挥的部分数声明。它不是个"取数据"的工具，但会出现在同一条进度线上，
     # 给个标签免得前端显示成生工具名。
     "declare_parts": "分析请求",
@@ -1767,7 +1770,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             "request": request[:200],
         },
     }
-    _progress_done = set()  # 去重：同一次工具调用只提示一次
     # 已经放过正文的子图路径。过程性文字过滤**只能作用于每条路径的第一个块** ——
     # stream_mode="messages" 流的是 token 级增量，逐块过滤会把正文中间的词当过程
     # 文字删掉（"大红斑正在缩小"里的"正在"会凭空消失）。
@@ -1807,12 +1809,43 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         # 按轮字段的重置交给图里的 begin_turn 节点（一处集中，入口不用各记一遍）
         {"request": request, "user_id": user_id},
         config=config,
-        stream_mode="messages",
+        # 两种模式：`messages` 是正文与用量，`custom` 是工具进度
+        # （由 `middleware.logger.emit_progress` 显式发出）。**进度不走 messages** —— 那是
+        # 我们从 `tool_call_chunks` 反推的老办法，归属依赖命名空间，并行分支一上来就失效。
+        stream_mode=["messages", "custom"],
         subgraphs=True,
     ):
         try:
-            path = event[0]  # tuple：空=主图，非空=子图
-            inner = event[1]
+            path, mode, payload = event[0], event[1], event[2]
+
+            # ── 进度事件（显式发出的，与路径形状无关）──
+            if mode == "custom":
+                kind = (payload or {}).get("progress")
+                name = (payload or {}).get("name") or ""
+                if kind == "tool_start":
+                    if name in _TOOL_STATUS:
+                        yield {"status": _TOOL_STATUS[name]}
+                elif kind == "tool_result":
+                    content = (payload or {}).get("content") or ""
+                    ok = not is_failure(content)
+                    # 工具耗时记的是**这一批从派发到最后一个返回**的墙钟时间，不是单次
+                    # 调用时长：并行的一批只该算一次（各算各的再相加会把三个并行 250ms
+                    # 记成 750ms），而它也正是用户实际等的那段。`_t_tool` 在上一次模型
+                    # 调用结束时起算，所以这里取"到现在为止的最大值" = 最后一个返回的时刻。
+                    _k = str(path[0]) if path else ""
+                    _t_start = _t_tool.get(_k)
+                    if _t_start is not None:
+                        _ms = int((time.monotonic() - _t_start) * 1000)
+                        _t_tool_span[_k] = max(_t_tool_span.get(_k, 0), _ms)
+                    yield {"tool_result": {
+                        "name": name,
+                        "label": _TOOL_LABEL.get(name, name),
+                        "ok": ok,
+                        "summary": _tool_summary(name, content, ok),
+                    }}
+                continue
+
+            inner = payload
             msg = inner[0]
             meta = inner[1] if len(inner) > 1 else {}
 
@@ -1884,40 +1917,12 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 # （后者在命名空间里只有任务序号、没有专家名，见 _is_parallel_branch）
                 if owner not in _TEAM_WORKERS and not _is_parallel_branch(path):
                     continue
+                # 工具相关的帧（结果、调用进度）**不在这里处理** —— 它们由
+                # `middleware.logger.emit_progress` 走 `custom` 模式显式发出，
+                # 在循环开头就已经处理完了。这里只剩**正文**。
                 if getattr(msg, "type", "") == "tool":
-                    # 工具结果不再静默丢弃：先说"正在搜"，再说"搜到了没有"。
-                    # 原先只推进度、丢结果，于是**搜索失败在界面上完全不可见** ——
-                    # 用户看到的是一个没有来源的回答，看不出是搜索挂了。
-                    name = getattr(msg, "name", "") or ""
-                    if name:
-                        content = getattr(msg, "content", "") or ""
-                        ok = not is_failure(content)
-                        # 记下这一批里最慢的那个（不在这里发帧：一批还没跑完，
-                        # 现在报出去会把并行的几个重复计一遍）
-                        _t_start = _t_tool.get(_key)
-                        if _t_start is not None:
-                            _ms = int((time.monotonic() - _t_start) * 1000)
-                            _t_tool_span[_key] = max(_t_tool_span.get(_key, 0), _ms)
-                        yield {"tool_result": {
-                            "name": name,
-                            "label": _TOOL_LABEL.get(name, name),
-                            "ok": ok,
-                            "summary": _tool_summary(name, content, ok),
-                        }}
                     continue
                 c = getattr(msg, "content", "") or ""
-                # 工具调用 → 推送进度 status（不输出结果正文）
-                chunks = getattr(msg, "tool_call_chunks", None) or getattr(msg, "tool_calls", None)
-                if chunks:
-                    for tc in chunks:
-                        name = tc.get("name", "")
-                        key = f"{name}:{tc.get('id', '')}"
-                        if key in _progress_done:
-                            continue
-                        _progress_done.add(key)
-                        if name in _TOOL_STATUS:
-                            yield {"status": _TOOL_STATUS[name]}
-                    continue
                 if not c:
                     continue
                 if path_str not in _lead_done:

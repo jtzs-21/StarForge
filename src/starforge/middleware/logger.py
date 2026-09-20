@@ -56,6 +56,25 @@ if not logger.handlers:  # 只配置一次，避免重复 handler
         pass
 
 
+def emit_progress(event: dict) -> None:
+    """往流里推一条**进度事件**（`stream_mode="custom"`）。
+
+    **为什么显式发，而不是从消息流里推断**（改前就是推断的）：进度原先靠"这条
+    `AIMessageChunk` 的 `tool_call_chunks` 里有个工具名"推出来，而**归属靠命名空间判** ——
+    多部分改成并行之后，并行分支的命名空间里没有专家名（LangGraph 给并发子调用的是
+    任务序号，实测 `('team','1')`），于是两位专家跑了 90 秒、用户**一句反馈都没有**
+    （实测 98.5 秒空白）。显式发事件与路径形状无关，那类失效从结构上不会再出现。
+
+    **不在图里跑时静默跳过**：工具与中间件在单测里会被直接调用（没有流上下文），
+    在那里取 `get_stream_writer()` 会抛。
+    """
+    try:
+        from langgraph.config import get_stream_writer
+        get_stream_writer()(event)
+    except Exception:
+        pass
+
+
 class _ToolMonitor(AgentMiddleware):
     """记录每次工具调用的参数、耗时、结果摘要（工具调用监控）。
 
@@ -64,6 +83,13 @@ class _ToolMonitor(AgentMiddleware):
     异步那条路的工具监控会整个失效 —— 而它正是评测读工具轨迹的地方
     （`set_trajectory_recorder`）。
     """
+
+    # 进度事件里带的正文上限。只为了给 `_tool_summary` 数搜索结果条数、判失败与否，
+    # 不需要全文（搜索结果动辄几 KB，整段塞进事件是白花带宽）。
+    _CONTENT_LIMIT = 2000
+
+    def _start(self, request: ToolCallRequest) -> None:
+        emit_progress({"progress": "tool_start", "name": request.tool_call["name"]})
 
     def _record(self, request: ToolCallRequest, result, elapsed: float) -> None:
         tool_name = request.tool_call["name"]
@@ -74,12 +100,20 @@ class _ToolMonitor(AgentMiddleware):
         if _trajectory_recorder is not None:
             _trajectory_recorder.append(
                 (tool_name, dict(request.tool_call.get("args", {})), round(elapsed, 3)))
+        # 进度帧只交**原始素材**（工具名 + 结果正文），不判成败、不算摘要：
+        # `ok` 是 `tools.contract.is_failure` 的职责，摘要（"找到 N 条资料"）也由流式层
+        # 从正文里算 —— 判据与展示都只该有一处，放这里会变成两份实现。
+        # 耗时同理不由这里给：流式层报的是"这一批从派发到最后一个返回"的墙钟时间，
+        # 而不是单次调用时长（并行的一批各算各的会被加总误报）。
+        emit_progress({"progress": "tool_result", "name": tool_name,
+                       "content": str(content)[:self._CONTENT_LIMIT]})
 
     def _failed(self, request: ToolCallRequest, exc: Exception) -> None:
         logger.error("[tool] %s | %s 调用异常: %s", request.tool_call["name"],
                      str(request.tool_call.get("args", {}))[:100], exc)
 
     def wrap_tool_call(self, request, handler):
+        self._start(request)
         t0 = time.time()
         try:
             result = handler(request)
@@ -90,6 +124,7 @@ class _ToolMonitor(AgentMiddleware):
         return result
 
     async def awrap_tool_call(self, request, handler):
+        self._start(request)
         t0 = time.time()
         try:
             result = await handler(request)

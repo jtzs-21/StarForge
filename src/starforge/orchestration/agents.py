@@ -39,9 +39,15 @@ def _build_llm(thinking: bool = True) -> ChatDeepSeek:
       烧掉几十秒。同一道复合题 A/B：`compose` 43.1s → **7.4s**、`reviewer` 13.6s →
       **1.0s**，整轮 110.3s → **54.6s**（省掉整整一半）。这些点以前开着思考**只是
       沿用了默认值** —— 关总指挥的真实理由（躲 400）根本不适用于它们，从没量过值不值。
-    - **专家与记忆 agent 保持开着**：它们产出的是用户真正读的正文/摘要，思考对质量的
-      贡献没有量过，**代价是团队那 50 秒**。要动它得先有一组质量对照，那是另一件事
-      （见 docs/changes/2026-09-20-多部分并行.md 的"未做"一节）。
+    - **闲聊助手**也关（multiagent `_build_workers`）：它产出的是寒暄式的一句话，
+      思考没有可贡献的地方。
+    - **两个记忆 agent**（`build_memory_creator` / `build_memory_updater`）也关：
+      它们只做"压缩 / 合并"这一件事，而且跑在**后台线程**里（答案早返回了），
+      思考只会白烧 token。
+    - **五个研究型专家保持开着**（researcher / science_teacher / celebrity / observer /
+      data_researcher），`safety_guard` 也保持开着（拒绝是合规相关的输出）。它们产出的是
+      用户真正读的正文，思考对质量的贡献没有量过 —— 要动得先有一组质量对照。
+      **代价是团队那 50 秒**（见 `docs/changes/2026-09-20-多部分并行.md` 的"未做"一节）。
     """
     extra = {} if thinking else {"extra_body": {"thinking": {"type": "disabled"}}}
     return ChatDeepSeek(
@@ -240,7 +246,9 @@ def build_memory_creator():
     现在落库那层已经由 `save_research` 的 `_EXTRACT_INSTRUCTIONS` 约束住了
     （中文/时效/不泛化），所以这里只留"压缩"这一个职责。
     """
-    model = _build_llm()
+    # 关思考：它只做"压缩"这一件事，产出是一小段摘要，而它跑在**后台线程**里
+    # （答案早就返回了），思考只会白烧 token。
+    model = _build_llm(thinking=False)
     return create_agent(
         model=model,
         tools=[memory_save],
@@ -261,7 +269,8 @@ def build_memory_updater():
     同样从 `43da9e7^` 取回。合并而非替换 —— 与 mem0 的 ADD-only 模型一致
     （`multiagent._memory_updater_worker` 不再删除旧条目）。
     """
-    model = _build_llm()
+    # 关思考，理由同 build_memory_creator。
+    model = _build_llm(thinking=False)
     return create_agent(
         model=model,
         tools=[memory_save, memory_search],

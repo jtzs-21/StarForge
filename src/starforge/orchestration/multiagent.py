@@ -506,9 +506,13 @@ def _build_workers() -> dict:
         )
     # 闲聊与安全守门员没有工具、也不自己干活（一次纯对话），但同样是**真的 agent 图**：
     # worker 必须交给 create_supervisor 一张编译后的图，这里没有任何"手写包装"的余地。
-    for name, prefix in (("chatbot", _prefix_chat), ("safety_guard", _prefix_refuse)):
+    #
+    # **只有闲聊关思考**：它产出的是寒暄式的一句话，思考没有可贡献的地方，实测那几十秒
+    # 纯粹是白等。守门员保持开着 —— 它要判断"这句话该怎么拒绝"，而拒绝是合规相关的输出。
+    for name, prefix, thinking in (("chatbot", _prefix_chat, False),
+                                   ("safety_guard", _prefix_refuse, True)):
         agents[name] = create_agent(
-            model=_build_llm(),
+            model=_build_llm(thinking=thinking),
             tools=[],
             middleware=[_TeamContext(prefix, own_messages=False), *_build_middleware(True, name)],
             state_schema=WorkerState,

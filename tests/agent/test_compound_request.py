@@ -321,7 +321,7 @@ def test_compose_merges_sources_even_if_the_llm_drops_them(monkeypatch):
     主编排漏抄一节时，记忆沉淀的出处（topic_sources 是从 answer 里抓 URL 的）和评测的
     must_have_sources 会一起静默失败 —— 而"少写了一节"看起来完全正常，没人会发现。
     """
-    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("合成后的一份答案，没写来源小节。"))
+    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("合成后的一份答案，没写来源小节。"))
     out = MA.compose_node(_synth_state())
     assert "https://nasa.gov/a" in out["answer"]
     assert "https://b.com/b" in out["answer"]
@@ -331,14 +331,14 @@ def test_compose_merges_sources_even_if_the_llm_drops_them(monkeypatch):
 def test_compose_falls_back_to_concatenation_on_empty_output(monkeypatch):
     """合成输出为空 → 退回直接拼接：分开看着乱，但内容全在。
     返回空串会让用户对着一个空白气泡，还往记忆里沉淀一条空记录。"""
-    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("   "))
+    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("   "))
     out = MA.compose_node(_synth_state())
     assert "研究报告正文" in out["answer"] and "观测计划正文" in out["answer"]
 
 
 def test_compose_appends_no_sources_section_when_there_are_none(monkeypatch):
     """两部分都没有 URL 时不该冒出一个空标题。"""
-    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("合成答案。"))
+    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("合成答案。"))
     s = MA.AgentState(request="x", subtasks=_synth_state().subtasks,
                       subtask_answers=["甲", "乙"])
     assert "📚 来源" not in MA.compose_node(s)["answer"]
@@ -350,7 +350,7 @@ def test_compose_single_part_is_verbatim_and_calls_no_llm(monkeypatch):
     改写会同时踩两件事：用户已经在流式里逐字看过这份正文了（改写后"看到的"和"存下的"
     对不上），以及评测锁在原文上的 H1 结构、来源小节、must_contain 特征词。
     """
-    def _boom():
+    def _boom(*a, **kw):
         raise AssertionError("单部分路径不该调 LLM")
     monkeypatch.setattr(MA, "_build_llm", _boom)
     s = MA.AgentState(request="木星大红斑是什么", next="research",
@@ -367,7 +367,7 @@ def test_compose_writes_the_conversation_once(monkeypatch):
     `_history_text` 会把前一份长报告当成"上一轮对话"喂给下一个专家，
     观测专家看到"木星已经研究过了"可能直接跳过 observe_sky（评测那关必挂）。
     """
-    monkeypatch.setattr(MA, "_build_llm", lambda: _FakeLLM("合成"))
+    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("合成"))
     out = MA.compose_node(_synth_state())
     assert len(out["conversation"]) == 2, out["conversation"]
     assert out["conversation"][0] == "用户：研究木星大红斑，然后今晚在北京看木星"

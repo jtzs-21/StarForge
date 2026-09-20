@@ -27,10 +27,21 @@ def _build_llm(thinking: bool = True) -> ChatDeepSeek:
     ThinkingOptions"，`chat_template_kwargs` / `enable_thinking` / `thinking_budget` 那些
     常见写法一律无效）。
 
-    只有团队总指挥用它（见 multiagent._build_team_graph）：总指挥是**唯一**会把多轮
-    assistant 消息连起来喂回去的调用点，而 thinking 模式要求历史里每一条 assistant
-    消息都是模型自己产出的 —— 库的"交接回执"和 worker 产出都是拼出来的，必然不满足，
-    直接 400。专家、评审、合成都是每轮新起一份提示词，不受这条约束，保持思考模式。
+    **谁该关思考**（2026-09-20 实测后定的，不是照默认值）：
+
+    - **总指挥**（见 multiagent._build_team_graph）必须关，且与技术无关：它是**唯一**
+      会把多轮 assistant 消息连起来喂回去的调用点，而 thinking 模式要求历史里每一条
+      assistant 消息都是模型自己产出的 —— 库的"交接回执"和 worker 产出都是拼出来的，
+      必然不满足，直接 400。
+    - **单轮直调的那几处**（compose / reviewer / safety_gate / memory_postprocess /
+      summarize）也该关，理由是**实测的耗时**：这些调用要么只吐一份小输出（评审的
+      JSON 判定）、要么是把已有内容重写一遍（合成），而思考模式会先在推理 token 上
+      烧掉几十秒。同一道复合题 A/B：`compose` 43.1s → **7.4s**、`reviewer` 13.6s →
+      **1.0s**，整轮 110.3s → **54.6s**（省掉整整一半）。这些点以前开着思考**只是
+      沿用了默认值** —— 关总指挥的真实理由（躲 400）根本不适用于它们，从没量过值不值。
+    - **专家与记忆 agent 保持开着**：它们产出的是用户真正读的正文/摘要，思考对质量的
+      贡献没有量过，**代价是团队那 50 秒**。要动它得先有一组质量对照，那是另一件事
+      （见 docs/changes/2026-09-20-多部分并行.md 的"未做"一节）。
     """
     extra = {} if thinking else {"extra_body": {"thinking": {"type": "disabled"}}}
     return ChatDeepSeek(

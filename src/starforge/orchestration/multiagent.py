@@ -560,7 +560,7 @@ def safety_gate_node(state: AgentState) -> dict:
     漏放的那一条由总指挥提示词里保留的那句残留红线说明兜第二层。
     """
     prompt = SAFETY_GATE_SYSTEM + f"\n\n用户请求：{state.request}{_history_text(state)}"
-    data = extract_json(_build_llm().invoke(prompt).content)
+    data = extract_json(_build_llm(thinking=False).invoke(prompt).content)
     if not isinstance(data, dict):
         logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）")
         return {}
@@ -583,7 +583,7 @@ def refuse_node(state: AgentState) -> dict:
     走 LLM 而非固定字符串：stream_answer 靠节点的模型调用出字，纯 return dict 节点
     在 Web 端不出字；refuse_node 用 LLM 生成天然被流式放行，且 /api/ask 与 eval 都能拿到 answer。
     """
-    llm = _build_llm()
+    llm = _build_llm(thinking=False)
     out: dict = {}
     try:
         resp = llm.invoke([
@@ -653,7 +653,7 @@ def reviewer_node(state: AgentState) -> dict:
     流的是每次 LLM 调用的 token —— 被否决那轮的正文已发出、收不回，前端会把多轮
     回答串进同一气泡。所以评审只记日志 + 未通过时附在回答末尾，回答照常沉淀。
     """
-    llm = _build_llm()
+    llm = _build_llm(thinking=False)
     # 循环模式评审的是**合成结果**：它的路由是第一个子任务的，拿那个标准（比如"是否有来源"）
     # 去评一份「研究+观测」的合并答案会给出跑偏建议。
     criteria = _SYNTHESIS_CRITERIA if _is_loop(state) else _REVIEW_CRITERIA.get(
@@ -720,7 +720,7 @@ def memory_postprocess_node(state: AgentState) -> dict:
     """
     if _use_memory_agent(state):
         return {"save_type": "skip", "profiles": []}
-    llm = _build_llm()
+    llm = _build_llm(thinking=False)
     old_text = state.old_memory
 
     prompt = (
@@ -882,7 +882,7 @@ def summarize_node(state: AgentState) -> dict:
         return {}
     recent = conv[-2:]  # 保留最近一轮（用户+助手）
     old = state.summary
-    llm = _build_llm()
+    llm = _build_llm(thinking=False)
     resp = llm.invoke(
         "你是对话摘要助手。把下面这段对话历史压缩成精炼摘要，"
         "保留关键信息、用户偏好、已解决问题的结论：\n"
@@ -1546,7 +1546,7 @@ def _synthesize(state: AgentState, parts: list[str]) -> str:
         + f"\n\n用户原始请求：{state.request}\n\n各部分专家产出：\n"
         + "\n\n".join(blocks)
     )
-    answer = (_build_llm().invoke(prompt).content or "").strip()
+    answer = (_build_llm(thinking=False).invoke(prompt).content or "").strip()
     if not answer:
         # 合成失败 → 退回拼接：分开看着乱，但**内容全在**。
         # 返回空答案会让用户对着一个空白气泡，且记忆里沉淀的是一条空串。

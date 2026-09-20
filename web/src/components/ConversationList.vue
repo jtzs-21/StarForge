@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 import {
-  newSession, removeSession, renameSession, sessionTime, sessionTitle,
+  isExpired, newSession, removeSession, renameSession, sessionTime, sessionTitle,
   sortedSessions, state, switchTo,
 } from '../store'
 import type { Session } from '../types'
@@ -117,29 +117,42 @@ async function onDelete(id: string, ev: Event) {
           v-for="s in shown"
           :key="s.id"
           class="item"
-          :class="{ active: s.id === state.curId }"
+          :class="{ active: s.id === state.curId, expired: isExpired(s) }"
           @click="onPick(s.id)"
         >
-          <!-- 改名态：直接在这行里换成输入框。回车确认、Esc 取消、失焦也算确认 ——
-               失焦时静默丢弃用户刚打的字会让人莫名其妙，而"点走"本身就是一种确认。 -->
-          <input
-            v-if="editingId === s.id"
-            :ref="bindEditBox"
-            v-model="editTitle"
-            class="item-edit"
-            type="text"
-            placeholder="会话名称"
-            @click.stop
-            @keydown.enter.prevent="commitRename()"
-            @keydown.esc.prevent="cancelRename()"
-            @blur="commitRename()"
-          >
-          <!-- 双击进入改名：列表里没有多余的按钮，也不占横向空间 -->
-          <button v-else class="item-title" @dblclick.stop="startRename(s)">
-            <span v-if="s.id === state.curId" class="dot">●</span>
-            <span class="item-text">{{ sessionTitle(s) }}</span>
-          </button>
-          <span v-if="editingId !== s.id" class="item-meta">{{ sessionTime(s) }}</span>
+          <!-- 标题与时间**分两行**：时间补上年月日之后一行放不下，硬挤会把标题压到
+               只剩几个字 —— 而标题才是辨认会话的主要线索。侧栏 300px，两行绰绰有余。 -->
+          <div class="item-main">
+            <!-- 改名态：直接在这行里换成输入框。回车确认、Esc 取消、失焦也算确认 ——
+                 失焦时静默丢弃用户刚打的字会让人莫名其妙，而"点走"本身就是一种确认。 -->
+            <input
+              v-if="editingId === s.id"
+              :ref="bindEditBox"
+              v-model="editTitle"
+              class="item-edit"
+              type="text"
+              placeholder="会话名称"
+              @click.stop
+              @keydown.enter.prevent="commitRename()"
+              @keydown.esc.prevent="cancelRename()"
+              @blur="commitRename()"
+            >
+            <!-- 双击进入改名：列表里没有多余的按钮，也不占横向空间 -->
+            <button v-else class="item-title" @dblclick.stop="startRename(s)">
+              <span v-if="s.id === state.curId" class="dot">●</span>
+              <span class="item-text">{{ sessionTitle(s) }}</span>
+            </button>
+            <span v-if="editingId !== s.id" class="item-meta">
+              <span>{{ sessionTime(s) }}</span>
+              <!-- 后端上下文已被 TTL 清掉：界面上历史还在，但 agent 不记得了 ——
+                   不标出来的话用户要白问一句才发现。 -->
+              <span
+                v-if="isExpired(s)"
+                class="tag-expired"
+                title="超过 30 天没有使用，后端已清理这段对话的上下文 —— 继续对话时 agent 不会记得之前聊过什么"
+              >上下文已过期</span>
+            </span>
+          </div>
           <button
             v-if="editingId !== s.id"
             class="item-action" title="重命名会话"
@@ -257,10 +270,13 @@ async function onDelete(id: string, ev: Event) {
   from { transform: scaleY(0.2); opacity: 0; }
   to   { transform: scaleY(1); opacity: 1; }
 }
+/* 标题 + 时间两行。`min-width: 0` 是必需的：不加的话 flex 子项的默认
+   min-width:auto 会让超长标题把整行撑开，ellipsis 永远不生效。 */
+.item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .item-title {
-  flex: 1; display: flex; align-items: center; gap: 6px;
+  width: 100%; display: flex; align-items: center; gap: 6px;
   text-align: left; font-size: 13.5px; color: var(--color-text);
-  padding: 6px 4px; border-radius: var(--radius-sm);
+  padding: 3px 4px 0; border-radius: var(--radius-sm);
   overflow: hidden; white-space: nowrap;
 }
 .item.active .item-title { color: var(--color-accent); font-weight: 600; }
@@ -280,7 +296,20 @@ async function onDelete(id: string, ev: Event) {
   box-shadow: 0 0 0 3px var(--color-accent-subtle);
 }
 .item-text { overflow: hidden; text-overflow: ellipsis; }
-.item-meta { font-size: 11px; color: var(--color-text-muted); flex-shrink: 0; }
+.item-meta {
+  font-size: 10.5px; color: var(--color-text-muted);
+  padding: 0 4px 3px;
+  display: flex; align-items: center; gap: 6px;
+  overflow: hidden; white-space: nowrap;
+}
+/* 「上下文已过期」标签：只在后端检查点被 TTL 清掉时出现。用次要的告警色 ——
+   它不是错误，只是"接着聊不会记得之前"。 */
+.tag-expired {
+  font-size: 10px; line-height: 1.5;
+  padding: 0 5px; border-radius: 4px;
+  background: var(--color-danger-bg); color: var(--color-danger);
+  flex-shrink: 0;
+}
 .item-action {
   width: 24px; height: 24px; border-radius: 6px; flex-shrink: 0;
   display: flex; align-items: center; justify-content: center;

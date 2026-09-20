@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue'
-import { askStream, deleteThread } from './api'
+import { askStream, deleteThread, threadsExist } from './api'
 import { emptyStats } from './types'
 import type { Session, ToolResult } from './types'
 
@@ -56,6 +56,11 @@ export const state = reactive({
    * 的唯一权威，打印只是请求一个状态。
    */
   printIdx: null as number | null,
+  /**
+   * 后端上下文已经没了的会话 id（TTL 到期）。前端那条记录还在，agent 却失忆了 ——
+   * 列表里要标出来（见 refreshExpiry / isExpired）。
+   */
+  expired: {} as Record<string, boolean>,
 })
 
 let abortC: AbortController | null = null
@@ -240,6 +245,9 @@ export async function ask(text: string, appendUser = true): Promise<void> {
     state.status = ''
     abortC = null
     s.ts = Date.now()
+    // 这一轮成功到达后端 → 检查点已重新写上，"上下文已过期"不再成立，撤掉标记。
+    // 出错时**保留**：请求可能根本没发出去，后端那份上下文仍然是空的。
+    if (!s.messages[idx]?.error) state.expired[s.id] = false
     persist()
   }
 }
@@ -349,8 +357,39 @@ export function sessionTitle(s: Session): string {
   return first.length > 26 ? first.slice(0, 26) + '…' : first
 }
 
+/**
+ * 会话的最后活动时间，**带年月日**。
+ *
+ * 原先只给 `HH:MM`，跨天就分不清了 —— 而"这是哪天的会话"恰恰是用户在列表里
+ * 辨认它的主要线索（尤其是隔了几天回来找）。补成 `YYYY-MM-DD HH:MM`。
+ */
 export function sessionTime(s: Session): string {
-  return s.ts
-    ? new Date(s.ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-    : '--:--'
+  if (!s.ts) return '--'
+  const d = new Date(s.ts)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+
+/** 这个会话的**后端上下文**是不是已经没了（TTL 到期清掉，见 refreshExpiry）。 */
+export function isExpired(s: Session): boolean {
+  return state.expired[s.id] === true
+}
+
+/**
+ * 向后端问一遍"哪些会话的上下文已经没了"，标出来给用户看。
+ *
+ * **为什么需要**：会话**列表**存在浏览器 localStorage、会话**上下文**存在后端检查点。
+ * 检查点超过 30 天没用过会被 TTL 清掉，而列表里那条记录还在 —— 这时界面上历史
+ * 看着都在、agent 却完全不记得。不提示的话，用户要白问一句才发现。
+ *
+ * **查不出来就什么都不标**（`threadsExist` 失败时返回空对象）—— 宁可少提示，
+ * 也不要误报"已过期"。
+ */
+export async function refreshExpiry(): Promise<void> {
+  const ids = state.sessions.map(s => s.id)
+  if (!ids.length) return
+  const exists = await threadsExist(ids)
+  for (const id of ids) {
+    if (id in exists) state.expired[id] = !exists[id]
+  }
 }

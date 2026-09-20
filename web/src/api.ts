@@ -72,6 +72,24 @@ export async function* askStream(
  * 调用方都以为删成功了，而 Redis 里的检查点一个没动。
  * 这正是"界面删了、服务端还留着"那种孤儿会话的成因。
  */
+/**
+ * 批量问"这些会话在后端还有上下文吗"（检查点是否因 TTL 到期被清掉）。
+ *
+ * **查不出来时返回空对象**，调用方按"都还在"处理 —— 这个提示是锦上添花，
+ * 不该因为一次网络抖动就把整个会话列表标成过期。
+ */
+export async function threadsExist(ids: string[]): Promise<Record<string, boolean>> {
+  if (!ids.length) return {}
+  const resp = await fetch('/api/ask/threads/exists', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ thread_ids: ids.slice(0, 100) }),   // 后端上限 100
+  })
+  if (!resp.ok) return {}
+  const data = (await resp.json()) as { exists: Record<string, boolean> }
+  return data.exists ?? {}
+}
+
 export async function deleteThread(id: string): Promise<void> {
   const resp = await fetch('/api/ask/threads/' + encodeURIComponent(id), {
     method: 'DELETE', headers: authHeaders(),

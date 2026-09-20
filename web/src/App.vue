@@ -6,6 +6,7 @@ import MemoryModal from './components/MemoryModal.vue'
 import MotionNotice from './components/MotionNotice.vue'
 import Starfield from './components/Starfield.vue'
 import { initMotion } from './motion'
+import { refreshExpiry } from './store'
 
 const showMemory = ref(false)
 // 窄屏下侧栏默认收起，由聊天区标题栏的按钮唤出
@@ -15,6 +16,10 @@ const sidebarOpen = ref(false)
 // 否则会先按系统偏好渲染一帧静止画面，再跳成动效。
 // shell.ts 的 canAnimate 依赖它同步下来的 systemReduces，所以必须排在子组件之前。
 initMotion()
+
+// 启动时问一次"哪些会话的后端上下文已经没了"（检查点被 TTL 清掉），列表里标出来。
+// **不 await**：这是锦上添花的提示，不该拖慢首帧；查不出来时 store 那边什么都不标。
+void refreshExpiry()
 </script>
 
 <template>

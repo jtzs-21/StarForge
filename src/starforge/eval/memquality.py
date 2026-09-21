@@ -144,7 +144,11 @@ def sandbox(name: str, keep: bool = False):
             logger.warning("沙箱来源行清理失败（scope=%s）: %s", name, exc)
         if not keep and name.startswith(SANDBOX_PREFIX):
             try:
-                from starforge import store
+                # 必须是 `starforge.core.store`：写成 `from starforge import store` 会抛
+                # ImportError，被下面那个 except 吞成一条 warning —— 于是**集合从不 drop**。
+                # 症状是静默的：每跑一次测量就往 Milvus 留 4 fixture × repeat × 2 个集合
+                # （本体 + mem0 懒建的 `<名字>_entities`），实测跑满 11 轮攒了 22 个。
+                from starforge.core import store
                 client = store.get_client()
                 client.drop_collection(name)
                 # mem0 会在首次写入时懒建一张 `<集合名>_entities` 的实体表

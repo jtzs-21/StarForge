@@ -12,6 +12,9 @@ from langchain_deepseek import ChatDeepSeek
 from starforge.config import settings
 from starforge.middleware.logger import make_model_log, tool_monitor, usage_log
 from starforge.middleware.safety import safety_middleware
+# 「什么不该进长期记忆」的规则从记忆层引入、**不在这里再写一版**：
+# 压缩层与提取层各维护一份枚举，正是这条泄漏的成因（两边都漏掉了「黎明前升起」）。
+from starforge.sources.memory import DURABLE_ONLY_RULE
 from starforge.tools.calendar_tools import get_date_info
 from starforge.tools.memory_tools import memory_save, memory_search
 from starforge.tools.nasa_tools import nasa_apod, nasa_neo
@@ -266,8 +269,8 @@ def build_memory_creator():
         system_prompt=(
             "你是记忆创建专家。用户会给你一段研究回答，请**压缩成精炼摘要**后存入记忆库。\n"
             "务必保留：核心结论、关键数据、重要发现；能覆盖问题即可，**不要过度展开**。\n"
-            "只写知识本身 —— 不要保留 Markdown 标题、列表符号、来源小节或 URL；\n"
-            "不要写时效数据（日期、某点几分、今晚可见、月相、照明度、观测角度）。\n"
+            "只写知识本身 —— 不要保留 Markdown 标题、列表符号、来源小节或 URL。\n"
+            + DURABLE_ONLY_RULE + "\n"
             "处理完后调用 memory_save(content=处理后内容, topic=主题) 工具存入记忆库。"
         ),
     )
@@ -289,8 +292,8 @@ def build_memory_updater():
             "你是记忆更新专家。用户会给你旧记忆和新内容。\n"
             "请把两者**合并**成一个更完整、更精炼的版本：保留旧记忆的重要信息，"
             "补上新内容的增量，去掉重复。核心结论、关键数据、重要发现不能丢。\n"
-            "只写知识本身 —— 不要保留 Markdown 标题、列表符号、来源小节或 URL；\n"
-            "不要写时效数据（日期、某点几分、今晚可见、月相、照明度、观测角度）。\n"
+            "只写知识本身 —— 不要保留 Markdown 标题、列表符号、来源小节或 URL。\n"
+            + DURABLE_ONLY_RULE + "\n"
             "合并完后调用 memory_save(content=合并后内容, topic=主题) 工具存入记忆库。"
         ),
     )

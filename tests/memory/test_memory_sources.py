@@ -73,6 +73,34 @@ def test_empty_sources_do_not_clobber_existing(monkeypatch, tmp_path):
     srcs, _ = M.load_topic_sources("潮汐锁定")
     assert srcs == ["https://a.example/1"], "空来源把已有来源清掉了"
 
+# ── 写入前的时效闸（`save_research` 内部） ────────────────────────────────
+
+def test_ephemeral_only_content_is_not_written(monkeypatch, tmp_path):
+    """整段都是时效数据 → 一条都不写，**且不调 mem.add**。
+
+    这是这道闸存在的理由：`今晚 22:47 木星中天` 对明天没有意义。不调 mem.add 同时
+    堵住了"提炼为空 → 兜底 `infer=False` 存原文"那条降级路径。
+    """
+    sink = _patch(monkeypatch, tmp_path)
+    n = M.save_research("木星观测",
+                        "- 中天时间：2026年9月11日 22:47\n- 高度角：52°，方位角：168°")
+    assert n == 0, f"纯时效内容写进去了: {sink}"
+    assert sink == [], f"不该调 mem.add: {sink}"
+
+def test_short_but_durable_remnant_is_still_written(monkeypatch, tmp_path):
+    """**回归闸**：删掉时效句后剩下的短正文必须照写。
+
+    阈值只挡"过滤完几乎为空"，**不挡"短"**。曾取 80 字（约两三句完整话），实测把
+    `木星是太阳系最大行星。` 这种真知识一起丢掉了 —— 违反"错误代价不对称"：
+    漏一句时效可逆，误杀一段真知识不可逆。现在的值是照 mem0 官方 `is_meaningful()`
+    的 `< 5` 取的。
+    """
+    sink = _patch(monkeypatch, tmp_path)
+    n = M.save_research("木星", "木星是太阳系最大行星。今晚 04:51 木星中天，高度角 21°。")
+    assert n == 1, f"短但真实的耐久内容被丢弃了: {sink}"
+    assert "木星是太阳系最大行星" in sink[0]["text"], sink
+    assert "04:51" not in sink[0]["text"], "时效句没被过滤掉"
+
 def test_sources_are_scoped(monkeypatch, tmp_path):
     """同一主题名在不同 scope 下互不可见 —— 评测沙箱靠这个隔离。"""
     _patch(monkeypatch, tmp_path)

@@ -40,6 +40,7 @@ _mem0_main.lemmatize_for_bm25 = lambda text: text
 
 from starforge.core import store
 from starforge.core.cache import _embed, cache_get, cache_set, invalidate_qa_for_topic
+from starforge.core.textutil import MIN_KEEP_CHARS, prefilter_for_memory
 from starforge.config import settings
 
 logger = logging.getLogger("starforge")
@@ -146,10 +147,33 @@ def reset_memory() -> None:
 # L2 长期记忆（Mem0 + Milvus）
 # ============================================================
 
-_EXTRACT_INSTRUCTIONS = """请遵守以下规则（与上面的抽取要求冲突时，以本节为准）：
+# 「什么不该进长期记忆」的**唯一**出处。
+#
+# 压缩层（`orchestration/agents.build_memory_creator` / `build_memory_updater`）与
+# 提取层（下面的 `_EXTRACT_INSTRUCTIONS`）**共用这一份**，不再各写一版。
+# 分家的代价实测过：两边各写一份枚举式黑名单，都漏掉了「当日值日星宿为心宿」
+# 「木星为黎明前升起天体」「秋分后观测条件好转」—— 于是同一轮回答在压缩层放行、
+# 提取层也放行，一路漏进长期记忆。而那份「木星为黎明前升起天体」明天就不成立，
+# 却会**永久**错下去。
+#
+# 为什么写成原则而不是继续加词：时效性是**语义属性**，不是字面特征。同一个日期
+# 在「1934 年出生于布鲁克林」里是永久事实、在「2026年9月10日月照97%」里才是时效；
+# 而「黎明前升起」这种一个日期都没有。黑名单永远列不全 —— 实测两版正则扫全库，
+# 两版都错。所以给模型一条**能判**的规则，再举正反例校准。
+#
+# 措辞参考 mem0 官方 memory-triage 的立场：时间戳"永远不该单独成条，但**应当用来
+# 锚定**其他事实"；以及 Workday 的实测结论 —— "durable fact vs passing state"
+# 是他们五个判据里影响最大的一个（去掉它质量掉约 18%），而那是语义判断，规则做不了。
+DURABLE_ONLY_RULE = """丢弃「真值会随时间改变、或只对某个具体时刻成立的陈述」。
+判据是**明天再看还对不对**，不是"有没有出现日期"：
+  该丢：今晚 21:37 木星升起 / 当日值日星宿为心宿 / 木星为黎明前升起天体 / 秋分后观测条件好转
+  该留：2025 年《PNAS》发表祝融号研究 —— 日期是**发现时间**，事实本身不会变
+        （日期应当用来**锚定**事实，而不是当作删除信号）"""
+
+_EXTRACT_INSTRUCTIONS = f"""请遵守以下规则（与上面的抽取要求冲突时，以本节为准）：
 1. **必须用中文输出**，不得把内容翻译成英文。
-2. 必须丢弃：时效数据（日期、某点几分、今晚可见、月相、照明度、观测角度）、
-   工具执行叙述（"我来搜索/正在联网/根据搜索结果"）、寒暄、与主题无关的旁支。
+2. {DURABLE_ONLY_RULE}
+   另外必须丢弃：工具执行叙述（"我来搜索/正在联网/根据搜索结果"）、寒暄、与主题无关的旁支。
 3. **绝不泛化**：专有名词、编号、数值、年份、量词一律原样保留 ——
    写"跨度约 13000 公里"不写"尺度很大"；写"发现于 1752 年"不写"十八世纪中叶"；
    数值要精确，"416 页"不写"约 400 页"。
@@ -171,6 +195,12 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
 
     三道保险：重试 3 次、提炼为空则用 `infer=False` 补存原文、写入后 flush。
     返回的是 mem0 真正写入的条数，不是"打算写"的 —— 调用方要打实数。
+
+    **写入前先过一道行级时效闸**（`prefilter_for_memory`）。位置在这里而不是调用方，
+    是因为本函数是**唯一**写向量库的入口 —— 生产路径（`memory_save` 工具）、评测路径、
+    种子路径全汇聚于此，改一处全覆盖。mem0 官方也明确它自己不做服务端过滤
+    （"all filtering happens in your application code before `m.add()`"），
+    且写入前过滤比检索后过滤省约 90% 的 embedding token。
     """
     texts = content if isinstance(content, list) else split_text(content)
     mem = _get_memory()
@@ -179,6 +209,25 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
         text = (raw or "").strip()
         if not text:
             continue
+        filtered, dropped = prefilter_for_memory(text)
+        if dropped:
+            # **正常删除路径也要打日志**：只在"整段跳过"时打的话，日志里看不到闸门
+            # 到底有没有在干活 —— 实测踩过这个坑：端到端跑完 grep 不到任何过滤记录，
+            # 无法区分"闸门没触发"和"删了几句但没留痕"。
+            logger.info("记忆沉淀：过滤掉 %d 条时效/叙述内容（%d 字 → %d 字，主题「%s」）",
+                        dropped, len(text), len(filtered), topic)
+        if not filtered:
+            logger.info("记忆沉淀：整段都是时效数据/工具叙述（主题「%s」），不写库", topic)
+            continue
+        # **闸门只在"确实删掉过实质行"时才判剩余量**。不这么限定的话，去项目符号会把
+        # `- 事实一\n- 事实二` 这类正常短输入削到阈值以下而误杀（`tests/memory/
+        # test_memory_sources.py` 用的正是这种形态）。语义是"这一块本来是不是一次性的"，
+        # 而"删掉过时效行/叙述行"才是这个判断的依据，长度只是它的佐证。
+        if dropped and len(filtered) < MIN_KEEP_CHARS:
+            logger.info("记忆沉淀：过滤掉 %d 行时效/叙述内容后仅剩 %d 字（主题「%s」），"
+                        "判定无可沉淀内容", dropped, len(filtered), topic)
+            continue
+        text = filtered
         for attempt in range(3):  # 网络抖动重试（连接 DeepSeek/DashScope 偶发失败）
             try:
                 result = mem.add(

@@ -1,67 +1,52 @@
 """多部分请求（总指挥派多个专家）的接线、还原与合成。全部离线，不调 LLM。
 
-这一版的总指挥是 langgraph-supervisor 的 `create_supervisor`：**没有事先的计划**，
-每一步由它看完全部已有产出后再决定下一个交给谁。所以这里要测的不再是"规划解析"，
-而是**从消息流里还原事实**这件事 —— 还原错了不会报错，只会让答案少一半，
-或把"已交接给 supervisor"这句系统话当成专家报告拼进最终答案。
+总指挥现在是 **subagents pattern** 下的一个 `create_agent`：七个专家是它手里的**工具**
+（`_worker_tool` 包出来的 `transfer_to_<worker>`），**没有事先的计划**，每一步由它看完
+全部已有产出后再决定下一个交给谁。
+
+所以一次交接在这份消息流里就是：**一条带 tool_call 的 AIMessage + 一条作为答复的
+ToolMessage**。要测的不再是"规划解析"，而是**从消息流里还原事实**这件事 —— 还原错了
+不会报错，只会让答案少一半。
 """
 
 import asyncio
+import inspect
 import time
 
-from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain.agents import create_agent
+from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 import starforge.orchestration.multiagent as MA
 
-_HANDOFF = {"__handoff_destination": "researcher"}
-_HANDOFF_BACK = {"__is_handoff_back": True}
 
-
-def _sup(text, tool=None, cid="c0"):
-    """总指挥的一条消息（正文 = 它给下一个专家的任务）。"""
-    calls = [{"name": tool, "args": {}, "id": cid}] if tool else []
+def _sup(text="", tool=None, cid="c0", task=None):
+    """总指挥的一条消息。带 `tool` 时 = 它调了一次 worker 工具，任务在**参数**里。"""
+    calls = []
+    if tool:
+        calls = [{"name": tool, "args": ({} if task is None else {"task": task}), "id": cid}]
     return AIMessage(content=text, tool_calls=calls)
 
 
-def _handoff(worker="researcher", cid="c0", task=""):
-    """交接工具的回执 —— 唯一能证明"控制权真的交给了 worker"的消息，任务也挂在它上面。"""
-    return ToolMessage(content=f"Successfully transferred to {worker}", name=f"transfer_to_{worker}",
-                       tool_call_id=cid, artifact={"task": task},
-                       response_metadata={"__handoff_destination": worker})
-
-
-def _handoff_back(worker):
-    """库自动加的"交回总指挥"回执对。**正文是系统话，不是专家报告。**"""
-    return AIMessage(content=f"Transferring back to supervisor", name=worker,
-                     response_metadata=_HANDOFF_BACK)
-
-
-def _handoff_back_tool(worker):
-    return ToolMessage(content="Successfully transferred back to supervisor",
-                       name="transfer_back_to_supervisor", tool_call_id="b1",
-                       response_metadata=_HANDOFF_BACK)
-
-
-def _worker(worker, text):
-    return AIMessage(content=text, name=worker)
+def _worker_reply(worker, text, cid="c0"):
+    """worker 工具的**返回值** —— 专家的正文就是以 ToolMessage 的形式回到总指挥历史里的。"""
+    return ToolMessage(content=text, name=f"transfer_to_{worker}", tool_call_id=cid)
 
 
 # ── 交接轨迹还原 ──────────────────────────────────────────────────────────
 
 def test_transcript_pairs_task_with_answer_in_order():
-    """轨迹必须**顺序扫一遍**：任务挂在交接回执上，产出在交接**之后**。
-    分开过滤就配不上对 —— 两个部分的答案会互换，而答案看起来完全正常。"""
+    """轨迹必须按发生顺序配对：任务在工具**参数**里，答复是那条**ToolMessage**。
+    配错了不会报错 —— 两个部分的答案会互换，而答案看起来完全正常。"""
     msgs = [
         AIMessage(content="用户问题"),
-        _sup("", "transfer_to_researcher", "c1"), _handoff("researcher", "c1", "研究木星大红斑。"),
-        _worker("researcher", "研究报告正文"),
-        _handoff_back("researcher"), _handoff_back_tool("researcher"),
-        _sup("", "transfer_to_observer", "c2"), _handoff("observer", "c2", "今晚在北京几点看木星。"),
-        _worker("observer", "观星计划正文"),
-        _handoff_back("observer"), _handoff_back_tool("observer"),
+        _sup("", "transfer_to_researcher", "c1", task="研究木星大红斑。"),
+        _worker_reply("researcher", "研究报告正文", "c1"),
+        _sup("", "transfer_to_observer", "c2", task="今晚在北京几点看木星。"),
+        _worker_reply("observer", "观星计划正文", "c2"),
         _sup("已完成。"),
     ]
     out = MA._read_transcript(msgs)
@@ -71,47 +56,49 @@ def test_transcript_pairs_task_with_answer_in_order():
 
 
 def test_transcript_does_not_take_the_task_from_supervisor_prose():
-    """任务**只**认交接工具的参数，不认总指挥消息的正文。
+    """任务**只**认工具的 `task` 参数，不认总指挥消息的正文。
 
-    曾经从正文里取任务，结果实测时总指挥在正文里只写了一句"我会按顺序处理这两个部分"，
-    两个专家各收到同一句废话、双双答不出来，而整条链路**不报任何错**。任务改成工具参数
-    之后，正文里那些过渡话完全不该被当成任务。
+    曾经从正文里取任务，实测时总指挥在正文里只写了一句"我会按顺序处理这两个部分"，
+    两个专家各收到同一句废话、双双答不出来，而整条链路**不报任何错**。
     """
-    msgs = [
-        _sup("我会按顺序处理这两个部分。", "transfer_to_researcher", "c1"),
-        _handoff("researcher", "c1", task="研究木星大红斑的最新进展。"),
-    ]
-    out = MA._read_transcript(msgs)
+    out = MA._read_transcript([
+        _sup("我会按顺序处理这两个部分。", "transfer_to_researcher", "c1",
+             task="研究木星大红斑的最新进展。"),
+        _worker_reply("researcher", "报告", "c1"),
+    ])
     assert out[0]["task"] == "研究木星大红斑的最新进展。", out
 
-    # 回执上没带任务（比如模型用了库自带的交接工具）→ 认成空，由调用方回落原始请求，
-    # 而不是把总指挥的过渡话当任务
-    out2 = MA._read_transcript([_sup("我会按顺序处理。", "transfer_to_researcher", "c1"),
-                                _handoff("researcher", "c1")])
+    # 参数里没带 task → 记成空，由调用方回落原始请求；**不能**把正文的过渡话当任务
+    out2 = MA._read_transcript([
+        _sup("我会按顺序处理这两个部分。", "transfer_to_researcher", "c1"),
+        _worker_reply("researcher", "报告", "c1"),
+    ])
     assert out2[0]["task"] == "", out2
 
 
-def test_transcript_skips_handoff_back_messages():
-    """交接回执与专家产出**同名**（都是 `name=<worker>`），只能靠 `__is_handoff_back` 区分。
+def test_supervisor_closing_is_not_mistaken_for_an_expert_report():
+    """专家的正文是 **ToolMessage**，总指挥的收尾是 **AIMessage**；两者不能混。
 
-    不跳过的后果：回执正文 "Transferring back to supervisor" 被当成专家报告，
-    合成时混进最终答案，且它没有任何内容 —— 用户看到一句系统话。
+    旧版这两个**同名**（都叫 `name=<worker>`），只能靠库塞的 `__is_handoff_back` 标记
+    区分 —— 不跳过的后果是把 "Transferring back to supervisor" 那句系统话当成专家报告
+    拼进最终答案。现在形状本身就分开了：工具返回值是 `type == "tool"`，
+    `_supervisor_final` 只认 `type == "ai"`，天然不会认领。
     """
     msgs = [
-        _sup("任务", "transfer_to_researcher", "c1"), _handoff("researcher", "c1"),
-        _handoff_back("researcher"), _handoff_back_tool("researcher"),
-        _worker("researcher", "真正的报告"),
+        _sup("", "transfer_to_researcher", "c1", task="任务"),
+        _worker_reply("researcher", "真正的报告", "c1"),
     ]
-    out = MA._read_transcript(msgs)
-    assert len(out) == 1, out
-    assert out[0]["answer"] == "真正的报告", out
+    assert MA._supervisor_final(msgs) == "", "把专家正文当成总指挥的收尾话了"
+    # 总指挥自己说的话仍然取得到
+    msgs.append(AIMessage(content="以上就是全部内容。", name="supervisor"))
+    assert MA._supervisor_final(msgs) == "以上就是全部内容。"
 
 
 def test_transcript_ignores_supervisor_closing_without_new_handoff():
-    """总指挥的收尾消息没有 name，**不能**生成一条新记录。"""
+    """总指挥的收尾消息没有 tool_call，**不能**生成一条新记录。"""
     msgs = [
-        _sup("", "transfer_to_researcher", "c1"), _handoff("researcher", "c1", "任务"),
-        _worker("researcher", "报告"),
+        _sup("", "transfer_to_researcher", "c1", task="任务"),
+        _worker_reply("researcher", "报告", "c1"),
         _sup("以上就是全部内容。"),
     ]
     out = MA._read_transcript(msgs)
@@ -124,79 +111,59 @@ def test_transcript_is_empty_when_nothing_was_handed_off():
 
 
 def test_worker_task_is_the_message_just_before_the_handoff():
-    """第二个 worker 拿到的必须是**它自己**的任务，不是第一个那份、也不是交接回执里的
-    那句 "Transferring back to supervisor"。"""
+    """第二个 worker 拿到的必须是**它自己**的任务，不是第一个那份。"""
     msgs = [
-        _sup("", "transfer_to_researcher", "c1"), _handoff("researcher", "c1", "第一个任务"),
-        _worker("researcher", "第一份报告"),
-        _handoff_back("researcher"), _handoff_back_tool("researcher"),
-        _sup("", "transfer_to_observer", "c2"), _handoff("observer", "c2", "第二个任务"),
+        _sup("", "transfer_to_researcher", "c1", task="第一个任务"),
+        _worker_reply("researcher", "第一份报告", "c1"),
+        _sup("", "transfer_to_observer", "c2", task="第二个任务"),
+        _worker_reply("observer", "", "c2"),
     ]
     out = MA._read_transcript(msgs)
     assert out[-1] == {"worker": "observer", "task": "第二个任务", "answer": ""}, out
 
 
-def test_handoff_tool_carries_the_task_as_a_required_argument():
-    """交接工具的 `task` 必须是**必填参数**（schema 层强制）。
+def test_worker_tool_carries_the_task_as_a_required_argument():
+    """worker 工具的 `task` 必须是**必填参数**（schema 层强制）。
 
-    这是这次改动的全部意义：靠提示词要求模型"把任务写进消息正文"实测不可靠 ——
-    它会写"我会按顺序处理这两部分"。做成必填参数之后，模型要么填，要么调不出这个工具。
+    靠提示词要求模型"把任务写进消息正文"实测不可靠 —— 它会写"我会按顺序处理这两部分"，
+    专家双双收到废话而**整链不报错**。做成必填参数之后，模型要么填，要么调不出这个工具。
+    （旧版要为此照着库的扩展点**定制**交接工具、绕开它自带那个不带参数的版本；
+    现在是普通 `@tool`，签名天然如此。）
     """
-    names = {t for t in MA._handoff_tool("researcher", "研究员").args}
+    t = MA._worker_tool("researcher", "研究员")
+    names = set(t.args)
     assert "task" in names, names
     # 注入的两个参数不该出现在模型看到的 schema 里
-    assert not names & {"state", "tool_call_id"}, names
-    args = MA._handoff_tool("researcher", "研究员").args
-    assert "task" in args and args["task"].get("type") == "string", args
+    assert not names & {"state", "config"}, names
+    assert t.args["task"].get("type") == "string", t.args
 
 
-def test_handoff_tool_survives_other_tool_calls_in_the_same_turn():
-    """模型在同一轮里除了交接还调了别的工具时，消息历史必须仍然合法。
+def test_worker_tool_is_a_plain_async_tool():
+    """worker 工具是个**普通 async 工具**，不做任何消息历史手术。
 
-    不处理的话那条助手消息里剩下的 tool_call 没有对应的 ToolMessage，LangGraph 下一步
-    直接抛 INVALID_CHAT_HISTORY，**整轮中断**（实测 v2-compound-11 就是这么挂的）。
+    旧版的定制交接工具返回 `Command(update={"messages": ...})`，还得把"同轮其它
+    tool_call"从那条助手消息里**摘掉** —— 不摘就 `INVALID_CHAT_HISTORY`（实测
+    v2-compound-11 就是这么挂的），而那段摘除逻辑是从库源码里抄来的。
 
-    为什么不能指望 API 挡住：`parallel_tool_calls=False` 官方文档写明**只对 OpenAI /
-    Anthropic 生效**，DeepSeek 照发多个 tool_call。所以只能在工具里自己兜。
+    现在返回值就是专家的正文，由 ToolNode 包成 ToolMessage；一次调多个工具本来就合法，
+    那段摘除逻辑连同它的坑一起消失。**必须是 async** —— 里面要 await 专家的图。
     """
-    t = MA._handoff_tool("researcher", "研究")
-    last = AIMessage(content="先声明再交接", tool_calls=[
-        {"name": "declare_parts", "args": {"count": 2}, "id": "other"},
-        {"name": "transfer_to_researcher", "args": {"task": "查木星"}, "id": "mine"},
-    ])
-    cmd = t.func(task="查木星", state={"messages": [AIMessage(content="用户问题"), last]},
-                 tool_call_id="mine")
-    msgs = cmd.update["messages"]
-    # 最后两条必须是"只含交接这一个 call"的助手消息 + 它的回执
-    tail_ai, tail_tool = msgs[-2], msgs[-1]
-    assert [tc["id"] for tc in tail_ai.tool_calls] == ["mine"], tail_ai.tool_calls
-    assert tail_tool.tool_call_id == "mine", tail_tool
-    assert not [tc for m in msgs for tc in (getattr(m, "tool_calls", None) or [])
-                if tc["id"] == "other"], "被摘掉的 tool_call 又留在了历史里"
-    # 除最后两条外，历史原样保留
-    assert msgs[0].content == "用户问题", msgs
+    t = MA._worker_tool("researcher", "研究员")
+    assert inspect.iscoroutinefunction(t.coroutine), "worker 工具要 await 专家图，必须是 async"
+    assert set(t.args) == {"task"}, f"除 task 外只该有注入参数: {set(t.args)}"
 
 
-def test_handoff_tool_keeps_the_plain_path_when_it_is_the_only_call():
-    """正常情况（一轮只有一个交接）不许改动历史 —— 多加节点会污染上下文。"""
-    t = MA._handoff_tool("researcher", "研究")
-    last = AIMessage(content="交出去", tool_calls=[
-        {"name": "transfer_to_researcher", "args": {"task": "查木星"}, "id": "mine"}])
-    cmd = t.func(task="查木星", state={"messages": [AIMessage(content="用户问题"), last]},
-                 tool_call_id="mine")
-    msgs = cmd.update["messages"]
-    assert len(msgs) == 3, msgs                       # 原两条 + 回执，没有额外重写
-    assert msgs[1] is last, "唯一的交接调用不该被重写成新对象"
-    assert cmd.update["task"] == "查木星"              # 任务走状态通道，worker 直接读
+def test_every_worker_has_a_tool_named_after_it():
+    """七个 worker 各有一个工具，名字与 `_TOOL_TO_WORKER` 对得上。
 
-
-def test_every_worker_has_a_handoff_tool_with_its_destination_marked():
-    """库要求**给全**定制交接工具（漏一个会在构图时抛）。
-    目标名写在 metadata 里 —— 库就是靠它认出"这是个交接工具"并替换掉自带那套的。"""
+    那张表是 `_read_transcript` 把"一次工具调用"还原成"派了哪位专家"的唯一依据 ——
+    对不上就还原不出轨迹，而**不会报错**，只会让答案少一半。
+    """
+    assert set(MA._TEAM_WORKERS) == set(MA._TOOL_TO_WORKER.values()), "映射表与 worker 对不上"
     for name in MA._TEAM_WORKERS:
-        t = MA._handoff_tool(name, MA._TEAM_EXPERTS[name])
+        t = MA._worker_tool(name, MA._TEAM_EXPERTS[name])
         assert t.name == f"transfer_to_{name}", t.name
-        assert t.metadata == {"__handoff_destination": name}, t.metadata
+        assert MA._TOOL_TO_WORKER[t.name] == name
 
 
 def test_routing_criteria_live_in_the_tool_descriptions():
@@ -209,7 +176,7 @@ def test_routing_criteria_live_in_the_tool_descriptions():
     """
     assert set(MA._TEAM_EXPERTS) == set(MA._TEAM_WORKERS), "每个 worker 都要有一条判据"
     for name, desc in MA._TEAM_EXPERTS.items():
-        t = MA._handoff_tool(name, desc)
+        t = MA._worker_tool(name, desc)
         assert desc in t.description, (name, t.description[:80])
         # 每条判据都要交代"什么时候用它"，光有名称不算判据
         assert len(desc) > 40, (name, desc)
@@ -247,9 +214,8 @@ def test_declared_parts_takes_the_latest_declaration():
 
 
 def _declare(parts):
-    """直接调工具函数，绕过注入参数（与交接工具那几条测试同一个手法）。"""
-    return MA.declare_parts.func(parts=parts, state={"messages": [AIMessage(content="用户问题")]},
-                                 tool_call_id="d1")
+    """直接调工具函数，绕过注入参数（与 worker 工具那几条测试同一个手法）。"""
+    return MA.declare_parts.func(parts=parts, tool_call_id="d1")
 
 
 def test_declare_parts_clamps_to_max_subtasks():
@@ -260,15 +226,19 @@ def test_declare_parts_clamps_to_max_subtasks():
     assert MA.declared_parts([_declared(99)]) == MA.MAX_SUBTASKS
 
 
-def test_declare_parts_ends_the_team_graph_with_the_plan():
-    """填出合法计划 → 工具返回 `Command(goto=END)`，把计划与回执一起交出去。
+def test_declare_parts_writes_the_plan_without_navigating():
+    """填出合法计划 → 把计划与回执交出去；**导航不归它管**。
 
-    这是并行的**发车信号**：那张图必须当场结束（否则总指挥会接着逐个交接，又变回串行），
-    而计划必须落在状态里（`team_node` 从那儿取）。
+    **它不再自己结束那张图**：`create_agent` 的路由只看工具的 `return_direct` 属性、
+    完全不看 `Command(goto=…)` —— 实测 `Command(goto=END)` 直接抛
+    `Expected to have a matching ToolMessage in Command.update`（旧版就是这么写的）。
+    提前结束改由 `_PlanStop` 中间件做，好处是**只在计划有效时**才停，
+    坏计划那条回落路径得以保留（见下一条）。
     """
     cmd = _declare([{"worker": "researcher", "task": "查木星"},
                     {"worker": "observer", "task": "看木星"}])
-    assert cmd.goto is MA.END, cmd.goto
+    # 库的 `Command` 把 `goto` 默认成空元组，所以判"没导航"要用 truthiness 而不是 `is None`
+    assert not cmd.goto, f"不该再自己导航（旧写法的 goto=END 会抛异常）: {cmd.goto!r}"
     assert [p["worker"] for p in cmd.update["plan"]] == ["researcher", "observer"]
     # 回执正文必须保持 `共 N 个部分`：declared_parts 靠它解析，而流式层靠它决定压不压制
     receipt = cmd.update["messages"][-1]
@@ -669,21 +639,37 @@ def test_single_part_request_keeps_the_expert_answer_verbatim(monkeypatch):
 # 现在没有包装层了：worker 直接就是 `create_agent` 图，它转发的是模型自己那条消息
 # （库的 `_make_call_agent` 也是这么做的）。这条测试钉住的就是这个形状。
 
+class _StreamingFake(BaseChatModel):
+    """会流式、且支持 `bind_tools` 的假模型 —— 好让假专家是个**真的 `create_agent`**。"""
+
+    text: str = ""
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+        for ch in self.text:
+            yield ChatGenerationChunk(message=AIMessageChunk(content=ch))
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.text))])
+
+    @property
+    def _llm_type(self) -> str:
+        return "streaming-fake"
+
+
 def _streaming_worker(name, text):
-    """与真实专家同形状的假 worker：内层真的流式调模型，返回时把那条消息**原样**带出来。"""
-    model = GenericFakeChatModel(messages=iter([AIMessage(content=text)]))
+    """与真实专家**同形状**的假 worker：**真的是 `create_agent` 图** + 会流式的假模型。
 
-    def node(state):
-        out = model.invoke([{"role": "user", "content": "问句"}])
-        # create_agent(name=...) 就是这么给产出盖名字的
-        out.name = name
-        return {"messages": [out]}
-
-    g = StateGraph(MA.WorkerState)
-    g.add_node(name, node)
-    g.add_edge(START, name)
-    g.add_edge(name, END)
-    return g.compile(name=name)
+    ⚠️ **不能用手搓的 `StateGraph`**：流式层判"这段 token 是谁的"读的是 metadata 里的
+    `lc_agent_name`，而那个名字是 `create_agent(name=…)` 绑在它产出的每个 run 上的 ——
+    手搓的图没有它，专家的正文会被当成"不认识来源"而丢弃，测试红得**与生产无关**。
+    """
+    return create_agent(model=_StreamingFake(text=text), tools=[], name=name,
+                        state_schema=MA.WorkerState)
 
 
 def test_expert_answer_reaches_the_stream_exactly_once(monkeypatch):

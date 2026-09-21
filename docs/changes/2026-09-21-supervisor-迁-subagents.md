@@ -1,0 +1,230 @@
+# 从 langgraph-supervisor 迁到 subagents pattern
+
+> 起因：日志里每建一次图就打一条 `create_react_agent` 弃用警告。查下去发现**我们站的库
+> 官方已声明不再维护**。
+>
+> 与 `docs/README.md` 的约定一致：**记的是那次为什么这么改**，路径与结论只在那次成立，
+> 看现状请以代码为准。
+
+---
+
+## 一、要解决什么问题
+
+### 1.1 那条警告不是我们的代码
+
+日志里每条消息（后降为每个进程一次）都会打：
+
+```
+LangGraphDeprecatedSinceV10: create_react_agent has been moved to `langchain.agents`.
+```
+
+**核过事实**：`src/` 里三处命中**全是注释**（解释这条警告从哪来），**没有一行调用**。
+我们自己的 agent 全部是 `langchain.agents.create_agent`
+（`orchestration/agents.py:8`、`orchestration/multiagent.py:25`）。
+
+调它的是库内部：`langgraph_supervisor/supervisor.py:431`。**改不了 —— 除非不用这个库。**
+
+### 1.2 库官方已声明不再维护
+
+官方迁移指南原文：**"The `langgraph-supervisor` package is no longer actively maintained."**
+官方 reference：*"for most use cases, we now recommend using the supervisor pattern directly
+through tools rather than using this library"*。
+
+硬数据（查自 PyPI）：最新版 **0.0.31，发布于 2025-11-19**（约 10 个月前），我们装的已是最新，
+版本号仍是 0.0.x。
+
+### 1.3 顺带能还掉三笔债
+
+`docs/changes/2026-09-20-langgraph-supervisor-迁移.md` 记录了三处**为适配这个库**做的妥协：
+
+| 妥协 | 当初为什么 | 迁移后 |
+|---|---|---|
+| 总指挥**必须关思考模式** | 库每交接一次塞一条**它自己拼的** assistant 消息，DeepSeek thinking 模式要求历史里每条 assistant 都是模型自己产出的 → 两条含一条伪造就必然 400 | 工具返回的是 `ToolMessage`，**没有伪造消息** → 约束的成因消失 |
+| `task` 必须做成交接工具的**必填参数** | 库自带 `transfer_to_X` **不带参数**，任务只能写在助手消息正文里，模型常写过渡话 → 专家收到废话，**整链不报错** | `@tool` 签名天然带参数 → 变回自然设计 |
+| 定制交接工具要**照抄库的 `_remove_non_handoff_tool_calls`** | 同一轮多个 tool_call 会 `INVALID_CHAT_HISTORY` | 普通工具调多个是正常的 → hack 消失 |
+
+### 1.4 预期收益要说清：**不保证路由变准**
+
+上一份迁移文档 §6.1 实测：换库后路由 **129/129 → 126/129**，漏的题**每轮都不一样**，
+补救（判据搬进工具描述、开回思考模式）都失败。该文档自己的结论：
+
+> 问题不在提示词措辞，在**机制** —— 旧版是**一次专一分类调用**，新版是让一个 react agent
+> 在三件事之间顺便挑工具。
+
+**subagents pattern 里总指挥仍然是个 react agent 挑工具**，所以这个漂移**可能持平、可能变好、
+也可能变坏**。它不是本次迁移的目标，是**必须测量的风险**（见 §五）。
+
+---
+
+## 二、怎么发现的
+
+### 2.1 先核事实：警告不是我们打的
+
+`grep create_react_agent src/` 三处命中**全是注释**；`langgraph_supervisor/supervisor.py:431`
+才是调用点。于是"消掉警告"= "不用这个库"。
+
+### 2.2 查库的维护状态
+
+官方迁移指南 + reference 两处原文（见 §1.2），加上 PyPI 的发布日期硬数据。
+
+### 2.3 第 0 步 spike：三个未知，动生产代码之前先测
+
+**两个未知猜错就要重写**，所以先写一次性脚本（离线、桩模型）实测。
+实测过程中又冒出**第三个**：
+
+| # | 未知 | 实测答案 |
+|---|---|---|
+| ① | `declare_parts` 的"从工具里提前结束 agent 循环"怎么做 | 见 §2.4 |
+| ② | 流式的子图路径标签变成什么样 | 见 §2.5 |
+| ③ | （实测中发现）`plan` 为什么落不进状态 | **必须给 `create_agent` 传 `state_schema`**，否则自造通道被静默丢弃 —— 第一版 spike 栽在这，差点得出"`return_direct` 也不行"的错误结论 |
+
+### 2.4 ① 提前结束：四种写法只有一种能用
+
+| 写法 | 结果 |
+|---|---|
+| (a) `Command(goto=END)`（**旧版就是这么写的**） | **直接抛异常** `Expected to have a matching ToolMessage in Command.update` |
+| (b) `return_direct=True` + 返回字符串 | 循环停 ✓，但 **`plan` 落不进状态** ✗ |
+| (c) middleware `wrap_tool_call` 返回 `Command(goto=END)` | **循环继续** ✗ |
+| (d) `return_direct=True` + 返回 `Command(update={plan, messages})` | 停 ✓ 且 plan ✓ |
+
+**但 (d) 还不够用**：`return_direct` 是**工具级静态属性**，坏计划也停 ——
+而旧版有一条"模型填坏 → 不给计划、回落成逐个交接"的兜底，循环一停这条就没了，
+`team_node` 拿到空轨迹 → `next` 回落 `chat` → **用户拿到空答案**。
+
+第二次 spike 找到并实测了替代机制：**普通工具 + `before_model` 中间件跳 end**
+（`hook_config(can_jump_to=["end"])`）。好计划停、坏计划照常继续 ✓。
+
+源码佐证（读本地装好的库）：`langchain/agents/factory.py:1674-1681` —— **只有某个 tool 的
+`return_direct=True` 时 `exit_node` 才进路由目标**；`factory.py:2011-2035` 的路由函数
+**只看 `return_direct`，完全不看 `Command(goto=…)`**。
+
+### 2.5 ② 流式归属：命名空间那条路断了
+
+用真的 `astream(stream_mode=["messages","custom"], subgraphs=True)` 把每个事件的
+`(path, langgraph_node, lc_agent_name)` 打出来。**实测形状**：
+
+| 场景 | path | 旧判据会怎么判 |
+|---|---|---|
+| 串行专家 | `('team:x', 'tools:<tool_call_id>')` | 第二段是**工具 id**，不是专家名 → 正文被**全部静默丢弃** |
+| 并行分支 | `('team:x', '1')` / `'2'` | — |
+| 总指挥自己 | `('team:x',)` | — |
+| 专家产出回流 | `('team:x',)` + `node == 'tools'` | 与流式正文**同一份内容**，不滤就重复一遍 |
+
+**`create_agent(name=…)` 会把名字绑到它产出的每个 run 上**，metadata 里直接读得到
+（`lc_agent_name`），**与嵌套层级无关** —— 这比解析命名空间稳得多。
+
+### 2.6 ③ 一个反直觉的坑：不能给 worker 传父 config
+
+`_run_worker`（并行那条路）**必须**传父 config（它在节点里手工调图，不传就换了回调链）。
+但工具这条**反过来**：传了父 config → 子运行的 metadata 被父的 `lc_agent_name` **覆盖成
+`supervisor`** → 专家的每个 token 都被判成总指挥而丢掉。
+
+两种写法都"看起来合理"，**只有把裸事件 dump 出来才看得见**。
+
+---
+
+## 三、怎么解决的
+
+### 3.1 三根柱子
+
+| 柱子 | 旧（`langgraph-supervisor`） | 新（subagents pattern） |
+|---|---|---|
+| 专家怎么被调 | `create_supervisor(agents=[...])` + 库生成的交接工具（无参数）→ 定制成带 `task` 的 `transfer_to_X`，返回 `Command(goto=worker, graph=PARENT)` | `_worker_tool()` 把每个 worker 包成普通 `@tool`：**调它 = 跑该专家**，返回值就是专家正文 |
+| 提前结束 | `declare_parts` 返回 `Command(goto=END)` | 普通工具写 `plan` + **`_PlanStop` 中间件**，只在计划有效时跳 end |
+| 轨迹还原 | `_read_transcript` 扫"交接回执 + 交回回执"，靠 `__is_handoff_back` 与 `artifact.task` | 扫 `tool_call` ↔ `ToolMessage` 配对，任务在**工具参数**里 |
+
+**顺带少掉三样**：`task` 必填的定制交接工具、从库源码抄来的"同轮多 tool_call 摘除"、
+消息历史里伪造的 assistant 消息。
+
+### 3.2 流式归属改写
+
+- 归属：读 metadata 的 `lc_agent_name`（命名空间那条路**保留作兜底**，测试里手搓的事件用它）。
+- 并行判据：`_is_parallel_branch` 从"第二段不是专家名、不是 supervisor"简化成
+  **"第二段不是 `tools`"** —— 现在第二段只剩 `tools` / 任务序号两种可能。
+
+### 3.3 几个"别顺手改"的地方
+
+- **`thinking=False` 保持不动**。约束的成因虽消失，但上一轮实测过"开回思考更差
+  （42/42/41，且复合题开始抛 `ValueError`）"。**是否开回思考是独立的一次实验** ——
+  混在地基迁移里，变好变坏都归因不清。
+- **`_run_plan` 的并行机制不删**。它不依赖那个库，且已有三条测试锁着并发/保序/失败隔离。
+- **工具名保留 `transfer_to_<worker>`**。它已经写进 `_TEAM_EXPERTS` 的描述文本（专家之间
+  互相点名），改名要连带改一批判据与断言，收益只是措辞更贴切。
+
+### 3.4 一个必须给的参数
+
+`TeamState` 从"自己写的 `TypedDict` + `remaining_steps`"改成**继承库的 `AgentState`**：
+- `remaining_steps` 是 `create_supervisor` 的强制要求，且 `create_agent` **拒绝托管通道出现在
+  输入 schema 里**（`Invalid managed channels detected in InputSchema`）—— 留着会构图时直接抛；
+- 继承之后白拿 **`jump_to`** 通道，正是 `_PlanStop` 要写的东西。
+
+---
+
+## 四、改动了哪些文件
+
+### 4.1 源码（1 个）
+
+| 文件 | 改动 |
+|---|---|
+| `src/starforge/orchestration/multiagent.py` | 见下 |
+
+具体分块：
+
+| 位置 | 改动 |
+|---|---|
+| imports | 删 `create_supervisor` / `METADATA_KEY_*` / `_remove_non_handoff_tool_calls` / `RemainingSteps`；加 `hook_config`。`_meta()` 成为孤儿，一并删除 |
+| `TeamState` | 改成继承 `LibraryAgentState`，去掉 `remaining_steps` |
+| `_own_messages` | 简化成恒等（专家不再共享团队消息流，每次 `ainvoke` 都是全新的） |
+| `_handoff_tool` → **`_worker_tool`** | 真正跑专家并返回正文；**不传父 config**（原因写进注释） |
+| `declare_parts` | 去掉 `goto=END` / `graph=PARENT`，返回普通 `Command(update=…)` |
+| **`_PlanStop`**（新增） | `before_model` + `abefore_model` 双钩子，`can_jump_to=["end"]` |
+| `_read_transcript` | 重写成 tool_call ↔ ToolMessage 配对 |
+| `_supervisor_final` | 简化（专家产出是 `ToolMessage`，天然不会被当成总指挥的话） |
+| `_is_parallel_branch` / `_owner_of` | 判据改成实测出来的形状（见 §3.2） |
+| `_build_team_graph` | 从 `create_supervisor(...)` 换成 `create_agent(...)` |
+| `_build_graph` | `_team_graph` 不再 `.compile()`（`create_agent` 返回的**已经编译好了**） |
+| 注释 | 把描述旧机制的注释逐处更正（`WorkerState` / `_build_workers` / `team_node` / `stream_answer` 等） |
+
+### 4.2 测试（2 个）
+
+| 文件 | 改动 |
+|---|---|
+| `tests/agent/test_compound_request.py` | 换掉旧协议的构造器；`_read_transcript` 6 条重写；交接工具 5 条改成 worker 工具；`declare_parts` 3 条改口径；**`_streaming_worker` 从手搓 `StateGraph` 换成真的 `create_agent` + 会流式的假模型**（手搓的图没有 `lc_agent_name`，测不到真实归属） |
+| `tests/agent/test_stream_answer.py` | 事件构造器按实测形状重写；`_owner_of` 拆成"主判据读 metadata"+"兜底读命名空间"；新增**专家产出回流不许重复流出**的回归闸 |
+
+### 4.3 依赖（2 个）
+
+| 文件 | 改动 |
+|---|---|
+| `pyproject.toml` | 移除 `langgraph-supervisor>=0.0.31` |
+| `uv.lock` | 重算：125 → **124** 包，**只掉 `langgraph-supervisor`**，无误剪 |
+
+### 4.4 新增（1 个）
+
+本文。
+
+---
+
+## 五、验证了什么 / 没验证什么
+
+| 验证 | 结果 |
+|---|---|
+| `uv run pytest` | **305 passed** |
+| 真跑复合题端到端（`/api/ask/stream` 那条路） | 完整流出，**中间片段出现次数 = 1**（无重复、无缺失），落库 16 条 |
+| worker 内部的进度事件 | 正常到达（`🔭 正在计算天象…` / `tool_result` / `usage`）—— 证明**不传父 config 后回调链仍完整** |
+| 记忆写入 / 检索 | 正常 |
+| 依赖清理 | 只掉目标包，无其它被剪 |
+
+**没验证的（如实记）**：迁移前的全量 57 题基线**只跑了 10 题就被叫停**（约 1.9 分钟/题）。
+所以**没有迁移前后的评测对比** —— 上一份文档 §8 标的那个缺口（"全量 57 题从没跑过"）
+这次**仍然没补上**。**路由稳定性有没有变化，目前不知道。**
+
+## 六、未做 / 诚实声明
+
+- **不保证路由变准**（见 §1.4）。
+- **不动"总指挥关思考"**（见 §3.3）。
+- **`uv sync` 会剪 venv**：本次它移除了 `spacy` 等一批包（`uv.lock` 里本来就没有）。
+  实测**无害** —— 我们的代码故意把 mem0 的 `lemmatize_for_bm25` 换成恒等函数
+  （它的英文 spaCy 会截断中文，BM25 靠 Milvus 的中文 analyzer），mem0 只是打一条提示
+  就降级继续，记忆读写正常。但这说明**改完依赖要 `uv sync` + 真跑一次**，
+  不能只看 `uv lock` 的 diff。

@@ -146,22 +146,40 @@ def test_one_tool_call_yields_exactly_one_status():
 
 # ── 多部分请求：中间专家正文压制，只流合成答案 ──────────────────────────
 #
-# 真实结构：团队是主图里的一个节点，专家又是团队下面的一个节点，所以路径是
-# `('team:x', 'researcher:y')` 两层。归类取**团队之后那一段**（`_owner_of`）。
+# **真实形状是实测出来的**（迁移到 subagents pattern 之后变了）：
+#
+# | 场景 | path | 归属怎么判 |
+# |---|---|---|
+# | 串行专家 | `('team:x', 'tools:<tool_call_id>')` | 专家是被总指挥**当工具**调起来的，路径里没有专家名，只能读 metadata 的 `lc_agent_name` |
+# | 总指挥自己 | `('team:x',)` | metadata `lc_agent_name == 'supervisor'` |
+# | 并行分支 | `('team:x', '1')` / `'2'` | `_run_plan` 直接 `asyncio.gather` 调，第二段是任务序号 |
+# | 专家产出回流 | `('team:x',)` + `node == 'tools'` | 与流式正文**同一份内容**，不滤就重复一次 |
 
 def _declared(n=2):
-    """总指挥调 declare_parts 的工具回执（走总指挥子图）。"""
+    """总指挥调 declare_parts 的工具回执（它也在总指挥那张图里跑）。"""
     m = _Msg(content=f"已声明共 {n} 个部分：研究、观测", type="tool")
     m.name = "declare_parts"
-    return (("team:run-1", "supervisor:run-2"), "messages",
-            (m, {"langgraph_node": "tools"}))
+    return (("team:run-1",), "messages",
+            (m, {"langgraph_node": "tools", "lc_agent_name": "supervisor"}))
 
-def _sup_node(content, node="agent"):
-    """总指挥（库的 react agent，内部节点名是 agent）的一条消息。"""
-    return (("team:run-1", "supervisor:run-2"), "messages", (_Msg(content=content), {"langgraph_node": node}))
+def _sup_node(content, node="model"):
+    """总指挥自己的一条消息（路由话或收尾）—— 一律不给用户看。"""
+    return (("team:run-1",), "messages",
+            (_Msg(content=content), {"langgraph_node": node, "lc_agent_name": "supervisor"}))
 
 def _expert(content, node="researcher"):
-    return (("team:run-1", f"{node}:run-3"), "messages", (_Msg(content=content), {"langgraph_node": node}))
+    """一条**专家的流式正文**。专家名只在 metadata 里（路径第二段是工具调用 id）。"""
+    return (("team:run-1", "tools:run-3"), "messages",
+            (_Msg(content=content), {"langgraph_node": "model", "lc_agent_name": node}))
+
+def _expert_echo(content):
+    """专家的产出回填成 `ToolMessage`（`node == 'tools'`）—— **和上面是同一份正文**。
+
+    不滤掉的话，同一段正文会流两遍（一遍流式、一遍整块）。
+    """
+    return (("team:run-1",), "messages",
+            (_Msg(content=content, type="tool"),
+             {"langgraph_node": "tools", "lc_agent_name": "supervisor"}))
 
 def _compose(content):
     return _main(content, "compose")
@@ -458,34 +476,47 @@ def test_no_tool_time_when_no_tool_ran():
 # worker 内部是单节点图还是完整 agent 图（里面还有 model / tools）会随实现方式变，
 # 命名空间的链长跟着变。归类只看"团队里的哪个节点"，换实现方式时才知道该不该动这里。
 
-def test_owner_is_the_team_level_segment():
-    """当前形状：worker 是单节点图，链长 2。"""
-    assert _owner_of(("team:run-1", "researcher:run-2")) == "researcher"
+def test_owner_is_read_from_metadata_not_from_the_namespace():
+    """**主判据**：归属读 metadata 的 `lc_agent_name`。
 
-def test_owner_is_still_the_worker_when_it_becomes_a_full_agent_graph():
-    """worker 换成真 agent 图后链长 3，最后一段是 "model" / "tools" —— 取最后一段
-    会让**所有专家正文都不再匹配 worker 名、被静默过滤掉**，用户对着空回答等。
+    这是 subagents pattern 逼出来的 —— 专家是被总指挥**当工具**调起来的，命名空间链
+    实测是 `('team:x', 'tools:<tool_call_id>')`，**里面根本没有专家名**；照旧版取第二段
+    会得到 `'tools'`，所有专家正文都被静默丢掉（用户对着空白等，且不报错）。
     """
-    assert _owner_of(("team:run-1", "researcher:run-2", "model:run-3")) == "researcher"
-    assert _owner_of(("team:run-1", "researcher:run-2", "tools:run-3")) == "researcher"
+    assert _owner_of(("team:run-1", "tools:run-2"),
+                     {"lc_agent_name": "researcher"}) == "researcher"
+    # 再深几层也一样 —— metadata 与嵌套层级无关
+    assert _owner_of(("team:run-1", "tools:run-2", "model:run-3"),
+                     {"lc_agent_name": "observer"}) == "observer"
 
-def test_owner_of_the_supervisor_at_any_depth():
-    """总指挥内部同样是 react agent（节点名 agent），各层都不能被误判成 worker。"""
-    assert _owner_of(("team:run-1", "supervisor:run-2")) == "supervisor"
+def test_owner_falls_back_to_the_namespace_without_metadata():
+    """metadata 里没有 `lc_agent_name` 时退回命名空间那条路（测试里手搓的事件就是这样）。"""
+    assert _owner_of(("team:run-1", "researcher:run-2")) == "researcher"
     assert _owner_of(("team:run-1", "supervisor:run-2", "agent:run-3")) == "supervisor"
-    assert _owner_of(("team:run-1", "supervisor:run-2", "tools:run-3")) == "supervisor"
 
 def test_expert_body_survives_a_deep_worker_path():
-    """端到端落点：更深那条路径也要把正文放行（上面几条纯函数断言的实际后果）。"""
-    events = asyncio.run(_collect([
-        (("team:run-1", "researcher:run-2", "model:run-3"), "messages", (_Msg(content="专家正文"), {})),
-    ]))
+    """端到端落点：专家的流式正文要放行（上面几条纯函数断言的实际后果）。"""
+    events = asyncio.run(_collect([_expert("专家正文")]))
     assert _text(events) == "专家正文", f"专家正文被过滤掉了: {_text(events)!r}"
 
-def test_supervisor_body_stays_hidden_in_a_deep_path():
-    """总指挥换深一层后也不能漏出来 —— 它的收尾话是要丢掉的那一份。"""
+def test_expert_output_echo_does_not_stream_twice():
+    """**回归闸**：专家的产出会以**两条**消息走过流。
+
+    一条是它自己模型逐字吐的（`AIMessageChunk`，放行），另一条是它的正文作为
+    `ToolMessage` 回填进总指挥历史的（`node == 'tools'`，`lc_agent_name == 'supervisor'`）。
+    **两条内容一模一样**，不滤掉第二条就会让正文流两遍 —— 而用户看到的是自己的答案
+    被完整重复了一次。
+    """
     events = asyncio.run(_collect([
-        (("team:run-1", "supervisor:run-2", "agent:run-3"), "messages", (_Msg(content="总指挥的收尾话"), {})),
+        _expert("研究员报告正文"),
+        _expert_echo("研究员报告正文"),
+    ]))
+    assert _text(events) == "研究员报告正文", f"专家正文被重复流出了: {_text(events)!r}"
+
+def test_supervisor_body_stays_hidden():
+    """总指挥自己的话一律不漏出来 —— 它的收尾话是要丢掉的那一份（最终答案由 compose 给）。"""
+    events = asyncio.run(_collect([
+        _sup_node("总指挥的收尾话"),
         _sub("正文"),
     ]))
     assert _text(events) == "正文", f"总指挥的话漏进正文: {_text(events)!r}"
@@ -498,12 +529,19 @@ def test_supervisor_body_stays_hidden_in_a_deep_path():
 # 实测复合题里专家跑了 90 秒、调了十几次工具，用户**连一句"正在搜索"都看不到**。
 
 def test_parallel_branch_is_recognized_by_shape_not_by_name():
-    """并行分支的名字对不上任何专家，只能按"在团队图里、又不是总指挥、又对不上专家名"认。"""
+    """并行分支与串行分支**只能按命名空间形状分**，两者都带的是专家名。
+
+    实测的两条路：
+
+    | 路径 | 第二段 |
+    |---|---|
+    | 串行（专家被当**工具**调） | `tools` |
+    | 并行（`asyncio.gather` **直接**调） | 任务序号 `'1'` / `'2'` |
+    """
     assert _is_parallel_branch(("team:abc", "1")) is True
     assert _is_parallel_branch(("team:abc", "2")) is True
-    # 串行那条路仍然按名字认，不能被误判成并行
-    assert _is_parallel_branch(("team:abc", "researcher")) is False
-    assert _is_parallel_branch(("team:abc", "supervisor")) is False
+    # 串行那条路不能被误判成并行 —— 误判会把专家的正文压掉，用户看到空白
+    assert _is_parallel_branch(("team:abc", "tools:run-2")) is False
     # 团队图自己那一条不算
     assert _is_parallel_branch(("team:abc",)) is False
     # 别的子图（记忆）不能混进来

@@ -224,7 +224,30 @@ through tools rather than using this library"*。
 - **不保证路由变准**（见 §1.4）。
 - **不动"总指挥关思考"**（见 §3.3）。
 - **`uv sync` 会剪 venv**：本次它移除了 `spacy` 等一批包（`uv.lock` 里本来就没有）。
-  实测**无害** —— 我们的代码故意把 mem0 的 `lemmatize_for_bm25` 换成恒等函数
-  （它的英文 spaCy 会截断中文，BM25 靠 Milvus 的中文 analyzer），mem0 只是打一条提示
-  就降级继续，记忆读写正常。但这说明**改完依赖要 `uv sync` + 真跑一次**，
-  不能只看 `uv lock` 的 diff。
+  记忆读写正常。但这说明**改完依赖要 `uv sync` + 真跑一次**，不能只看 `uv lock` 的 diff。
+
+### 附：那行 `Failed to load spaCy full model` 到底要不要管
+
+剪掉 spacy 之后日志里多了一行：
+
+```
+Failed to load spaCy full model: spaCy is not installed. Install it with: pip install mem0ai[nlp]
+```
+
+**查过三件事，结论是：不管它。**（记录下来，免得下次有人再查一遍）
+
+1. **它是真的**：spaCy 缺失时 mem0 的 `extract_entities()` 直接 `return []`（静默降级）。
+   实测——新建沙箱集合写一条记忆，实体表 **0 行**。
+2. **但它从来就没工作过，不是这次剪坏的**：`uv.lock` 里 **0 处** spacy（本地那份是
+   传递依赖留下的）；`en_core_web_sm`（模型）在 uv 缓存里**不存在**、`~/AppData/Local/spacy/`
+   也不存在 —— 没有模型，`spacy.load()` 一样会失败。**换个干净环境克隆下来行为完全一样。**
+   这次的 `uv sync` 只改了那条降级消息的**措辞**。
+3. **它不影响检索**（最关键）：读 mem0 源码，`search()` 里出现的 "entity" **全是它对
+   `user_id` / `agent_id` 的称呼**，**不是那张实体表** ——
+   **实体表是只写不读的**，停更不影响回答质量、召回或排序。
+
+另外它只在**进程内第一次**失败时打一次（`_load_failed_full` 缓存了失败），不是每条记忆打一次。
+
+**一个没能解释清的地方，如实标出**：Milvus 里现存 186 行实体是**整句中文**，而英文 NER
+抽不出这种；但模型从来没下载过，这两件事对不上。**它们的来源我没查出来** ——
+可能是更早的 mem0 版本留下的。不装作查清了。

@@ -262,6 +262,14 @@ def test_heartbeat_fills_a_silent_gap(monkeypatch):
     r = asyncio.run(_go())
     assert ": ping" in r.text, f"空档里一个心跳都没发：{r.text!r}"
     assert "块0" in r.text, f"心跳把正文挤掉了：{r.text!r}"
+    # **必须真的是注释帧**，不能是 `data: ": ping"`。
+    #
+    # 这条断言是补的：原先只查 `": ping" in r.text`，而**旧实现两种写法都能通过** ——
+    # 它把心跳也交给 `_sse()` 编码，实际发出去的是 `data: ": ping\n\n"`，前端
+    # `JSON.parse` 出来是个**字符串**（合法 JSON！）当帧用，注释语义完全没生效。
+    assert 'data: ": ping' not in r.text, (
+        f"心跳被包成了 data 帧 —— 前端会把它当帧解析：{r.text!r}"
+    )
 
 
 def test_no_heartbeat_when_events_flow(monkeypatch):

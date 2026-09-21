@@ -4,6 +4,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from fastapi.sse import KEEPALIVE_COMMENT, format_sse_event
 
 from starforge.config import settings
 from starforge.schemas.ask import AskRequest, AskResponse, ThreadsExistRequest
@@ -46,14 +47,24 @@ def _gate() -> asyncio.Semaphore:
     return _ask_gate
 
 
-def _sse(obj: dict) -> str:
-    return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+def _sse(obj: dict) -> bytes:
+    """把一条事件编码成 SSE 线格式。
+
+    **用 FastAPI 内建的 `format_sse_event`**（0.135+）而不是手写字符串拼接：
+    它负责 `data:` 前缀、多行拆分与结尾空行这些规范细节。
+    产出与前端解析（`api.ts` 的 `line.slice(5)` + `JSON.parse`）逐字兼容。
+    """
+    return format_sse_event(data_str=json.dumps(obj, ensure_ascii=False))
 
 
-#SSE：每隔一段时间往连接里塞一个没用的字符，证明"这条连接还活着"。
-# SSE 注释帧（以 `:` 开头）。按规范客户端必须忽略它 —— 前端 api.ts 也是
-# `if (!line.startsWith('data:')) continue`，不会当成坏帧。
-_SSE_HEARTBEAT = ": ping\n\n"
+# SSE 注释帧（以 `:` 开头）：客户端按规范必须忽略它，只用来证明"这条连接还活着"。
+# 直接用内建的 `KEEPALIVE_COMMENT`。
+#
+# ⚠️ **曾经是个 bug**：它原先是个裸字符串 `": ping\n\n"`，而 `gen()` 对它也调 `_sse()`，
+# 于是实际发出去的是 `data: ": ping\n\n"` —— 前端 `JSON.parse` 出来是个**字符串**
+# （合法 JSON！），当成帧用了，注释语义完全没生效。
+# 现在的 `gen()` 对心跳**原样透传**、不套 `_sse`（见那里的 isinstance 判断）。
+_SSE_HEARTBEAT = KEEPALIVE_COMMENT
 
 # 心跳间隔（秒）。15 是照着最常见的网关空闲超时定的：nginx 的 `proxy_read_timeout`
 # 默认 60s，四倍余量足够，又不会把连接刷得太吵。
@@ -182,8 +193,10 @@ async def ask_stream(req: AskRequest, request: Request):
                     if await request.is_disconnected():
                         logger.info("[stream] 客户端断开，中断本轮（on_disconnect=cancel）")
                         break
-                    # stream_answer 已产出结构化事件 {status|delta}，原样透传给前端
-                    yield _sse(ev)
+                    # stream_answer 产出的是结构化事件 dict；心跳是**已经编码好的
+                    # SSE 注释帧**（bytes），对它再套一次 `_sse` 会把 `: ping` 包成
+                    # `data: ": ping"` —— 那正是之前心跳失效的原因。所以按类型分流。
+                    yield _sse(ev) if isinstance(ev, dict) else ev
         except TimeoutError:
             # 流已经开了，HTTP 状态码改不了 —— 补一条事件让前端把这一轮收尾。
             # 已经流出去的正文保留：半份研究比空屏有用。

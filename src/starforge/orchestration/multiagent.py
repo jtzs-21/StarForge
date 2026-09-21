@@ -75,31 +75,22 @@ class AgentState(BaseModel):
     next: str = ""  # supervisor 路由结果：research/teach/person/observe/data/chat/refuse
     answer: str = ""
     review_pass: bool = False  # 评审是否通过（仅记录，不再驱动打回）
-    # 评审意见单独存，不并进 answer：memory_postprocess 与 eval judge 都读 answer，
-    # 混入评审语会污染长期记忆、并干扰评分。展示时才拼接（format_review）。
-    review_comment: str = ""
+    review_comment: str = ""  # 评审意见；**不并进 answer**（记忆沉淀与评分都读 answer）
     memory_hits: int = 0  # 是否命中缓存
     save_type: str = "skip"  # 记忆后处理结果：skip/new/update
     topic: str = ""  # 记忆主题：memory_postprocess 判定后写入，供沉淀时复用
     profiles: list[dict] = Field(default_factory=list)
     summary: str = ""
-    # load_memory 节点统一注入，全图共享（专家/监督/记忆后处理都从这读）
-    memory_text: str = ""  # 命中的记忆，格式化后的文本（给专家/supervisor 引用）
+    memory_text: str = ""  # 命中的记忆，格式化后（load_memory 注入，全图共享）
     old_memory: str = ""  # 最相关一条记忆正文（给 postprocess/updater 判断 update）
     old_topic: str = ""  # 最相关一条记忆的主题（updater 覆盖更新用）
     memory_high: bool = False  # 高置信命中记忆（semantic_score>=0.7）→ 专家用记忆版 agent 免搜索
-    # 本轮专家实际调用过的工具名（由专家节点从 agent 返回的 messages 里提取）。
-    conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
-    # ── 多部分请求：总指挥实际交接过的专家与它们各自的产出 ──
-    # 这两个**都是普通字段**（不加 reducer）。用 operator.add 会让 begin_turn_node 的
-    # 重置**静默失效** —— reducer 算的是 old + []，还是 old，于是上一轮的 subtask_answers
-    # 会一直累积下去，下一轮合成时把**上一轮的专家报告**也并进答案里。
-    # （conversation 那个 Overwrite 的存在就是同一个坑的另一面。）
+    conversation: Annotated[list[str], operator.add] = Field(default_factory=list)  # 跨轮对话历史
+    # 多部分请求：总指挥交接过的专家与产出。**不加 reducer** —— 加了 operator.add 会让
+    # begin_turn_node 的重置静默失效（reducer 算的是 old + []），上一轮的报告会串进来。
     subtasks: list[dict] = Field(default_factory=list)  # [{route, worker, request}]
     subtask_answers: list[str] = Field(default_factory=list)  # 各专家原始输出，按交接顺序
-    # 总指挥自己声明的部分数（declare_parts 工具）。它是**流式层**的判断依据：那张图上
-    # 拿不到"这轮有几个部分"，必须在交接**开始之前**就知道，否则中间正文已经流出去收不回。
-    declared_parts: int = 0
+    declared_parts: int = 0  # 总指挥声明的部分数；流式层据此决定压不压制中间正文
 
 
 class TeamState(LibraryAgentState):
@@ -136,8 +127,6 @@ class TeamState(LibraryAgentState):
     plan: list[dict]
 
 
-#把 next / answer / review_pass / review_comment / save_type / topic / profiles 一次性清空。
-#否则上一轮的评审语、工具轨迹会串到这一轮的回答里，而且不报错。
 def begin_turn_node(state: AgentState) -> dict:
     """每轮开始时集中重置"按轮"的通道。
 
@@ -283,9 +272,7 @@ def _own_messages(messages: list) -> list:
 def _memory_variant(state) -> bool:
     """这一轮该不该用「记忆回答版」（无搜索工具 + 记忆版提示词）。
 
-    多部分请求下**一律不用**：`load_memory` 是用**原始请求**检索的，而复合请求必然
-    横跨多个主题 —— 命中记忆的是第一个专家，却会让后面那个（比如问"最新进展"的）
-    也禁用搜索，正好重蹈 `load_memory_node` 里 `_time_sensitive` 那道防线要挡的错。
+    多部分请求下**一律不用**（理由同 `_use_memory_agent`）。
 
     判据用总指挥自己调的 `declare_parts` 回执，与流式层**同源**：团队模式下
     `subtasks` 不可靠（worker 拿到的团队状态里它的取值与"本轮拆了几个部分"无关）。
@@ -482,10 +469,6 @@ def _build_workers() -> dict:
 
     `name` 会盖在专家产出的每条 AIMessage 上（`create_agent` 里 `output.name = name`），
     `_read_transcript` 因此仍能按名字认领某个专家的报告。
-
-    这一层过去是手写的 `_make_worker` 包装：它为了"统一返回形状"另造了一条 AIMessage，
-    而 LangGraph 在节点返回时会把状态里的消息**再发一遍**（去重只认 `message.id`，
-    另造那条是 None → 新 uuid），于是同一份正文被推给用户两遍。转发真消息就没有这个问题。
     """
     agents = {}
     for name, builder, prefix in (
@@ -625,7 +608,7 @@ _TODAY_NOTE = "\n\n今天的真实历法信息（据此回答与判断，不要�
 
 
 # 闲聊助手的提示词拼装现在是 `_prefix_chat`（团队 worker 是 create_agent 图，
-# 不再有自己的节点函数）。上面这两个常量两边都用。
+# 不再有自己的节点函数）。上面的 `_TODAY_NOTE` 两边都用。
 
 
 # ========== 评审专家 ==========
@@ -1368,7 +1351,7 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     评测读的 `next` 取第一个交接到的专家。
 
     **多部分**：总指挥调 `declare_parts` 一次把计划填全（每条写明交给哪位专家、任务
-    是什么），那张图**当场结束**（工具返回 `Command(goto=END)`），于是我们拿到计划，
+    是什么），`_PlanStop` 中间件随即让循环停下（见该中间件），于是我们拿到计划，
     在这里**同时**把各位专家跑起来（`_run_plan`）。
 
     为什么多部分是"计划"而不是"边跑边定"：并行要求"交给谁、干什么"在发车**之前**就
@@ -1618,7 +1601,6 @@ def route_after_compose(state: AgentState) -> str:
     return "memory_postprocess"
 
 
-#path 是 LangGraph 在流式输出时，给每条消息贴的一个“地址标签”，告诉你这条消息是哪一层、哪个节点发出来的。
 # ========== 会话 checkpoint：Redis 持久化（纯异步） ==========
 # 会话状态存 Redis（AsyncRedisSaver），与 cache.py 的 semantic:/qa: 靠**前缀**分离、不冲突。
 # 实际前缀是 checkpoint: / checkpoint_write: / checkpoint_latest: / write_keys_zset:
@@ -1864,15 +1846,15 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
 
     产出 {"status": "进度提示"} / {"delta": "回答正文"}，前端据此区分。
 
-    消息按 subgraphs 路径里**团队图之后那一段**归属（`owner`，见 `_owner_of`）：
+    消息按**归属**过滤（`owner`，读 metadata 的 `lc_agent_name`，见 `_owner_of`）：
     - 专家（研究员/观星/数据/科普/名人/闲聊/守门员）→ 过滤工具结果、工具调用请求、
       过程性短句后放行，工具调用转成 status；
     - 总指挥 → 永远不放行（它的路由话与收尾话都不是给用户看的答案）；
     - 主图 → 只有 compose 放行（多部分请求的最终答案就是它写的）；
     - 记忆子 Agent（memory_creator / memory_updater）→ 永远排除。
 
-    **路径按团队之后的节点名判断，而不是取最后一段、也不数层数**：worker 内部是
-    单节点还是完整 agent 图会随实现方式变，层数随之变；"团队里的哪个节点"才是稳定语义。
+    **归属读 metadata 而不是解析命名空间**：专家是被总指挥**当工具**调起来的，
+    命名空间链里没有专家名（第二段是工具调用 id）。详见 `_owner_of`。
 
     **多部分请求**：中间各专家的正文全部压制，只放行工具进度帧；用户看到的是末尾
     compose 产出的那一份合成答案。单部分路径逐字不变。
@@ -1880,11 +1862,26 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     单条事件异常不影响整体流。
     """
 
+    # **首字延迟（TTFT）**，服务端口径：从进入这个生成器到流出第一个正文字。
+    #
+    # 前端也量了一个（`store.ts` 的 `ttftMs`），那是**用户口径** —— 多算了网络往返与
+    # 并发闸门的排队。两个数**相减**才能分清"慢在网络/排队"还是"慢在服务端"；
+    # 只报一个数会指错方向（前端数字大不代表服务端慢）。
+    t0 = time.monotonic()
+    _ttft_ms: float | None = None
+
+    def _mark_ttft() -> None:
+        """第一次流出正文时记一次；之后是空操作。"""
+        nonlocal _ttft_ms
+        if _ttft_ms is None:
+            _ttft_ms = (time.monotonic() - t0) * 1000
+            logger.info("[stream] 服务端首字 %.2fs（请求：%s）",
+                        _ttft_ms / 1000, (request or "")[:24])
+
     # graph.astream(..., stream_mode="messages", subgraphs=True)：LangGraph 会穿透
     # 内部的 ainvoke，把子图产生的流式消息实时透传出来。**穿透是靠回调而不是靠
     # Pregel 流**，所以专家在图里（`_worker_tool` 里那句 `agent.ainvoke(...)`）产生的
-    # token 级增量不会被截断 —— 这点实测验证过。前提是**工具必须把父运行的 config
-    # 原样传下去**（`_worker_tool` 用 `InjectedToolArg` 收它），否则等于换了一条回调链。
+    # token 级增量不会被截断 —— 这点实测验证过。
     # **不传 graph 会每次重建整张图**（`build_multiagent` → `_build_graph`，实测约
     # 0.25s/次），且会重新赋值模块级 `_team_graph`。生产两个入口（`/api/ask` 与
     # `/api/ask/stream`）都必须传。这个兜底只为一次性脚本方便（如 `eval/ab_live.py`）。
@@ -2062,6 +2059,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                         continue
                 if _suppress:
                     continue
+                _mark_ttft()
                 yield {"delta": c}
             else:  # 主图消息：只有 compose 与 refuse 的产出是给用户看的
                 # summarize / safety_gate / reviewer / memory_postprocess / profile_updater
@@ -2072,6 +2070,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     continue
                 c = getattr(msg, "content", "") or ""
                 if c:
+                    _mark_ttft()
                     yield {"delta": c}
         except Exception:
             continue  # 单条事件异常不影响整体
@@ -2093,3 +2092,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:
         yield {"delta": _tail}
+
+    # 收尾一条，把两个数放一起 —— 排查"这轮为什么慢"时看一条线就够。
+    # 首字那行是**流出去时**就打的（万一后面卡住，也留得下证据）。
+    logger.info("[stream] 本轮结束：服务端首字 %s / 整轮 %.2fs",
+                f"{_ttft_ms / 1000:.2f}s" if _ttft_ms is not None else "无正文",
+                time.monotonic() - t0)

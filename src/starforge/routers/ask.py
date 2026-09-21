@@ -149,8 +149,20 @@ async def ask_stream(req: AskRequest, request: Request):
     后者补一条 error 事件收尾，已流出的正文保留 —— 两者都见 gen() 里的说明。
     """
     async def gen():
+        # **必须复用 `_get_multiagent()` 的进程级单例**。原先这里不传 `graph`，
+        # `stream_answer` 内部就走 `graph or await build_multiagent()` —— 于是**每一条
+        # 流式消息都重建整张图**（含 `create_supervisor` 内部的 `create_react_agent`）。
+        # 实测每次约 0.25s，且每条消息打印一次 LangGraph v1 弃用警告。
+        #
+        # 官方明确这是反模式：`compile()` 是**每个图实例一次**的操作，编译产物
+        # 跨请求可复用（"Never recompile the same graph repeatedly in a loop or
+        # request handler"；langchain 官方项目 deepagents 有同款修复 commit）。
+        # 而且 `multiagent._build_graph()` 每次会**重新赋值模块级 `_team_graph`** ——
+        # 重建即等于把正在飞行中的那一轮的总指挥换掉。
+        graph = await _get_multiagent()
         evs = _with_heartbeat(
-            stream_answer(req.request, thread_id=req.thread_id), _SSE_HEARTBEAT_SECONDS
+            stream_answer(req.request, thread_id=req.thread_id, graph=graph),
+            _SSE_HEARTBEAT_SECONDS,
         )
         try:
             # `_gate()` 先于 `asyncio.timeout` —— 排队等并发闸的时间不该算进这一轮的

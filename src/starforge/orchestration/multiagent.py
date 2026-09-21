@@ -1852,6 +1852,10 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # ('team:<run>', 'researcher:<run_id>') 这样的路径标签。**穿透是靠回调而不是靠
     # Pregel 流**，所以 worker 里那句 `agent.invoke()`（库的 _make_call_agent 写的）
     # 不会把 token 级增量截断掉 —— 这点实测验证过。
+    # **不传 graph 会每次重建整张图**（`build_multiagent` → `_build_graph`，含
+    # `create_supervisor` 内部的 `create_react_agent`，实测约 0.25s/次），且会重新赋值
+    # 模块级 `_team_graph`。生产两个入口（`/api/ask` 与 `/api/ask/stream`）都必须传。
+    # 这个兜底只为一次性脚本方便（如 `eval/ab_live.py`）。
     graph = graph or await build_multiagent()
     # 单用户身份：记忆/画像归属固定为配置里的 USER_ID（多用户认证已移除）
     user_id = settings.user_id

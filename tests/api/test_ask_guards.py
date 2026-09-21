@@ -30,6 +30,22 @@ def _reset_gate(monkeypatch):
     ask_mod._ask_gate = None
 
 
+@pytest.fixture(autouse=True)
+def _stub_graph(monkeypatch):
+    """流式端点会先取**进程级图单例**（`_get_multiagent`）再交给 `stream_answer`。
+
+    不打桩的话每个用例都会真建一次图（连 Redis、跑 `create_supervisor`，实测 10s+），
+    而本文件测的是**路由层那道闸**，不该碰编排层的基础设施。
+    """
+    sentinel = object()
+
+    async def _fake_get():
+        return sentinel
+
+    monkeypatch.setattr(ask_mod, "_get_multiagent", _fake_get)
+    return sentinel
+
+
 def _client():
     return httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -78,6 +94,39 @@ def _fake_stream(overlap=None, *, step=0.0, n=2, first_delay=0.0, hang_after=Non
                 overlap.exit()
 
     return _gen
+
+
+# ── 图复用（别每条消息重建整张图） ──
+
+
+def test_stream_passes_the_cached_graph_instead_of_rebuilding(monkeypatch, _stub_graph):
+    """**回归闸**：流式端点必须复用进程级图单例，不能让它自己建图。
+
+    原先这里不给 `graph`，`stream_answer` 内部就走 `graph or await build_multiagent()`
+    —— 于是**每一条流式消息都重建整张图**（含 `create_supervisor` 内部的
+    `create_react_agent`，实测约 0.25s/次，且每条消息打印一条 LangGraph v1 弃用警告）。
+    更糟的是 `_build_graph()` 会**重新赋值模块级 `_team_graph`** —— 重建即等于把正在
+    飞行中的那一轮的总指挥换掉。
+
+    官方明确 `compile()` 是**每个图实例一次**的操作、编译产物跨请求可复用
+    （"Never recompile the same graph repeatedly in a loop or request handler"）。
+    """
+    seen = {}
+
+    async def _fake_stream(request, thread_id="web-1", graph=None):
+        seen["graph"] = graph
+        yield {"delta": "块0"}
+
+    monkeypatch.setattr(ask_mod, "stream_answer", _fake_stream)
+
+    async def _go():
+        async with _client() as c:
+            return await c.post("/api/ask/stream", json={"request": "你好", "thread_id": "g1"})
+
+    asyncio.run(_go())
+    assert seen.get("graph") is _stub_graph, (
+        f"流式端点没复用图单例（收到 {seen.get('graph')!r}）—— 会每条消息重建整张图"
+    )
 
 
 # ── 整轮墙钟上界 ──

@@ -5,6 +5,7 @@ LangGraph 的 ToolNode 把同一条 AIMessage 里的多个工具调用**并行**
 走到 `semantic_get`，此时第一个还没写回缓存，于是**全部 miss、全部打真实网络** ——
 语义缓存对并发重复完全无效，直接烧搜索配额。
 """
+import re
 import threading
 import time
 
@@ -62,7 +63,10 @@ def test_same_query_in_one_batch_searches_once(counted):
     """
     outs = _run_concurrently(lambda: W.search_web.invoke({"query": "木星大红斑 观测"}), 4)
     assert len(counted) == 1, f"同一 query 实际搜了 {len(counted)} 次: {counted}"
-    assert all(o == outs[0] for o in outs), "并发返回的内容不一致"
+    # 归一化出口包裹的随机 nonce 再比：nonce 每次都不同（防页面伪造闭合标签），
+    # 这条断言比的是"四次拿到同一次搜索的内容"，不是包裹的随机部分。
+    strip = lambda s: re.sub(r'id="[0-9a-f]{8}"', 'id="X"', s)
+    assert all(strip(o) == strip(outs[0]) for o in outs), "并发返回的内容不一致"
     assert "https://a.example" in outs[0]
 
 def test_different_queries_still_run_in_parallel(counted):

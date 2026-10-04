@@ -93,7 +93,8 @@ def test_local_failure_falls_back_to_cloud(monkeypatch):
     monkeypatch.setattr(fetch_mod.httpx, "get", _Recorder())      # 本地必失败
     monkeypatch.setattr(web_tools, "fetch_via_cloud", lambda url: "服务端抓到的正文")
     out = web_tools.fetch_web_page.invoke({"url": "https://en.wikipedia.org/wiki/K2-18b"})
-    assert out == "服务端抓到的正文", out
+    # 成功返回值带不可信标签包裹（间接注入防护），所以是"包含原文"而非"等于原文"
+    assert "服务端抓到的正文" in out and out.startswith("<untrusted_data"), out
 
 
 def test_cloud_failure_reports_failure_not_crash(monkeypatch):
@@ -112,7 +113,8 @@ def test_local_success_never_calls_cloud(monkeypatch):
 
     monkeypatch.setattr(web_tools, "fetch_text", lambda url: "本地正文")
     monkeypatch.setattr(web_tools, "fetch_via_cloud", _boom)
-    assert web_tools.fetch_web_page.invoke({"url": "https://ok.example"}) == "本地正文"
+    out = web_tools.fetch_web_page.invoke({"url": "https://ok.example"})
+    assert "本地正文" in out and out.startswith("<untrusted_data"), out
 
 
 def test_dead_host_skips_local_on_next_call(monkeypatch):
@@ -129,7 +131,7 @@ def test_dead_host_skips_local_on_next_call(monkeypatch):
     assert rec.calls == 1
     # 同一主机的**另一个**地址：应跳过本地、直接服务端
     out = web_tools.fetch_web_page.invoke({"url": "https://en.wikipedia.org/wiki/Fast_radio_burst"})
-    assert out == "服务端正文", out
+    assert "服务端正文" in out and out.startswith("<untrusted_data"), out
     assert rec.calls == 1, "已知连不上的主机又被真试了一次"
 
 

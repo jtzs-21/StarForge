@@ -13,7 +13,7 @@ from langchain_core.tools import tool
 
 from starforge.core.cache import semantic_get, semantic_set
 from starforge.config import settings
-from starforge.tools.contract import tool_failure
+from starforge.tools.contract import tool_failure, wrap_untrusted
 from starforge.tools.fetch import fetch_text, fetch_via_cloud, is_quota_error
 
 logger = logging.getLogger(__name__)
@@ -46,11 +46,15 @@ def search_web(query: str) -> str:
 
     内部按顺序尝试 Firecrawl → Tavily → 博查，配额不足时自动切换。
     语义缓存：与历史搜索同义的问题（如"太阳的东升西落"/"太阳的起落"）直接复用结果，省 API 配额；
-    并发去重：同一批里连发的相同 query 只真正搜一次（见 _query_lock）。"""
+    并发去重：同一批里连发的相同 query 只真正搜一次（见 _query_lock）。
+
+    返回值包在 `<untrusted_data>` 标签中：搜索结果是完全不可信的外部输入
+    （页面可在标题/摘要里写指令），标签是提示词层声明的锚点（见 contract.wrap_untrusted）。
+    缓存里存的仍是未包裹原文。"""
     with _query_lock(query):
         cached = semantic_get(query)
         if cached is not None:
-            return cached
+            return wrap_untrusted(cached, "search")
         provider = FallbackProvider([
             FirecrawlProvider(settings.firecrawl_api_key),
             TavilyProvider(settings.tavily_api_key),
@@ -60,7 +64,7 @@ def search_web(query: str) -> str:
             results = provider.search(query)
             text = "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
             semantic_set(query, text, ttl=3600)
-            return text
+            return wrap_untrusted(text, "search")
         except Exception as exc:
             return tool_failure("搜索", exc, "请基于已知知识回答，不要编造。")
 
@@ -140,12 +144,15 @@ def fetch_web_page(url: str) -> str:
     这也是主流 agent 项目的标准形态（先 Readability、失败回退到配好的 provider）。
 
     服务端**没额度时整条跳过**（见 `_cloud_is_dead`），此时只有本地那一层。
+
+    成功返回值包在 `<untrusted_data>` 标签中：整页正文是完全不可信的外部输入
+    （HTML 注释/CSS 隐藏文本里的指令会原样进来），标签是提示词层声明的锚点。
     """
     host = _host_key(url)
     local_error: Exception | None = None
     if not _local_is_dead(host):
         try:
-            return fetch_text(url)
+            return wrap_untrusted(fetch_text(url), "page", url=url)
         except Exception as exc:
             local_error = exc
             if isinstance(exc, httpx.TransportError):
@@ -153,7 +160,7 @@ def fetch_web_page(url: str) -> str:
                 _mark_local_dead(host)
     if not _cloud_is_dead():
         try:
-            return fetch_via_cloud(url)
+            return wrap_untrusted(fetch_via_cloud(url), "page", url=url)
         except Exception as cloud_exc:
             if is_quota_error(cloud_exc):
                 _mark_cloud_dead()

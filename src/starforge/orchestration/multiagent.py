@@ -54,6 +54,7 @@ from starforge.orchestration.agents import (
     science_teacher_prompt,
 )
 from starforge.core.cache import qa_get, qa_set, semantic_get
+from starforge.middleware.logger import make_model_log
 from starforge.core.textutil import harvest_sources    #从正文里抽 URL
 from starforge.sources.memory import (
     load_profiles,
@@ -960,7 +961,8 @@ def load_memory_node(state: AgentState) -> dict:
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
 
-    logger.info("[timing] load_memory %.2fs（L1 %s）", time.monotonic() - t0, "命中" if cached else "未中")
+    logger.info("[timing] load_memory %.2fs（L1 %s，L2 命中 %d 条）",
+                time.monotonic() - t0, "命中" if cached else "未中", memory_hits)
     return {
         "memory_text": memory_text,
         "old_memory": old_memory,
@@ -1304,7 +1306,9 @@ def _build_team_graph():
         system_prompt=_SUPERVISOR_PROMPT,
         state_schema=TeamState,
         # 提前结束：`declare_parts` 写完有效计划后，别让总指挥再开口。
-        middleware=[_PlanStop()],
+        # make_model_log("supervisor")：总指挥此前零打点，而它的首次路由正卡在
+        # 首字前的关键路径上（归因"门 → 路由 → 专家首字"段必需）。
+        middleware=[_PlanStop(), make_model_log("supervisor")],
         name="supervisor",
     )
 

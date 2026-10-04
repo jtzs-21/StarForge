@@ -1,8 +1,9 @@
-"""日志中间件 — 工具调用监控 + 模型前日志。
+"""日志中间件 — 工具调用监控 + 模型调用日志（消息数与耗时）。
 
 基于 LangChain 1.x 官方 AgentMiddleware API：
 - wrap_tool_call：拦截每次工具调用（记录参数、耗时、结果摘要；同步/异步各一份）
-- @before_model：每次模型调用前记录（消息数、时间）
+- before_model / after_model（`make_model_log` 的类中间件）：调用前记消息数、
+  调用后记 `[timing] llm <route>` 耗时
 
 通过 create_agent(..., middleware=[safety_middleware, tool_monitor, make_model_log(route)]) 挂载。
 """
@@ -186,17 +187,43 @@ def usage_log(state: AgentState, runtime) -> None:
 
 
 def make_model_log(route: str):
-    """工厂：生成带路由标签的模型调用前日志中间件。
+    """工厂：生成带路由标签的模型调用日志中间件（before 记消息数，after 记耗时）。
 
     每个专家 agent 路由不同（research/teach/person/observe/data/memory_creator/memory_updater），
     用闭包携带 route，日志就能区分"是哪条路由触发的模型调用"，不再是一句无主的"调用模型"。
     名字带 route（name=f"model_log_{route}"）保证 LangChain 为其生成的中间件类名唯一。
+
+    **`[timing] llm <route>` 是归因链的最后一块**：主图节点有 [timing]、
+    工具批有 tool_time、首字有服务端 TTFT，唯独"专家/总指挥每次模型调用花多久"
+    没有 —— 而 supervisor 首次路由与专家首轮调用正卡在首字前的关键路径上。
+
+    **计时放 wrap_model_call 而不是 before/after 两个节点**：LangGraph 每个
+    钩子节点是独立 context 的 Task，before 里 set 的 ContextVar 到不了 after
+    节点（实测 after 拿到的永远是 default），起止时间必须在**同一个调用栈**里；
+    wrap 的同步/异步两版都要实现，否则异步那条路整个不生效（`_TeamContext` 同款教训）。
     """
 
-    @before_model(name=f"model_log_{route}")
-    def _model_log(state: AgentState, runtime) -> None:
-        msg_count = len(state.get("messages", []))
-        logger.info("[model] %s 调用模型，当前 %d 条消息", route, msg_count)
-        return None
+    class _ModelLog(AgentMiddleware):
+        name = f"model_log_{route}"
 
-    return _model_log
+        def before_model(self, state: AgentState, runtime) -> None:
+            msg_count = len(state.get("messages", []))
+            logger.info("[model] %s 调用模型，当前 %d 条消息", route, msg_count)
+            return None
+
+        def wrap_model_call(self, request, handler):
+            t0 = time.monotonic()
+            try:
+                return handler(request)
+            finally:
+                # finally：异常返回的调用也计时（失败耗时同样是归因数据）
+                logger.info("[timing] llm %s %.2fs", route, time.monotonic() - t0)
+
+        async def awrap_model_call(self, request, handler):
+            t0 = time.monotonic()
+            try:
+                return await handler(request)
+            finally:
+                logger.info("[timing] llm %s %.2fs", route, time.monotonic() - t0)
+
+    return _ModelLog()

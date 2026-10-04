@@ -552,21 +552,25 @@ async def safety_gate_node(state: AgentState) -> dict:
     兜第二层。
     """
     t0 = time.monotonic()
-    mem_r, gate_r = await asyncio.gather(
-        asyncio.to_thread(load_memory_node, state),
-        _gate_verdict(state),
-        return_exceptions=True,
+    mem_task = asyncio.ensure_future(asyncio.to_thread(load_memory_node, state))
+    gate_task = asyncio.ensure_future(_gate_verdict(state))
+    # 快速失败：任一路抛异常立即返回（FIRST_EXCEPTION **不等**另一路跑完），随后
+    # 取消另一路 —— 记忆 0.1s 就挂时，用户不必陪 LLM 判定等满几秒，门也不白烧。
+    # 用 gather(return_exceptions=True) 会等两路全完成才返回，正是要避免的延迟。
+    done, pending = await asyncio.wait(
+        {mem_task, gate_task}, return_when=asyncio.FIRST_EXCEPTION,
     )
-    # 异常优先级保持串行语义：原先记忆先跑，它抛了门根本不会开 —— 所以记忆的异常
-    # 优先冒出去，别被门的结果盖掉。return_exceptions=True 是为了让一路异常
-    # 不取消另一路（gather 默认会在第一个异常时把结果整个丢掉）。
-    if isinstance(mem_r, BaseException):
-        raise mem_r
-    if isinstance(gate_r, BaseException):
-        raise gate_r
+    for t in pending:
+        # 取消只停得住协程；to_thread 里已开跑的线程停不掉，其结果产生后被丢弃
+        # （记忆回写是幂等缓存操作，丢结果无害）。
+        t.cancel()
+    # 两路都失败时按 (记忆, 门) 顺序报错 —— 与串行"记忆先跑先抛"的优先级一致。
+    for t in (mem_task, gate_task):
+        if t in done and not t.cancelled() and t.exception() is not None:
+            raise t.exception()
     # 墙钟 = 并行后这段的真实占用；与上面两条分段日志（各自耗时）对照可看出重叠了多少
     logger.info("[timing] 安全门×记忆 并行墙钟 %.2fs", time.monotonic() - t0)
-    return {**mem_r, **gate_r}
+    return {**mem_task.result(), **gate_task.result()}
 
 
 def route_after_safety_gate(state: AgentState) -> str:
@@ -582,6 +586,7 @@ async def refuse_node(state: AgentState) -> dict:
     """
     llm = _build_llm(thinking=False)
     out: dict = {}
+    t0 = time.monotonic()
     try:
         resp = await llm.ainvoke([
             {"role": "system", "content": REFUSE_SYSTEM},
@@ -594,6 +599,10 @@ async def refuse_node(state: AgentState) -> dict:
             out["_reply"] = resp
     except Exception:
         text = REFUSE_FALLBACK
+    # 拒绝语生成在 unsafe 路径的首字关键路径上（门判定完还要等它才出字）——
+    # 单独计时，别让"门 2.xs"的 safe 路径数据被误套到 unsafe 路径。
+    logger.info("[timing] refuse %.2fs%s", time.monotonic() - t0,
+                "（异常兜底）" if not out and text == REFUSE_FALLBACK else "")
     return {"answer": text, "conversation": [f"助手：{text}"], **out}  #展开 out 返回
 
 

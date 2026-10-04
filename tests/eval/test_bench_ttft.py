@@ -45,40 +45,55 @@ def test_sse_flags_delta_and_error():
     assert sse_flags([]) == (False, False)
 
 
+def test_sse_flags_parses_json_not_substrings():
+    """JSON 顶层键判断，不做子串匹配 —— 文案里含 "delta" 字样的错误帧
+    不该被误判成正文（子串写法会在这里悄悄错）。"""
+    assert sse_flags(['data: {"error": "invalid delta 字段"}']) == (False, True)
+    assert sse_flags([': heartbeat']) == (False, False)      # SSE 注释行
+    assert sse_flags(['data: not-json']) == (False, False)
+
+
 # ── 日志归属与首次调用口径 ──────────────────────────────────────────────────
 
 def test_parse_window_filters_other_requests_and_keeps_only_first_llm_call():
-    """别人的请求一条都不进来；同名 llm 段只取**第一条**（首字关键路径口径）。"""
+    """按 thread 过滤别人的请求；同名 llm 段只取**第一条**（首字关键路径口径）。
+    行格式是**双键**（[request=uuid][thread=...]），单键/旧格式不匹配。"""
+    R = "aaaaaaaaaaaaaaaa"          # 服务端 request UUID（bench 拿不到，只看 thread）
     lines = [
-        "2026-10-04 21:00:01 [INFO] [timing][request=bench-01] llm supervisor 2.10s",
-        "2026-10-04 21:00:03 [INFO] [timing][request=bench-01] llm researcher 6.50s",
+        f"2026-10-04 21:00:01 [INFO] [timing][request={R}][thread=bench-01] llm supervisor 2.10s",
+        f"2026-10-04 21:00:03 [INFO] [timing][request={R}][thread=bench-01] llm researcher 6.50s",
         # 同轮第二次调用（收尾/工具后）—— 不在首字路径，必须丢弃
-        "2026-10-04 21:00:09 [INFO] [timing][request=bench-01] llm supervisor 1.90s",
-        "2026-10-04 21:00:09 [INFO] [timing][request=bench-01] llm researcher 4.20s",
-        # 同秒的其他请求 —— 即使在窗口内也不许进
-        "2026-10-04 21:00:03 [INFO] [timing][request=other-99] llm supervisor 9.99s",
-        "2026-10-04 21:00:03 [INFO] [timing][request=other-99] load_memory 8.88s（L1 未中，L2 命中 7 条）",
-        # 无关联的旧格式行 —— 归属不明，宁缺勿混
-        "2026-10-04 21:00:02 [INFO] [timing] load_memory 5.55s（L1 未中，L2 命中 3 条）",
+        f"2026-10-04 21:00:09 [INFO] [timing][request={R}][thread=bench-01] llm supervisor 1.90s",
+        f"2026-10-04 21:00:09 [INFO] [timing][request={R}][thread=bench-01] llm researcher 4.20s",
+        # 同秒的其他请求（thread 不同）—— 即使在窗口内也不许进
+        "2026-10-04 21:00:03 [INFO] [timing][request=bbbb][thread=other-99] llm supervisor 9.99s",
+        "2026-10-04 21:00:03 [INFO] [timing][request=bbbb][thread=other-99] load_memory 8.88s（L1 未中，L2 命中 7 条）",
+        # 无关联/单键的旧格式行 —— 归属不完整，宁缺勿混
+        f"2026-10-04 21:00:02 [INFO] [timing][request={R}] load_memory 5.55s（L1 未中，L2 命中 3 条）",
+        "2026-10-04 21:00:02 [INFO] [timing] load_memory 4.44s（L1 未中，L2 命中 3 条）",
         # 本轮自己的段
-        "2026-10-04 21:00:03 [INFO] [timing][request=bench-01] load_memory 2.69s（L1 未中，L2 命中 1 条）",
-        "2026-10-04 21:00:04 [INFO] [timing][request=bench-01] 安全门×记忆 并行墙钟 2.70s",
-        "2026-10-04 21:00:10 [INFO] [stream][request=bench-01] 服务端首字 8.10s（请求：你好）",
+        f"2026-10-04 21:00:03 [INFO] [timing][request={R}][thread=bench-01] load_memory 2.69s（L1 未中，L2 命中 1 条）",
+        f"2026-10-04 21:00:03 [INFO] [timing][request={R}][thread=bench-01] L3 candidates=2 best=0.63 threshold=0.70 hit=false",
+        f"2026-10-04 21:00:04 [INFO] [timing][request={R}][thread=bench-01] 安全门×记忆 并行墙钟 2.70s",
+        f"2026-10-04 21:00:10 [INFO] [stream][request={R}][thread=bench-01] 服务端首字 8.10s（请求：你好）",
     ]
     win = parse_window(lines, "bench-01")
 
     assert win["seg"]["llm supervisor"] == [2.10], "第二次调用没被丢掉"
     assert win["seg"]["llm researcher"] == [6.50], "第二次调用没被丢掉"
-    assert win["seg"]["load_memory"] == [2.69], "其他请求/旧格式行污染了统计"
+    assert win["seg"]["load_memory"] == [2.69], "其他请求/单键/旧格式行污染了统计"
     assert win["seg"]["安全门×记忆 并行墙钟"] == [2.70]
     assert win["l2_hits"] == 1, "L2 命中应取本轮而非 other-99 的 7"
     assert win["server_ttft"] == 8.10
+    # L3 遥测：未过阈也要拿到 best（0.63 < 0.70 → hit=false 可区分"差一点"）
+    assert win["l3"] == {"candidates": 2, "best": 0.63, "hit": False}, win["l3"]
 
 
 def test_parse_window_no_rows_is_safe():
     win = parse_window([], "bench-00")
     assert win["seg"] == {}
     assert win["l2_hits"] is None
+    assert win["l3"] is None
     assert win["server_ttft"] is None
 
 

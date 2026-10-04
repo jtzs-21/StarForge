@@ -2,8 +2,9 @@
 
 基于 LangChain 1.x 官方 AgentMiddleware API：
 - wrap_tool_call：拦截每次工具调用（记录参数、耗时、结果摘要；同步/异步各一份）
-- before_model / after_model（`make_model_log` 的类中间件）：调用前记消息数、
-  调用后记 `[timing] llm <route>` 耗时
+- `make_model_log` 的类中间件：`before_model` 记消息数，
+  `wrap_model_call`/`awrap_model_call` 内计时并打 `[timing] llm <route>`
+  （起止必须同一调用栈 —— before/after 是各自独立 context 的图节点）
 
 通过 create_agent(..., middleware=[safety_middleware, tool_monitor, make_model_log(route)]) 挂载。
 """
@@ -11,6 +12,7 @@
 import logging
 import logging.handlers
 import os
+import re
 import time
 from pathlib import Path
 
@@ -34,22 +36,40 @@ def set_trajectory_recorder(recorder: list | None) -> None:
     _trajectory_recorder = recorder
 
 
-def timing_prefix(trace_id: str) -> str:
-    """`[timing][request=xxx]` —— 让分段日志能归属到单次请求。
-
-    没有 trace_id 时退回裸 `[timing]`：入口没传（旧 checkpoint / 外部直调）
-    不该让打点整个失效，只是 bench 那类按 id 过滤的消费方会跳过这些行
-    （宁可少统计，不可把别人的请求算进自己窗口 —— 基线被污染过一次）。
+def safe_thread(thread_id: str) -> str:
+    """thread_id 是**客户端可控**的 —— 直接拼日志能伪造换行/`]` 伪造行、
+    还会破坏 `[thread=...]` 的解析。只留安全字符并限长：
+    格式破坏与日志注入一次解决（bench 的 `bench-07` 全字符合法，不受影响）。
     """
-    return f"[timing][request={trace_id}]" if trace_id else "[timing]"
+    return re.sub(r"[^A-Za-z0-9_.\-]", "_", thread_id)[:64] or "-"
 
 
-def state_trace_id(state) -> str:
-    """从状态里取 trace_id（dict 形态的 Team/Worker state 与 Pydantic 的
-    AgentState 两种形状都会传进来，与 multiagent._hist_field 同一理由）。"""
+def timing_prefix(request_id: str, thread_id: str) -> str:
+    """`[timing][request=<uuid>][thread=<safe>]` —— 分段日志的请求归属。
+
+    - `request_id`：**服务端生成的 UUID**，每请求唯一 —— 生产环境同一会话
+      连续多轮共用 thread_id，靠它才能分开（bench 每轮新建 thread 只是巧合）。
+      服务端生成 = 客户端伪造不了。
+    - `thread_id`：会话 id，**经 `safe_thread` 消毒**后入行 —— bench 按它过滤
+      （它控制 thread 唯一）。
+    - 两键都缺时退回裸 `[timing]`：外部直调/旧 checkpoint 不该让打点失效，
+      只是按键过滤的消费方会跳过（宁缺勿混）。
+    """
+    out = "[timing]"
+    if request_id:
+        out += f"[request={request_id}]"
+    if thread_id:
+        out += f"[thread={safe_thread(thread_id)}]"
+    return out
+
+
+def state_ids(state) -> tuple[str, str]:
+    """从状态里取 (request_id, thread_id)。dict 形态的 Team/Worker state 与
+    Pydantic 的 AgentState 两种形状都会传进来（同 `_hist_field` 的理由）。"""
     if isinstance(state, dict):
-        return str(state.get("trace_id") or "")
-    return str(getattr(state, "trace_id", "") or "")
+        return str(state.get("request_id") or ""), str(state.get("thread_id") or "")
+    return str(getattr(state, "request_id", "") or ""), \
+        str(getattr(state, "thread_id", "") or "")
 
 
 if not logger.handlers:  # 只配置一次，避免重复 handler
@@ -235,17 +255,17 @@ def make_model_log(route: str):
                 return handler(request)
             finally:
                 # finally：异常返回的调用也计时（失败耗时同样是归因数据）
+                rid, tid = state_ids(request.state)
                 logger.info("%s llm %s %.2fs",
-                            timing_prefix(state_trace_id(request.state)),
-                            route, time.monotonic() - t0)
+                            timing_prefix(rid, tid), route, time.monotonic() - t0)
 
         async def awrap_model_call(self, request, handler):
             t0 = time.monotonic()
             try:
                 return await handler(request)
             finally:
+                rid, tid = state_ids(request.state)
                 logger.info("%s llm %s %.2fs",
-                            timing_prefix(state_trace_id(request.state)),
-                            route, time.monotonic() - t0)
+                            timing_prefix(rid, tid), route, time.monotonic() - t0)
 
     return _ModelLog()

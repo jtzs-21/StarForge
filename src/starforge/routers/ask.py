@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -123,7 +124,7 @@ async def ask(req: AskRequest):
             result = await graph.ainvoke(
                 # 按轮字段的重置交给图里的 begin_turn 节点（一处集中，入口不用各记一遍）
                 {"request": req.request, "user_id": settings.user_id,
-                 "trace_id": req.thread_id},
+                 "request_id": uuid.uuid4().hex, "thread_id": req.thread_id},
                 config={
                     "configurable": {"thread_id": req.thread_id},
                     "metadata": {

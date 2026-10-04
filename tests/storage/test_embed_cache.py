@@ -105,3 +105,60 @@ def test_cache_info_reports_hits(fake_client):
     C._embed("木星大红斑")
     info = C._embed_cached.cache_info()
     assert (info.misses, info.hits) == (1, 2)
+
+# ── L3 命中遥测（第三轮评审 P2：把"键不匹配"从假设变成可测量） ─────────────
+
+def _fake_semantic_redis(monkeypatch, entries_by_key):
+    """桩出 semantic_get_stats 需要的 Redis 形状：scan_iter 出键、get 出 JSON。"""
+    class FakeRedis:
+        @staticmethod
+        def scan_iter(_pattern, count=None):
+            return iter(entries_by_key.keys())
+
+        @staticmethod
+        def get(key):
+            return entries_by_key[key]
+
+    monkeypatch.setattr(C, "_SEMANTIC_CACHE", True)
+    monkeypatch.setattr(C, "_get_redis", lambda: FakeRedis())
+
+
+def test_semantic_stats_hit_and_best_score(monkeypatch):
+    """命中：返回结果 + best=真实余弦（供遥测展示）。"""
+    _fake_semantic_redis(monkeypatch, {
+        "semantic:a": C.json.dumps({"emb": [1.0, 0.0], "result": "太阳资料"},
+                                   ensure_ascii=False),
+    })
+    monkeypatch.setattr(C, "_embed", lambda q: [1.0, 0.0])   # 与条目同向 → sim=1.0
+
+    result, stats = C.semantic_get_stats("木星大红斑")
+    assert result == "太阳资料"
+    assert stats["hit"] is True and stats["candidates"] == 1
+    assert abs(stats["best"] - 1.0) < 1e-9 and stats["threshold"] == 0.7
+
+
+def test_semantic_stats_miss_keeps_best_below_threshold(monkeypatch):
+    """未命中：**best 仍要记真实分数** —— 这正是遥测要回答的
+    "差一点过阈"场景。原实现在阈值内才更新 best_sim，未过阈的分数会丢。"""
+    _fake_semantic_redis(monkeypatch, {
+        "semantic:a": C.json.dumps({"emb": [1.0, 0.0], "result": "太阳资料"}),
+        "semantic:b": C.json.dumps({"emb": [0.0, 1.0], "result": "无关资料"}),
+    })
+    # 查询向量与 a 反向（sim=-1）、与 b 正交（sim=0）→ 最高 0.0，低于阈值
+    monkeypatch.setattr(C, "_embed", lambda q: [-1.0, 0.0])
+
+    result, stats = C.semantic_get_stats("差一点的查询")
+    assert result is None and stats["hit"] is False
+    assert stats["best"] == 0.0, "未过阈的最高分必须留下（0.0 = 与 b 正交）"
+    assert stats["candidates"] == 2
+
+
+def test_semantic_stats_empty_candidates_no_embed(monkeypatch):
+    calls = []
+    _fake_semantic_redis(monkeypatch, {})
+    monkeypatch.setattr(C, "_embed", lambda q: (calls.append(q), [0.0])[1])
+
+    result, stats = C.semantic_get_stats("你好")
+    assert result is None and stats["candidates"] == 0
+    assert stats["hit"] is False and stats["best"] is None
+    assert calls == [], "空候选不该付 embedding"

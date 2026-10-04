@@ -23,9 +23,10 @@
 """
 
 import argparse
+import json
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -68,14 +69,25 @@ def pct(vals: list[float], p: float) -> float:
 
 
 def sse_flags(lines) -> tuple[bool, bool]:
-    """从 SSE 行里判 (有正文 delta, 有错误帧)。纯函数，供离线测试。"""
+    """从 SSE 行里判 (有正文 delta, 有错误帧)。纯函数，供离线测试。
+
+    **解析 JSON 看顶层键**，不做子串匹配 —— 子串会把
+    `{"notice": "含\\"delta\\"字样的文案"}` 误判成正文帧；测量工具不该依赖
+    序列化文本的形状（协议今天是单键帧，明天加嵌套字段就会悄悄错）。
+    """
     has_delta = has_error = False
     for line in lines:
         if not line.startswith("data: "):
             continue
-        if '"delta"' in line:
+        try:
+            obj = json.loads(line[len("data: "):])
+        except (ValueError, TypeError):
+            continue                      # 注释行/空行/非 JSON：跳过
+        if not isinstance(obj, dict):
+            continue
+        if "delta" in obj:
             has_delta = True
-        elif '"error"' in line:
+        elif "error" in obj:
             has_error = True
     return has_delta, has_error
 
@@ -109,11 +121,15 @@ def ask(base: str, question: str, thread_id: str, timeout: float = 120.0):
 
 
 _LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
-# 带 request 关联的新格式在前；旧格式（无关联）**不匹配** —— 统计宁缺勿混。
-_RE_SEG = re.compile(r"\[timing\]\[request=([^\]]+)\] (.+?) ([\d.]+)s")
-_RE_LLM = re.compile(r"\[timing\]\[request=([^\]]+)\] llm (\S+) ([\d.]+)s")
-_RE_TTFT = re.compile(r"\[stream\]\[request=([^\]]+)\] \S*首字 ([\d.]+)s")
+# 要求**双键完整**（[request=uuid][thread=safe]）：单键/旧格式行不匹配 ——
+# 归属不完整就不进统计（宁缺勿混）。过滤按 [thread=...] 做（bench 控制
+# thread 唯一且字符集安全；request 是服务端 UUID，客户端拿不到）。
+_RE_SEG = re.compile(r"\[timing\]\[request=[^\]]+\]\[thread=[^\]]+\] (.+?) ([\d.]+)s")
+_RE_LLM = re.compile(r"\[timing\]\[request=[^\]]+\]\[thread=[^\]]+\] llm (\S+) ([\d.]+)s")
+_RE_TTFT = re.compile(r"\[stream\]\[request=[^\]]+\]\[thread=[^\]]+\] \S*首字 ([\d.]+)s")
 _RE_HITS = re.compile(r"L2 命中 (\d+) 条")
+_RE_L3 = re.compile(
+    r"L3 candidates=(\d+) best=([\d.]+|-) threshold=([\d.]+) hit=(true|false)")
 
 
 def read_log_window(path: Path, since: datetime, until: datetime) -> list[str]:
@@ -134,37 +150,44 @@ def read_log_window(path: Path, since: datetime, until: datetime) -> list[str]:
     return out
 
 
-def parse_window(lines: list[str], trace_id: str) -> dict:
-    """归并**本轮（trace_id 匹配）**的日志行。
+def parse_window(lines: list[str], thread_id: str) -> dict:
+    """归并**本轮（thread 匹配）**的日志行。
 
-    - 只收 `[request={trace_id}]` 的行：同秒/窗口内的其他请求被彻底排除；
+    - 只收 `[thread={thread_id}]` 的行：同秒/窗口内的其他请求被彻底排除
+      （request 是服务端 UUID 客户端拿不到，bench 自己控制 thread 唯一）；
     - 每条路径的 llm 调用**只取第一条**（文件顺序 = 时间序）—— 首字关键路径
       只含首次调用，收尾与工具后的第二轮生成不进来；
-    - 其余段（load_memory / safety_gate / 墙钟 / summarize）每轮至多一条，照收。
+    - 其余段（load_memory / L3 / safety_gate / 墙钟 / summarize）每轮至多一条，照收。
     """
     seg: dict[str, list[float]] = {}
     hits: int | None = None
     server_ttft: float | None = None
+    l3: dict | None = None
     for line in lines:
-        if f"[request={trace_id}]" not in line:
+        if f"[thread={thread_id}]" not in line:
             continue
         m = _RE_LLM.search(line)
         if m:
-            seg.setdefault(f"llm {m.group(2)}", []).append(float(m.group(3)))
+            seg.setdefault(f"llm {m.group(1)}", []).append(float(m.group(2)))
             continue
         m = _RE_TTFT.search(line)
         if m:
-            server_ttft = float(m.group(2))
+            server_ttft = float(m.group(1))
             continue
+        m = _RE_L3.search(line)
+        if m:
+            l3 = {"candidates": int(m.group(1)),
+                  "best": None if m.group(2) == "-" else float(m.group(2)),
+                  "hit": m.group(4) == "true"}
         m = _RE_SEG.search(line)
         if m:
-            seg.setdefault(m.group(2), []).append(float(m.group(3)))
+            seg.setdefault(m.group(1), []).append(float(m.group(2)))
         m = _RE_HITS.search(line)
         if m:
             hits = int(m.group(1))
     # 首次调用口径：同名段多条时只留第一条（其余在首字之后）
     return {"seg": {k: v[:1] for k, v in seg.items()},
-            "l2_hits": hits, "server_ttft": server_ttft}
+            "l2_hits": hits, "l3": l3, "server_ttft": server_ttft}
 
 
 def main() -> None:
@@ -191,9 +214,13 @@ def main() -> None:
     rows = []
     for i, (hint, q, phase) in enumerate(plan):
         tid = f"bench-{i:02d}"
-        since = datetime.now()
+        # 时间边界对齐到**整秒**：日志时间戳只有秒级，带微秒的 since 会把
+        # "同秒内更早时刻"的日志排除掉 —— 快路径（热轮 L1 命中）常在开始的
+        # 同一秒内完成，第二版基线缺的 6 条 load_memory 就疑似这个边界。
+        # 归属靠 [thread=...] 精确过滤，窗口放宽 ±1s 无副作用。
+        since = datetime.now().replace(microsecond=0)
         ttft, wall, status = ask(args.base, q, tid)
-        until = datetime.now()
+        until = (datetime.now() + timedelta(seconds=1)).replace(microsecond=0)
         time.sleep(args.sleep)  # 尾部日志（评审/记忆）落盘进窗口
         win = parse_window(read_log_window(log_path, since, until), tid)
         rows.append({"i": i, "hint": hint, "phase": phase, "q": q, "tid": tid,
@@ -231,6 +258,16 @@ def main() -> None:
     block("客户端首字 · 冷轮", [r["ttft"] for r in cold])
     block("客户端首字 · 热轮", [r["ttft"] for r in hot])
     block("配对差值 hot-cold（负=热轮更快）", diffs)
+    # 按**实测命中态**分列：命中才可能有缓存收益，混在一起看不出机制
+    # （且 L2 命中对数通常个位数，混进全量会被淹没）。
+    for label, pred in (
+        ("L2 命中的配对", lambda c, h: (h["l2_hits"] or 0) > 0),
+        ("L2 未命中的配对", lambda c, h: not (h["l2_hits"] or 0)),
+        ("L3 命中的配对", lambda c, h: bool((h["l3"] or {}).get("hit"))),
+        ("L3 未命中的配对", lambda c, h: not (h["l3"] or {}).get("hit")),
+    ):
+        d = [h["ttft"] - c["ttft"] for c, h in pairs if pred(c, h)]
+        block(f"其中 {label}", d)
     if diffs:
         neg = sum(1 for d in diffs if d < 0)
         print(f"  配对 {len(diffs)} 对，热轮更快 {neg} 对；"

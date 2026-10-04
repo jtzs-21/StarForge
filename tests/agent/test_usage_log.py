@@ -52,3 +52,28 @@ def test_silent_when_usage_absent():
     assert _line(_Msg()) is None
     assert _line(_Msg(usage_metadata={})) is None
     assert _line(_Msg(response_metadata={})) is None
+
+
+# ── 请求归属：双键与消毒（第三轮评审 P1：thread_id 客户端可控） ─────────────
+
+def test_safe_thread_strips_log_injection():
+    """thread_id 是客户端可控的 —— 换行/`]` 必须消毒，否则能伪造日志行、
+    破坏 `[thread=...]` 解析。"""
+    from starforge.middleware.logger import safe_thread
+
+    evil = "abc]\n2026-10-05 00:00:00 [INFO] 伪造行"
+    out = safe_thread(evil)
+    assert "\n" not in out and "]" not in out, out
+    assert safe_thread("bench-07") == "bench-07"      # bench 的字符集不受影响
+    assert safe_thread("") == "-"                      # 空也有确定输出
+
+
+def test_timing_prefix_has_both_keys_and_skips_empty():
+    from starforge.middleware.logger import timing_prefix
+
+    both = timing_prefix("uuid-1", "bench-07")
+    assert both == "[timing][request=uuid-1][thread=bench-07]", both
+    # 两键都缺：退回裸前缀（外部直调不许让打点失效，只是按键过滤的消费方跳过）
+    assert timing_prefix("", "") == "[timing]"
+    # thread 即使被消毒也始终在场（bench 靠它过滤）
+    assert "[thread=bench-07]" in timing_prefix("uuid-1", "bench-07")

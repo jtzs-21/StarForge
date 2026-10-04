@@ -159,22 +159,25 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
-def semantic_get(query: str, threshold: float = 0.7):
-    """语义缓存检索：返回与 query 最相似（余弦 >= threshold）的缓存结果。
+def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, dict]:
+    """语义缓存检索（带命中遥测）。返回 (结果或 None, 统计)。
 
-    线性扫描所有语义缓存条目（数据量小，几十条内可接受）。Redis 不可用时返回 None。
+    统计字段：`candidates`（候选条数）、`best`（最高余弦，无论过没过阈；
+    无候选/embed 失败为 None）、`threshold`、`hit`、`embed_fail`。
+    **为什么要 stats**：L3 复活命中率异常低（20 热轮仅 3 命中），而日志只能
+    看到 L1/L2 —— 没有候选、相似度差一点、还是代码逻辑错，三种情况完全
+    分不开，"键不匹配"就只能停在假设。
 
-    **先扫候选，再看要不要嵌入**：与 `qa_get` 同构 —— 没有候选就直接 miss。
-    原写法把 `_embed(query)` 放在 scan 之前，于是"从没搜过"的提问也要先付一次
-    网络往返（实测 0.6~5.5 秒），而这次嵌入没有任何东西可拿来比对。
-    这条路径值得修是因为 `load_memory_node` **每轮都无条件调一次**
-    （在 L1/L2 分支之外），浪费是按轮计的。
+    行为与 `semantic_get` 严格一致：命中判据同为**余弦 > threshold**（严格
+    大于），先扫候选再决定要不要嵌入（没候选不付 embedding 的网络往返）。
     """
     if not _SEMANTIC_CACHE:
-        return None
+        return None, {"candidates": 0, "best": None, "threshold": threshold,
+                      "hit": False, "embed_fail": False}
     r = _get_redis()
     if r is None:
-        return None
+        return None, {"candidates": 0, "best": None, "threshold": threshold,
+                      "hit": False, "embed_fail": False}
     entries = []
     for key in r.scan_iter(f"{SEMANTIC_PREFIX}*", count=_SCAN_COUNT):
         try:
@@ -182,12 +185,16 @@ def semantic_get(query: str, threshold: float = 0.7):
         except Exception:
             continue
     if not entries:          # 没有候选：直接 miss，不付 embedding
-        return None
+        return None, {"candidates": 0, "best": None, "threshold": threshold,
+                      "hit": False, "embed_fail": False}
     try:
         emb = _embed(query)
     except Exception:
-        return None
-    best, best_sim = None, threshold
+        return None, {"candidates": len(entries), "best": None,
+                      "threshold": threshold, "hit": False, "embed_fail": True}
+    # 追踪**全局**最高分（原实现在阈值内才更新，未过阈的 best_score 拿不到 ——
+    # 而"差一点过阈"恰恰是遥测要回答的问题），最后统一判命中。
+    best, best_sim = None, -1.0
     for data in entries:
         try:
             sim = _cosine(emb, data["emb"])
@@ -195,7 +202,19 @@ def semantic_get(query: str, threshold: float = 0.7):
             continue
         if sim > best_sim:
             best_sim, best = sim, data["result"]
-    return best
+    hit = best_sim > threshold      # 与原行为一致：严格大于
+    stats = {"candidates": len(entries), "best": (best_sim if best is not None else None),
+             "threshold": threshold, "hit": hit, "embed_fail": False}
+    return (best if hit else None), stats
+
+
+def semantic_get(query: str, threshold: float = 0.7):
+    """语义缓存检索：返回与 query 最相似（余弦 > threshold）的缓存结果。
+
+    薄包装 `semantic_get_stats`（只要结果的调用方用它，如 `search_web`）。
+    线性扫描所有语义缓存条目（数据量小，几十条内可接受）。Redis 不可用时返回 None。
+    """
+    return semantic_get_stats(query, threshold)[0]
 
 
 def semantic_set(query: str, result: str, ttl: int) -> None:

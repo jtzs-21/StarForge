@@ -5,6 +5,7 @@
 截断、读的字段名变了会让记忆"消失"而日志一片安静。mem0 升级后**先跑这个文件**。
 """
 import inspect
+from types import SimpleNamespace
 
 import mem0.memory.main as mem0_main
 from mem0 import Memory
@@ -90,6 +91,7 @@ def test_get_memory_ensures_collection_before_constructing(monkeypatch):
         embedding_model = _Emb()
 
     order: list[str] = []
+    monkeypatch.setattr(M.store, "get_client", lambda: object())
     monkeypatch.setattr(M, "_ensure_collection",
                         lambda _client: order.append("ensure"))
     monkeypatch.setattr(M.Memory, "from_config",
@@ -102,7 +104,7 @@ def test_get_memory_ensures_collection_before_constructing(monkeypatch):
         M.reset_memory()
     assert order == ["ensure", "mem0"], f"建表没在 mem0 构造之前发生: {order}"
 
-def test_mem0_embedding_routed_through_our_cache():
+def test_mem0_embedding_routed_through_our_cache(monkeypatch):
     """mem0 的 embedding 必须走 `cache._embed`（同一份 lru_cache）。
 
     mem0 自带的 client **完全没有缓存**，同一句话连嵌 5 次就是 5 次网络往返
@@ -111,18 +113,56 @@ def test_mem0_embedding_routed_through_our_cache():
 
     补丁失效（mem0 换了 embedding 模型类的结构）的表现只是"问候又变慢"，
     **不会报错** —— 所以要有测试钉住。
-    """
-    import starforge.sources.memory as M
-    from starforge.core.cache import _embed_cached
 
-    _embed_cached.cache_clear()
-    m = M._get_memory()
-    m.embedding_model.embed("缓存探针文本", "search")
-    hits_before = _embed_cached.cache_info().hits
-    m.embedding_model.embed("缓存探针文本", "search")     # 第二次
-    assert _embed_cached.cache_info().hits > hits_before, \
-        "mem0 的 embedding 没走我们的缓存 —— 同一句话每轮要重复嵌入"
+    本测试只验缓存路由：Milvus 与 embedding 服务都用假对象，禁止联网。
+    """
+    import starforge.core.cache as C
+    import starforge.sources.memory as M
+
+    class _FakeEmbeddings:
+        def __init__(self, owner):
+            self.owner = owner
+
+        def create(self, *, model, input):
+            self.owner.calls += 1
+            return SimpleNamespace(
+                data=[SimpleNamespace(embedding=[1.0, 0.0, 0.0])]
+            )
+
+    class _FakeEmbedClient:
+        def __init__(self):
+            self.calls = 0
+            self.embeddings = _FakeEmbeddings(self)
+
+    class _FakeMemory:
+        class _Emb:
+            embed = None
+            embed_batch = None
+
+        def __init__(self):
+            self.embedding_model = self._Emb()
+
+    client = _FakeEmbedClient()
+    monkeypatch.setattr(M.store, "get_client", lambda: object())
+    monkeypatch.setattr(M, "_ensure_collection", lambda _client: None)
+    monkeypatch.setattr(M.Memory, "from_config",
+                        staticmethod(lambda _cfg: _FakeMemory()))
+    monkeypatch.setattr(C, "_get_embed_client", lambda: client)
+
+    C._embed_cached.cache_clear()
     M.reset_memory()
+    try:
+        m = M._get_memory()
+        m.embedding_model.embed("缓存探针文本", "search")
+        hits_before = C._embed_cached.cache_info().hits
+        m.embedding_model.embed("缓存探针文本", "search")     # 第二次
+        assert C._embed_cached.cache_info().hits > hits_before, \
+            "mem0 的 embedding 没走我们的缓存 —— 同一句话每轮要重复嵌入"
+        assert client.calls == 1, \
+            "缓存未生效，embedding 服务被重复调用"
+    finally:
+        M.reset_memory()
+        C._embed_cached.cache_clear()
 
 def test_reset_memory_clears_ensured_cache(monkeypatch):
     """`reset_memory()` 必须清掉 `_ensured`，否则沙箱会静默测错配置。

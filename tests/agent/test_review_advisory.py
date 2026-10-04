@@ -33,15 +33,27 @@ def _fake_researcher(state):
     return {"answer": r["messages"][-1].content}
 
 
-def test_reviewer_outputs_pass_only():
+def test_reviewer_outputs_pass_only(monkeypatch):
     """reviewer_node 不得再返回 retry_count（字段已从 AgentState 移除）。"""
+    class _FakeReviewLLM:
+        async def ainvoke(self, _prompt):
+            return AIMessage(content='{"pass": true, "comment": ""}')
+
+    # 只验返回字段契约；模型和历法服务都替换成假对象，保持单元测试离线。
+    monkeypatch.setattr(
+        "starforge.orchestration.multiagent._build_llm",
+        lambda **_kwargs: _FakeReviewLLM(),
+    )
+    monkeypatch.setattr(
+        "starforge.orchestration.multiagent._today_text",
+        lambda: "",
+    )
     state = AgentState(answer="木星大红斑是一次持续数百年的巨型反气旋风暴，"
                               "由哈勃与朱诺号观测证实，详见 NASA 与 ESA 公报。")
     out = asyncio.run(reviewer_node(state))
     assert "retry_count" not in out, "reviewer 不应再操作 retry_count"
     assert set(out) == {"review_pass", "review_comment"}, \
         f"reviewer 只应产出 review_pass/review_comment，实际 {set(out)}"
-
 
 def test_review_comment_not_baked_into_answer():
     """评审意见必须与 answer 分离：记忆沉淀（memory_postprocess）与 eval judge 都从

@@ -91,6 +91,10 @@ export function emptyStats(): UsageStats {
  * - tool_result：某个工具**跑完之后**的结果（成功/失败 + 一行摘要）。与 status 分开，
  *   是因为"正在搜"和"搜到了没有"是两件事：原先只有前者，搜索失败在界面上完全不可见，
  *   用户只看到一个没有来源的回答，看不出是搜索挂了。与 status 一样是临时进度，不持久化。
+ * - thinking：专家的思考增量（DeepSeek reasoning_content）。**只在流式期展示**：
+ *   不持久化（动辄数千字，存进 localStorage 会明显膨胀），正文一开始它就随
+ *   thinking 气泡一起消失（气泡的 v-if 是 streaming && !hasContent）。注意它是
+ *   **增量**不是全量 —— SDK 每个 chunk 只装自己那段，前端用 `+=` 累加。
  * - usage：一次模型调用的用量。**推送时机与正文无关**（agent 可能调好几次模型），
  *   所以既不是进度也不是正文 —— 它是"这次回答花了多少"的账，逐次累加。
  * - tool_time：**一批**工具跑完的总耗时（毫秒）。一批 = 一次模型调用同时派发出的
@@ -108,6 +112,8 @@ export interface StreamFrame {
   reset?: string
   notice?: string
   tool_result?: ToolResult
+  /** 思考增量（一段，不是全量）—— 只在流式期显示，不进 Message、不持久化。 */
+  thinking?: string
   usage?: Usage
   tool_time?: number
   error?: string

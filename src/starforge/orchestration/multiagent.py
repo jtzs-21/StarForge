@@ -2050,6 +2050,35 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 # 在循环开头就已经处理完了。这里只剩**正文**。
                 if getattr(msg, "type", "") == "tool":
                     continue
+                # 思考增量（DeepSeek 思考模式的 reasoning_content）。
+                #
+                # **必须在下面 `if not c` 之前取**：纯思考块的 content 是空的，
+                # 放到那道坎后面会被静默 continue 掉 —— 而 `additional_kwargs`
+                # 在这整条管道里从来没人读过。
+                #
+                # 准入口径与正文**完全一致**（上面四层过滤之后），只有"怎么处理"不同：
+                # - 不进 `_is_process_text` / `_lead_done`：那套词表（我来/正在/让我…）
+                #   是给正文首块用的，思考里大量命中。让思考走它不但会把整段思考当
+                #   过程话吞掉，还会**写脏 `_lead_done`** —— 该路径从此标成"已查过"，
+                #   真正的正文首块再也不会被检查，过程话就漏进答案了；
+                # - 不吃 `_suppress`：多部分压的是半成品**正文**，思考是"还在干活"
+                #   的信号，压掉它用户就只能对着状态行干等（与 status / 工具行放行
+                #   同一条既有规则）；
+                # - 不标 `_mark_ttft()`：TTFT 口径是"第一个正文字"，思考排在正文之前，
+                #   算进去等于把指标从"多久见到答案"偷换成"多久见到思考"。
+                #
+                # 取值用 `getattr` 而非直接属性访问：这段包在下面的
+                # `except Exception: continue` 里，直接访问抛 AttributeError 会被
+                # 吞掉 —— 帧无声消失、测试还不红，是最难查的一类故障。
+                #
+                # 这里**只 yield 一条单键帧**，绝不与 delta 合成一个 dict：前端
+                # store 是 if/else-if 链，一帧多键只有第一个匹配的分支生效，
+                # 合帧会让正文整帧丢失。同 chunk 两样都有时就是先思考、后正文。
+                _reasoning = (getattr(msg, "additional_kwargs", None) or {}).get(
+                    "reasoning_content"
+                )
+                if _reasoning:
+                    yield {"thinking": _reasoning}
                 c = getattr(msg, "content", "") or ""
                 if not c:
                     continue

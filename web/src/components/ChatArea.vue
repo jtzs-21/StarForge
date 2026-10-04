@@ -88,6 +88,23 @@ watch(messages, async () => {
 }, { deep: true })
 
 /**
+ * 思考内容一变就滚 —— 上面那个 watch **盯不到它**：`state.thinking` 不在
+ * `messages` 里（它和 toolLines 一样是 store 上的临时进度，不进 Message）。
+ * 不补这条的话，思考流长到超过一屏，新内容就长在可视区外了 ——
+ * 这不会红任何测试，只有真机能发现。
+ *
+ * 两段滚动：思考块自己滚到底（尾部跟随，最新一行始终可见，旧的可往上回看）；
+ * 外层仍按 `pinned` 规则跟随，与正文的滚动行为一致。
+ */
+const thinkBox = ref<HTMLElement | null>(null)
+watch(() => state.thinking, async () => {
+  await nextTick()
+  const t = thinkBox.value
+  if (t) t.scrollTop = t.scrollHeight
+  if (pinned.value) scrollToBottom()
+})
+
+/**
  * 用户自己发了新消息 → **强制**回到底部，不管他之前翻到哪儿。
  * 这是唯一该打断阅读的情形：他刚说了话，正在等回答。
  */
@@ -275,6 +292,10 @@ watch(messages, async () => {
               <span class="chat-thinking-dots"><span /><span /><span /></span>
               <span class="chat-thinking-text">{{ state.status || '正在思考…' }}</span>
             </div>
+            <!-- 专家思考的实时增量（只在流式期显示：正文一到，这个气泡整个消失）。
+                 类名用 chat-reasoning 而非 chat-thinking* —— 后者是这整块加载占位的
+                 命名空间。ref 给 watch 用：思考块自己滚到底，尾部跟随（见 script）。 -->
+            <div v-if="state.thinking" ref="thinkBox" class="chat-reasoning">{{ state.thinking }}</div>
             <!-- 工具结果逐条列出：只显示最后一条会丢掉「三次抓取挂了两次」这个信息，
                  而搜索失败可见正是它存在的理由 -->
             <ul v-if="state.toolLines.length" class="chat-tool-lines">
@@ -608,6 +629,19 @@ watch(messages, async () => {
 }
 
 .chat-thinking-head { display: flex; align-items: center; gap: 12px; position: relative; z-index: 1; }
+/* ── 思考内容（流式期临时显示）──
+   限高 + 内部滚动：DeepSeek 思考动辄数千字，不限高会把气泡撑出屏幕好几屏。
+   尾部跟随不在这里做（在 watch 里滚 thinkBox），CSS 只负责给出高度上限。
+   pre-wrap 保留思考里的换行 —— 它是成段的文字，压成一行就没法读了。 */
+.chat-reasoning {
+  max-height: 168px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  font-size: 12.5px; line-height: 1.7;
+  color: var(--color-text-muted);
+  white-space: pre-wrap; word-break: break-word;
+  position: relative; z-index: 1;   /* 让开气泡那道扫光（::after），同 head/tool-lines */
+}
 .chat-tool-lines {
   list-style: none; margin: 0; padding: 0;
   display: flex; flex-direction: column; gap: 4px;

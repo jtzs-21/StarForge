@@ -10,12 +10,16 @@ from starforge.orchestration.multiagent import _is_parallel_branch, _owner_of, s
 
 class _Msg:
     def __init__(self, content="", type="AIMessageChunk", tool_call_chunks=None,
-                 usage_metadata=None):
+                 usage_metadata=None, additional_kwargs=None):
         self.content = content
         self.type = type
         self.tool_call_chunks = tool_call_chunks or []
         self.tool_calls = []
         self.usage_metadata = usage_metadata
+        # 思考增量（DeepSeek reasoning_content）就住在里面 —— 真消息必有此字段，
+        # 桩上省了它，生产代码一访问就是 AttributeError（而且会被流式的
+        # `except Exception: continue` 吞掉，测试还不会红）。
+        self.additional_kwargs = additional_kwargs or {}
 
 class _FakeGraph:
     """只实现 stream_answer 用到的两个方法。"""
@@ -180,6 +184,16 @@ def _expert_echo(content):
     return (("team:run-1",), "messages",
             (_Msg(content=content, type="tool"),
              {"langgraph_node": "tools", "lc_agent_name": "supervisor"}))
+
+def _think(text, node="researcher"):
+    """一条**专家的思考增量**。
+
+    `content` 必须为空 —— 真实的纯思考块就是这样，塞了 content 就测不到那道
+    "空内容就跳过"的闸门，而思考帧正是死在那道闸门里。
+    """
+    return (("team:run-1", "tools:run-3"), "messages",
+            (_Msg(content="", additional_kwargs={"reasoning_content": text}),
+             {"langgraph_node": "model", "lc_agent_name": node}))
 
 def _compose(content):
     return _main(content, "compose")
@@ -570,3 +584,88 @@ def test_parallel_branch_body_is_suppressed():
         (("team:run-1", "1"), "messages", (_Msg(content="专家半成品正文"), {})),
     ]))
     assert _text(events) == "", f"多部分的专家半成品漏给了用户: {_text(events)!r}"
+
+
+# ============================================================
+# 思考帧（DeepSeek reasoning_content）
+# ============================================================
+
+def test_thinking_frame_streams_before_answer():
+    """思考帧在正文之前流出，且**不混进 delta** —— 内容为空的思考块只有这条路径能救。"""
+    events = asyncio.run(_collect([_think("先核对近十年的观测记录"), _expert("正文")]))
+    ths = [i for i, ev in enumerate(events) if ev.get("thinking")]
+    ds = [i for i, ev in enumerate(events) if ev.get("delta")]
+    assert ths and ds and ths[0] < ds[0], f"思考帧顺序不对: {events}"
+    assert "先核对" not in _text(events), "思考内容混进了正文"
+
+
+def test_chunk_with_thinking_and_content_yields_both():
+    """同一 chunk 两样都有：必须是**两次 yield**（先思考后正文）。
+
+    合成 `{"thinking":..., "delta":...}` 双键帧的话，前端 store 是 if/else-if 链、
+    只认第一个匹配的分支，delta 会整帧丢失 —— 用户看到思考却等不到答案。
+    """
+    ev = (("team:run-1", "tools:run-3"), "messages",
+          (_Msg(content="最终答案", additional_kwargs={"reasoning_content": "草稿"}),
+           {"langgraph_node": "model", "lc_agent_name": "researcher"}))
+    events = asyncio.run(_collect([ev]))
+    assert _text(events) == "最终答案", f"正文丢了: {events}"
+    assert any(e.get("thinking") == "草稿" for e in events), f"思考丢了: {events}"
+
+
+def test_multi_part_still_streams_thinking():
+    """多部分只压**正文**，思考帧照常放行 —— 与 status / 工具行同一条规则。
+
+    这段正好是用户最长时间看不到任何内容的时候，思考是唯一能证明"还在干活"的信号。
+    """
+    events = asyncio.run(_collect([
+        _declared(2),
+        _think("中间这个专家的推理"),
+        _expert("这是半成品正文"),
+        _compose("合成答案"),
+    ]))
+    assert any(e.get("thinking") for e in events), f"思考帧被多部分压制吞掉了: {events}"
+    assert _text(events) == "合成答案"
+
+
+def test_thinking_does_not_consume_process_text_check():
+    """思考不许写脏 `_lead_done`。
+
+    `_is_process_text` 的词表（我来/正在/让我…）是给**正文首块**用的，思考里大量
+    命中 —— 让思考走那道判定，不但会把整段思考当过程话吞掉，还会把该路径标成
+    "已查过"，真正的正文首块从此失去检查，过程话就漏进答案了。
+    """
+    events = asyncio.run(_collect([
+        _think("我来分析一下这个问题"),
+        _sub("我来搜索一下"),
+        _sub("正文"),
+    ]))
+    assert _text(events) == "正文", f"首块过程话漏出去了: {_text(events)!r}"
+
+
+def test_memory_subagent_thinking_is_excluded():
+    """记忆子 agent 的思考同样永不放行 —— 思考提取必须在那四层过滤**之后**。"""
+    events = asyncio.run(_collect([
+        (("memory_creator:run-1",), "messages",
+         (_Msg(content="", additional_kwargs={"reasoning_content": "这条要不要存"}),
+          {"langgraph_node": "model"})),
+        _sub("正文"),
+    ]))
+    assert not any(e.get("thinking") for e in events), f"记忆子 agent 的思考漏出去了: {events}"
+
+
+def test_supervisor_thinking_never_reaches_the_user():
+    """总指挥的思考（派给谁、怎么拆）不给用户看，与它的正文同一待遇。"""
+    events = asyncio.run(_collect([
+        (("team:run-1",), "messages",
+         (_Msg(content="", additional_kwargs={"reasoning_content": "这个该派给研究员"}),
+          {"langgraph_node": "model", "lc_agent_name": "supervisor"})),
+    ]))
+    assert not any(e.get("thinking") for e in events), f"总指挥的思考漏出去了: {events}"
+
+
+def test_main_graph_thinking_is_not_emitted():
+    """主图分支不加思考提取 —— 那些节点全部 thinking=False，加了就是死代码。"""
+    m = _Msg(content="", additional_kwargs={"reasoning_content": "怎么把答案拼起来"})
+    events = asyncio.run(_collect([((), "messages", (m, {"langgraph_node": "compose"}))]))
+    assert not any(e.get("thinking") for e in events), events

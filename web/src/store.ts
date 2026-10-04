@@ -51,6 +51,12 @@ export const state = reactive({
    */
   toolLines: [] as ToolResult[],
   /**
+   * 本轮专家的思考增量累加（临时进度，不持久化 —— 与 toolLines 同一生命周期）。
+   * 只在流式期显示：正文一开始，thinking 气泡整个消失，这段也随之不可见。
+   * 不进 Message / persist()：DeepSeek 思考动辄数千字，存进 localStorage 会明显膨胀。
+   */
+  thinking: '',
+  /**
    * 正在"打印为 PDF"的那条消息下标（见 utils/export.ts）。
    * 放在 store 而不是让打印函数去 querySelector：渲染逻辑才是"第几条对应哪个节点"
    * 的唯一权威，打印只是请求一个状态。
@@ -164,6 +170,7 @@ export async function ask(text: string, appendUser = true): Promise<void> {
   state.hasContent = false
   state.status = '正在分析你的问题…'
   state.toolLines = []
+  state.thinking = ''
 
   // 本轮计时：首 token 等待从**请求发出的那一刻**算起（含检索/路由），
   // 那才是用户实际等的时间 —— 从第一个字算起会把最煎熬的那段排除掉。
@@ -190,9 +197,10 @@ export async function ask(text: string, appendUser = true): Promise<void> {
         continue
       }
       if (f.reset) {
-        // 重规划：上一版作废。清空已显示的内容与工具行，从零重来。
+        // 重规划：上一版作废。清空已显示的内容、工具行与思考，从零重来。
         s.messages[idx].content = ''
         state.toolLines = []
+        state.thinking = ''
         state.hasContent = false
         state.status = f.reset
       } else if (f.delta) {
@@ -216,6 +224,13 @@ export async function ask(text: string, appendUser = true): Promise<void> {
         st.steps++
         st.toolCalls++
         state.toolLines.push(f.tool_result)
+      } else if (f.thinking) {
+        // 思考**增量**，累加（SDK 每个 chunk 只装自己那段）。
+        // **不置 hasContent** —— 一置位，thinking 气泡整个消失（它的 v-if 是
+        // streaming && !hasContent），思考内容自己也跟着没了。
+        // 也不改 state.status：思考不是"还在等什么"的进度文案，
+        // 而且 status 分支带 !hasContent 门，两者职责不同。
+        state.thinking += f.thinking
       } else if (f.status && !state.hasContent) {
         // 只在尚无正文时展示：status 说的是"还在等什么"，等到正文出现它就没意义了
         state.status = f.status
@@ -243,6 +258,7 @@ export async function ask(text: string, appendUser = true): Promise<void> {
     state.stopped = false
     state.hasContent = false
     state.status = ''
+    state.thinking = ''    // 几十 KB 的思考不该留在内存里跨轮累积
     abortC = null
     s.ts = Date.now()
     // 这一轮成功到达后端 → 检查点已重新写上，"上下文已过期"不再成立，撤掉标记。

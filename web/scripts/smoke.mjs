@@ -73,6 +73,11 @@ async function waitOrFalse(page, fn, timeout = 10000) {
  */
 const DEFAULT_FRAMES = [
   { status: '正在分析你的问题…' },
+  // 思考**两帧**且排在正文之前（DeepSeek 的 reasoning 在 final answer 之前到达）。
+  // 两帧是必需的：一帧测不出 `+=` 与 `=` 的区别 —— 拼反了（每帧覆盖）
+  // 断言只会看到后半截，而那正是这次接线上唯一容易写错的地方。
+  { thinking: '先确认大红斑的成因' },
+  { thinking: '，再核对颜色来源。' },
   { status: '🔍 正在联网搜索…' },
   // 用量与工具耗时：底部状态条的数据来源。喂进去是为了让"帧 → 状态条"这段
   // 接线也被测到 —— 它曾经整条不可见（星空层画在了界面之上），而当时的
@@ -299,6 +304,14 @@ async function main() {
     await page.type('.composer-input', '木星大红斑')
     await page.click('.send-btn')
 
+    // 思考块：两帧必须**累加**成一句（增量拼反了这里只看得到后半截）。
+    // 放在工具行断言之前 —— 思考帧比工具行先到，先等它能把两个等待的窗口都留足。
+    const thinkShown = await waitOrFalse(page, () =>
+      document.querySelector('.chat-reasoning')?.textContent?.includes(
+        '先确认大红斑的成因，再核对颜色来源') === true, 8000)
+    check('思考内容流式显示且按增量累加', thinkShown,
+      (await text(page, '.chat-reasoning')) ?? '(没有思考块)')
+
     // 流进行中：工具结果逐条列出，失败那条要有独立标记（这正是它存在的理由）
     // 等**两条都到齐**再断言 —— 只等第一条会在第二条到达前就采样，测出假失败
     const bothLines = await waitOrFalse(
@@ -325,6 +338,8 @@ async function main() {
           'notice 被丢弃了（这正是它不能用 status 通道的原因）')
     check('notice 排在正文之后',
           (reply?.indexOf('反气旋') ?? -1) < (reply?.indexOf('未取得外部来源') ?? -1))
+    // 思考只活在流式期：正文一到，气泡整个消失（不持久化，Message 里也没有它）
+    check('正文到达后思考块消失', !(await page.$('.chat-reasoning')))
 
     // 刷新后仍在：notice 要随消息一起持久化，不能只活在流式过程中。
     // 先等流真正收尾：persist() 在 send() 的 finally 里跑，而 notice 到达时

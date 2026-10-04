@@ -1,7 +1,8 @@
 from fastapi import APIRouter
 
-from starforge.schemas.memory import MemoryCountResponse, MemoryDeleteResponse, MemoryListResponse, MemoryProfileResponse, MemorySearchRequest, MemorySearchResponse, MemoryTopicDetailResponse, MemoryTopicsResponse
+from starforge.schemas.memory import MemoryCountResponse, MemoryDeleteResponse, MemoryListResponse, MemoryProfileDeleteResponse, MemoryProfileResponse, MemorySearchRequest, MemorySearchResponse, MemoryTopicDetailResponse, MemoryTopicsResponse
 from starforge.sources.memory import (
+    delete_profile,
     delete_research,
     list_by_topic,
     list_research,
@@ -49,6 +50,23 @@ def profiles():
         return MemoryProfileResponse(profiles=load_profiles())
     except Exception as exc:
         return MemoryProfileResponse(profiles=[], error=str(exc)[:100])
+
+
+@router.delete("/delete/profile/{key}", response_model=MemoryProfileDeleteResponse)
+def delete_profile_memory(key: str):
+    """按 key 删除一条用户画像。
+
+    路径与 `/delete/topic/{topic}` 同构（动词/维度/标识），handler 命名同
+    `delete_topic_memory`。带 `response_model=` 是为与本 router 其余端点一致
+    （`delete_topic_memory` 是唯一漏掉的那个），并让响应形状受 schema 约束。
+
+    失败时返回 200 + `error`（本 router 既有风格），所以前端除了 `resp.ok`
+    还要读 body 的 `error`，否则"删失败"与"本来就没有这条"在响应里分不开。
+    """
+    try:
+        return MemoryProfileDeleteResponse(key=key, deleted=delete_profile(key))
+    except Exception as e:
+        return MemoryProfileDeleteResponse(key=key, deleted=0, error=str(e))
 
 
 @router.get("/list", response_model=MemoryListResponse)

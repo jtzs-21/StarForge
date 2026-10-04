@@ -108,4 +108,19 @@ export const memoryApi = {
     await fetch('/api/memory/delete/topic/' + encodeURIComponent(t),
                 { method: 'DELETE', headers: authHeaders() })
   },
+  /**
+   * 删除一条用户画像。
+   *
+   * 照 `deleteThread` 而不是 `deleteTopic`（后者不查 `resp.ok`，失败被无声吞掉）。
+   * 还要多读一层 body：画像删除端点是本 router 既有风格 —— **失败也返回 200 +
+   * `error` 字段**，只查 `resp.ok` 的话，"删失败"和"本来就没有这条"在
+   * 响应里长得一模一样，界面会显示成删成功了。
+   */
+  deleteProfile: async (k: string) => {
+    const resp = await fetch('/api/memory/delete/profile/' + encodeURIComponent(k),
+                             { method: 'DELETE', headers: authHeaders() })
+    if (!resp.ok) throw new Error(`服务端删除失败 ${resp.status}`)
+    const d = (await resp.json()) as { deleted?: number; error?: string | null }
+    if (d.error) throw new Error(String(d.error))
+  },
 }

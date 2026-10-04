@@ -117,3 +117,55 @@ def test_profile_updater_skips_when_off(monkeypatch):
         assert calls["n"] == 0, "关闭状态不写画像"
     finally:
         ma._MEMORY_PERSIST = True
+
+
+# ============================================================
+# 用户画像删除（记忆库弹层手动删）
+# ============================================================
+
+def _to_temp_profile_db(monkeypatch, tmp_path):
+    """把画像表指到临时库 —— 测试绝不写用户的 data/starforge_memory.db。"""
+    monkeypatch.setattr(M, "DB_PATH", tmp_path / "mem.db")
+
+
+def test_delete_profile_removes_exactly_that_key(monkeypatch, tmp_path):
+    """按 key 删一条：只少那一条，返回 1；同名 key 的别人不受影响。"""
+    _to_temp_profile_db(monkeypatch, tmp_path)
+    M.save_profile("家乡", "武汉", user_id="u1")
+    M.save_profile("兴趣", "深空摄影", user_id="u1")
+    M.save_profile("家乡", "上海", user_id="u2")      # 别人的同名 key
+
+    assert M.delete_profile("家乡", user_id="u1") == 1
+
+    left = {p["key"]: p["value"] for p in M.load_profiles(user_id="u1")}
+    assert left == {"兴趣": "深空摄影"}, f"删错了: {left}"
+    # 复合主键是 (user_id, key)：别人那条一根汗毛都不能少
+    assert M.load_profiles(user_id="u2") == [{"key": "家乡", "value": "上海"}]
+
+
+def test_delete_missing_profile_returns_zero(monkeypatch, tmp_path):
+    """删一个不存在的 key 返回 0、不抛 —— "本来就没有"是正常结果不是失败。
+
+    注意这与 `delete_profile` **不就地 catch** 并不矛盾：SQL 出错会照常抛给
+    router 填进 error 字段；返回 0 只表示"没有这一行"。
+    """
+    _to_temp_profile_db(monkeypatch, tmp_path)
+    M.save_profile("家乡", "武汉")
+    assert M.delete_profile("从没存在过") == 0
+    assert len(M.load_profiles()) == 1
+
+
+def test_deleted_profile_can_be_saved_again(monkeypatch, tmp_path):
+    """删完之后用户再提一次，会被重新记回来 —— 这是**已知且接受**的行为。
+
+    已定决策：不做墓碑。能让画像复活的唯一现实路径就是用户自己重提（助手侧不会
+    导致复活：画像删了就不在 prompt 里，它不会再复述）。这条测试把该决策钉住，
+    免得将来有人"顺手"加墓碑，却不知道当初为什么不要。
+    """
+    _to_temp_profile_db(monkeypatch, tmp_path)
+    M.save_profile("家乡", "武汉")
+    assert M.delete_profile("家乡") == 1
+    assert M.load_profiles() == []
+
+    M.save_profile("家乡", "武汉")                    # 用户又说了一次
+    assert M.load_profiles() == [{"key": "家乡", "value": "武汉"}]

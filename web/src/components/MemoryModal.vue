@@ -59,6 +59,22 @@ async function removeTopic(topic: string) {
   await refresh()
 }
 
+async function removeProfile(p: MemoryProfile) {
+  // 文案里点明"可能被记回来"：这是已知且接受的行为（唯一复活路径是用户自己
+  // 再提一次），不说的话用户删完过两天看见它回来，会当成 bug 报。
+  if (!confirm(`删除画像「${p.key}：${p.value}」？\n之后你再提到这类信息时，可能会被自动记回来。`)) return
+  try {
+    await memoryApi.deleteProfile(p.key)
+  } catch (e) {
+    // 失败**不 refresh**：条目还在原位，用户能直接重试；刷一次反而把它
+    // 从界面上抹掉、造成"删掉了"的错觉 —— 那正是这次要修的问题。
+    error.value = (e as Error).message
+    return
+  }
+  error.value = ''
+  await refresh()
+}
+
 onMounted(refresh)
 </script>
 
@@ -125,6 +141,7 @@ onMounted(refresh)
             <div v-for="p in profiles" :key="p.key" class="kv">
               <span class="kv-key">{{ p.key }}</span>
               <span class="kv-val">{{ p.value }}</span>
+              <button class="kv-del" title="删除这条画像" @click="removeProfile(p)">删除</button>
             </div>
           </section>
 
@@ -179,7 +196,18 @@ onMounted(refresh)
   border-bottom: 1px solid var(--color-border); font-size: 13.5px;
 }
 .kv-key { color: var(--color-accent); font-weight: 600; flex-shrink: 0; min-width: 60px; }
-.kv-val { color: var(--color-text); }
+/* flex: 1 让值占满中间、把删除钮顶到行尾；min-width: 0 是 flex 子项不换行的开关 */
+.kv-val { color: var(--color-text); flex: 1; min-width: 0; word-break: break-word; }
+/* 行内小删除钮：**不复用 .ghost**（那是 8×16 的块级操作规格，每行画像都放一个
+   会把弹层撑成按钮墙）。危险色沿用与 .ghost.danger 同一组变量。 */
+.kv-del {
+  margin-left: auto; align-self: center; flex-shrink: 0;
+  background: none; border: none; cursor: pointer;
+  padding: 2px 6px; border-radius: var(--radius-sm);
+  font-size: 12px; color: var(--color-text-muted);
+  transition: color 0.15s, background 0.15s;
+}
+.kv-del:hover { color: var(--color-danger); background: var(--color-danger-bg); }
 
 .topic {
   width: 100%; display: flex; align-items: center; gap: 10px;

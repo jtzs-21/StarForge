@@ -463,6 +463,30 @@ def load_profiles(user_id: str = USER_ID) -> list[dict]:
     return [{"key": r[0], "value": r[1]} for r in rows]
 
 
+def delete_profile(key: str, user_id: str = USER_ID) -> int:
+    """删掉一条用户画像，返回删除行数（0 = 这个 key 本来就不在）。
+
+    复合主键就是 `(user_id, key)`，按 key 删天然精确 —— 不会误删同名 key 的别人。
+
+    **不就地 catch**（与 `save_profile`/`load_profiles` 一致，也与
+    `delete_topic_sources` 相反）：后者被 `delete_research` 嵌套调用，吞掉异常是为了
+    不让整个主题删除半途而废；这里由端点直接调用，吞掉会把"删除失败"降级成
+    `deleted=0`，与"本来就没有这条"在响应里长得一模一样，前端也就无从报错。
+    异常冒到 router 层填进 `error` 字段才有意义。
+
+    **不做墓碑**：删完之后用户再提到同一事实会被 LLM 重新提取回来，这是已知且
+    接受的行为 —— 唯一的复活路径就是用户自己重提，而那本来就该重新记录。
+    """
+    conn = _get_profile_db()
+    cur = conn.execute(
+        "DELETE FROM user_profile WHERE user_id = ? AND key = ?", (user_id, key)
+    )
+    conn.commit()
+    n = cur.rowcount
+    conn.close()
+    return n
+
+
 # ============================================================
 # 主题级来源（SQLite）
 # ============================================================

@@ -37,6 +37,18 @@ class MemoryProfileResponse(BaseModel):
     error: str | None = None
 
 
+class MemoryProfileDeleteResponse(BaseModel):
+    """按 key 删除用户画像的结果。
+
+    字段是 `key` 而不是 `topic` —— 不复用 `MemoryDeleteResponse`：那是主题维度，
+    混用会让 response_model 与实际载荷对不上。
+    """
+
+    key: str
+    deleted: int
+    error: str | None = None
+
+
 class MemoryListResponse(BaseModel):
     """列出数据库所有数据"""
     memories: list[dict]

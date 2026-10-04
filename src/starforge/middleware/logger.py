@@ -34,6 +34,24 @@ def set_trajectory_recorder(recorder: list | None) -> None:
     _trajectory_recorder = recorder
 
 
+def timing_prefix(trace_id: str) -> str:
+    """`[timing][request=xxx]` —— 让分段日志能归属到单次请求。
+
+    没有 trace_id 时退回裸 `[timing]`：入口没传（旧 checkpoint / 外部直调）
+    不该让打点整个失效，只是 bench 那类按 id 过滤的消费方会跳过这些行
+    （宁可少统计，不可把别人的请求算进自己窗口 —— 基线被污染过一次）。
+    """
+    return f"[timing][request={trace_id}]" if trace_id else "[timing]"
+
+
+def state_trace_id(state) -> str:
+    """从状态里取 trace_id（dict 形态的 Team/Worker state 与 Pydantic 的
+    AgentState 两种形状都会传进来，与 multiagent._hist_field 同一理由）。"""
+    if isinstance(state, dict):
+        return str(state.get("trace_id") or "")
+    return str(getattr(state, "trace_id", "") or "")
+
+
 if not logger.handlers:  # 只配置一次，避免重复 handler
     logger.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")  #年月日时分秒
@@ -217,13 +235,17 @@ def make_model_log(route: str):
                 return handler(request)
             finally:
                 # finally：异常返回的调用也计时（失败耗时同样是归因数据）
-                logger.info("[timing] llm %s %.2fs", route, time.monotonic() - t0)
+                logger.info("%s llm %s %.2fs",
+                            timing_prefix(state_trace_id(request.state)),
+                            route, time.monotonic() - t0)
 
         async def awrap_model_call(self, request, handler):
             t0 = time.monotonic()
             try:
                 return await handler(request)
             finally:
-                logger.info("[timing] llm %s %.2fs", route, time.monotonic() - t0)
+                logger.info("%s llm %s %.2fs",
+                            timing_prefix(state_trace_id(request.state)),
+                            route, time.monotonic() - t0)
 
     return _ModelLog()

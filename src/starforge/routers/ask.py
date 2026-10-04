@@ -122,7 +122,8 @@ async def ask(req: AskRequest):
         async with _gate(), asyncio.timeout(settings.answer_deadline_seconds):
             result = await graph.ainvoke(
                 # 按轮字段的重置交给图里的 begin_turn 节点（一处集中，入口不用各记一遍）
-                {"request": req.request, "user_id": settings.user_id},
+                {"request": req.request, "user_id": settings.user_id,
+                 "trace_id": req.thread_id},
                 config={
                     "configurable": {"thread_id": req.thread_id},
                     "metadata": {

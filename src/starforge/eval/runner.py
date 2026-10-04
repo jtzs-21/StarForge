@@ -84,9 +84,10 @@ class EvalRunner:
             t0 = time.time()
             converged, error = True, ""
             try:
+                eval_tid = f"eval-{case.id}-{uuid4()}"
                 result = await graph.ainvoke(
-                    {"request": case.question},
-                    config={"configurable": {"thread_id": f"eval-{case.id}-{uuid4()}"}},  #每题独立会话
+                    {"request": case.question, "trace_id": eval_tid},
+                    config={"configurable": {"thread_id": eval_tid}},  #每题独立会话
                 )
                 elapsed = time.time() - t0
                 actual_route = result.get("next", "<缺失>")

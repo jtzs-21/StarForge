@@ -100,3 +100,38 @@ def test_memory_failure_fails_fast_without_waiting_for_the_llm(monkeypatch):
     # 阈值给足慢机器余量（这里比较的是 0.0x 秒 vs 5 秒，余量极大）
     assert time.monotonic() - t0 < 0.3, \
         f"记忆失败没有尽快抛出（等了 {time.monotonic() - t0:.2f}s，LLM 桩要 5s）"
+
+
+def test_outer_cancellation_cancels_the_running_children(monkeypatch):
+    """**外层被取消**（用户按停止 / 客户端断开 / 图 deadline）时子任务不许变孤儿。
+
+    节点内 `await asyncio.wait()` 自己被取消时，正常路径的 `pending.cancel()`
+    根本走不到 —— 没有 except 里的兜底取消，安全门的 LLM 调用会继续白跑完。
+    """
+    gate_saw_cancel = threading.Event()
+
+    class SleepyLLM:
+        async def ainvoke(self, _prompt):
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                gate_saw_cancel.set()
+                raise
+
+    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: SleepyLLM())
+    monkeypatch.setattr(MA, "load_memory_node", lambda state: {"memory_text": ""})
+
+    async def run():
+        node = asyncio.ensure_future(
+            MA.safety_gate_node(MA.AgentState(request="你好")))
+        await asyncio.sleep(0.1)          # 让两路真正开跑（LLM 进入 sleep）
+        node.cancel()                     # 模拟外层取消
+        try:
+            await node
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(0.2)          # 给被取消的子任务完成取消处理的时间
+
+    asyncio.run(run())
+    assert gate_saw_cancel.is_set(), \
+        "外层取消没有传到安全门子任务（它会作为孤儿继续跑完，白烧一次 LLM）"

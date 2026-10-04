@@ -54,7 +54,7 @@ from starforge.orchestration.agents import (
     science_teacher_prompt,
 )
 from starforge.core.cache import qa_get, qa_set, semantic_get
-from starforge.middleware.logger import make_model_log
+from starforge.middleware.logger import make_model_log, state_trace_id, timing_prefix
 from starforge.core.textutil import harvest_sources    #从正文里抽 URL
 from starforge.sources.memory import (
     load_profiles,
@@ -71,6 +71,9 @@ from starforge.tools.contract import is_failure, wrap_untrusted, UNTRUSTED_NOTE 
 class AgentState(BaseModel):
     request: str = ""    #本轮的原始用户请求
     user_id: str = "starforge"  # 记忆/画像归属身份
+    # 本轮的请求关联 id（= thread_id）：[timing] 打点带上它，日志才能按请求归属 ——
+    # 时间戳只有秒级，窗口法会被同秒的其他请求污染（基线实测 n>25）。
+    trace_id: str = ""
     next: str = ""  # supervisor 路由结果：research/teach/person/observe/data/chat/refuse
     answer: str = ""
     review_pass: bool = False  # 评审是否通过（仅记录，不再驱动打回）
@@ -107,6 +110,7 @@ class TeamState(LibraryAgentState):
     # 独立于 messages 存一份：任务写在工具参数里而不是消息正文里，worker 直接读它。
     task: str
     user_id: str
+    trace_id: str
     memory_text: str
     memory_high: bool
     summary: str
@@ -233,6 +237,7 @@ class WorkerState(LibraryAgentState):
     request: NotRequired[str]
     task: NotRequired[str]
     user_id: NotRequired[str]
+    trace_id: NotRequired[str]
     memory_text: NotRequired[str]
     memory_high: NotRequired[bool]
     summary: NotRequired[str]
@@ -518,14 +523,17 @@ async def _gate_verdict(state: AgentState) -> dict:
     data = extract_json((await _build_llm(thinking=False).ainvoke(prompt)).content)
     if not isinstance(data, dict):
         logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）")
-        logger.info("[timing] safety_gate %.2fs（判定不可解析）", time.monotonic() - t0)
+        logger.info("%s safety_gate %.2fs（判定不可解析）",
+                    timing_prefix(state_trace_id(state)), time.monotonic() - t0)
         return {}
     if not bool(data.get("unsafe", False)):
-        logger.info("[timing] safety_gate %.2fs（safe）", time.monotonic() - t0)
+        logger.info("%s safety_gate %.2fs（safe）",
+                    timing_prefix(state_trace_id(state)), time.monotonic() - t0)
         return {}
     reason = str(data.get("reason") or "").strip()
     logger.info("[safety] 前置门判定整句不安全：%s", reason[:80])
-    logger.info("[timing] safety_gate %.2fs（unsafe，拒绝语另计）", time.monotonic() - t0)
+    logger.info("%s safety_gate %.2fs（unsafe，拒绝语另计）",
+                timing_prefix(state_trace_id(state)), time.monotonic() - t0)
     # 复用拒绝节点：它的提示词、异常兜底、流式行为都是现成的
     return {**(await refuse_node(state)), "next": "refuse"}
 
@@ -558,9 +566,18 @@ async def safety_gate_node(state: AgentState) -> dict:
     # 快速失败：任一路抛异常立即返回（FIRST_EXCEPTION **不等**另一路跑完），随后
     # 取消另一路 —— 记忆 0.1s 就挂时，用户不必陪 LLM 判定等满几秒，门也不白烧。
     # 用 gather(return_exceptions=True) 会等两路全完成才返回，正是要避免的延迟。
-    done, pending = await asyncio.wait(
-        {mem_task, gate_task}, return_when=asyncio.FIRST_EXCEPTION,
-    )
+    try:
+        done, pending = await asyncio.wait(
+            {mem_task, gate_task}, return_when=asyncio.FIRST_EXCEPTION,
+        )
+    except BaseException:
+        # **外层被取消**（用户按停止 / 客户端断开 / 图 deadline）时 await 会直接抛，
+        # 不走下面的 cancel —— 没有这个 finally，两个子任务会变孤儿继续跑：
+        # 门的 LLM 白烧一次、记忆线程照常回写。finally 里也 cancel：对已完成的
+        # 任务 cancel 是无害 no-op。
+        for t in (mem_task, gate_task):
+            t.cancel()
+        raise
     for t in pending:
         # 取消只停得住协程；to_thread 里已开跑的线程停不掉，其结果产生后被丢弃
         # （记忆回写是幂等缓存操作，丢结果无害）。
@@ -570,7 +587,8 @@ async def safety_gate_node(state: AgentState) -> dict:
         if t in done and not t.cancelled() and t.exception() is not None:
             raise t.exception()
     # 墙钟 = 并行后这段的真实占用；与上面两条分段日志（各自耗时）对照可看出重叠了多少
-    logger.info("[timing] 安全门×记忆 并行墙钟 %.2fs", time.monotonic() - t0)
+    logger.info("%s 安全门×记忆 并行墙钟 %.2fs",
+                timing_prefix(state_trace_id(state)), time.monotonic() - t0)
     return {**mem_task.result(), **gate_task.result()}
 
 
@@ -599,10 +617,14 @@ async def refuse_node(state: AgentState) -> dict:
         if text != REFUSE_FALLBACK:
             out["_reply"] = resp
     except Exception:
+        # 必须记原因：这里静默吞过一次 —— 基线里两轮 refuse 0.00s 走了兜底，
+        # 没有异常类型与消息，事后完全无法归因（是 API 拒答还是参数错）。
+        logger.warning("[refuse] 拒绝语生成失败，用兜底字符串", exc_info=True)
         text = REFUSE_FALLBACK
     # 拒绝语生成在 unsafe 路径的首字关键路径上（门判定完还要等它才出字）——
     # 单独计时，别让"门 2.xs"的 safe 路径数据被误套到 unsafe 路径。
-    logger.info("[timing] refuse %.2fs%s", time.monotonic() - t0,
+    logger.info("%s refuse %.2fs%s", timing_prefix(state_trace_id(state)),
+                time.monotonic() - t0,
                 "（异常兜底）" if not out and text == REFUSE_FALLBACK else "")
     return {"answer": text, "conversation": [f"助手：{text}"], **out}  #展开 out 返回
 
@@ -902,7 +924,8 @@ async def summarize_node(state: AgentState) -> dict:
     )
     # 分段计时（首字前固定开销归因用）：全库此前没有任何节点级耗时数据，
     # 只有整轮 TTFT —— 不分段就无法知道下一块瓶颈在哪。
-    logger.info("[timing] summarize %.2fs", time.monotonic() - t0)
+    logger.info("%s summarize %.2fs",
+                timing_prefix(state_trace_id(state)), time.monotonic() - t0)
     return {
         "summary": resp.content.strip(),
         "conversation": Overwrite(recent),
@@ -961,8 +984,9 @@ def load_memory_node(state: AgentState) -> dict:
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
 
-    logger.info("[timing] load_memory %.2fs（L1 %s，L2 命中 %d 条）",
-                time.monotonic() - t0, "命中" if cached else "未中", memory_hits)
+    logger.info("%s load_memory %.2fs（L1 %s，L2 命中 %d 条）",
+                timing_prefix(state_trace_id(state)), time.monotonic() - t0,
+                "命中" if cached else "未中", memory_hits)
     return {
         "memory_text": memory_text,
         "old_memory": old_memory,
@@ -1098,6 +1122,7 @@ def _worker_tool(worker: str, description: str):
             "request": state.get("request", ""),
             "task": task,
             "user_id": state.get("user_id", ""),
+            "trace_id": state.get("trace_id", ""),
             "memory_text": state.get("memory_text", ""),
             "memory_high": state.get("memory_high", False),
             "summary": state.get("summary", ""),
@@ -1340,6 +1365,7 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
             "request": state.request,
             "task": "",
             "user_id": state.user_id,
+            "trace_id": state.trace_id,
             "memory_text": state.memory_text,
             "memory_high": state.memory_high,
             "summary": state.summary,
@@ -1404,6 +1430,7 @@ async def _run_worker(state: AgentState, part: dict, config: RunnableConfig) -> 
             "request": task,
             "task": task,
             "user_id": state.user_id,
+            "trace_id": state.trace_id,
             "memory_text": state.memory_text,
             # **强制关掉记忆回答版**：`memory_text` 是用**原始整句请求**检索的，而复合
             # 请求横跨多个主题 —— 命中记忆的可能是 A 部分，却会让 B 部分（比如问最新
@@ -1844,8 +1871,8 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         nonlocal _ttft_ms   #修改外层变量
         if _ttft_ms is None:
             _ttft_ms = (time.monotonic() - t0) * 1000
-            logger.info("[stream] 服务端首字 %.2fs（请求：%s）",
-                        _ttft_ms / 1000, (request or "")[:24])
+            logger.info("[stream][request=%s] 服务端首字 %.2fs（请求：%s）",
+                        thread_id, _ttft_ms / 1000, (request or "")[:24])
 
     #如果没传图，异步构建默认图。
     graph = graph or await build_multiagent()
@@ -1886,7 +1913,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 先推一个初态：确认 SSE 已连上，覆盖 supervisor/记忆检索/专家首 token 前那段"无输出空白期"，
     yield {"status": "正在分析你的问题…"}
     async for event in graph.astream(
-        {"request": request, "user_id": user_id},
+        {"request": request, "user_id": user_id, "trace_id": thread_id},
         config=config,
         # 两种模式：`messages` 是正文与用量，`custom` 是工具进度
         stream_mode=["messages", "custom"],
@@ -2070,6 +2097,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
 
     # 收尾一条，把两个数放一起 —— 排查"这轮为什么慢"时看一条线就够。
     # 首字那行是**流出去时**就打的（万一后面卡住，也留得下证据）。
-    logger.info("[stream] 本轮结束：服务端首字 %s / 整轮 %.2fs",
+    logger.info("[stream][request=%s] 本轮结束：服务端首字 %s / 整轮 %.2fs",
+                thread_id,
                 f"{_ttft_ms / 1000:.2f}s" if _ttft_ms is not None else "无正文",
                 time.monotonic() - t0)

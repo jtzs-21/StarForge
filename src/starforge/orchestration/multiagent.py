@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import operator
-import re
+import re   #解析标题、解析回执文案
 import threading
 import time
 from typing import Annotated
@@ -24,19 +24,18 @@ def set_memory_persistence(enabled: bool) -> None:
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentState as LibraryAgentState
-from langchain.agents.middleware import AgentMiddleware, hook_config
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain.agents.middleware import AgentMiddleware, hook_config    #写中间件并声明"可跳到 END"
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import InjectedToolCallId, tool
-from langgraph.prebuilt import InjectedState
-from langgraph.types import Command
+from langchain_core.tools import InjectedToolCallId, tool   #让工具能拿到图状态与工具调用 id 但不进入工具的 schema
+from langgraph.prebuilt import InjectedState   #注入图状态到工具参数
+from langgraph.types import Command   #工具返回的状态更新指令
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
-from langgraph.types import Overwrite
+from langgraph.types import Overwrite   #覆盖 reducer
 from pydantic import BaseModel, Field
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import NotRequired    #TypedDict 的可选字段标记
 
 from starforge.orchestration.agents import (
     DATA_RESEARCHER_PROMPT,
@@ -55,55 +54,48 @@ from starforge.orchestration.agents import (
     science_teacher_prompt,
 )
 from starforge.core.cache import qa_get, qa_set, semantic_get
-from starforge.core.textutil import harvest_sources
+from starforge.core.textutil import harvest_sources    #从正文里抽 URL
 from starforge.sources.memory import (
-    USER_ID,
     load_profiles,
     save_profile,
-    save_research,
     save_topic_sources,
     search_research,
 )
 from starforge.core.textutil import extract_json
 from starforge.tools.calendar_tools import get_date_info
-from starforge.tools.contract import is_failure
+from starforge.tools.contract import is_failure    #判断工具返回是否是"契约化的失败文本"
 
 
+#主图状态
 class AgentState(BaseModel):
-    request: str = ""
-    user_id: str = "starforge"  # 记忆/画像归属身份（单用户，取自 settings.user_id）
+    request: str = ""    #本轮的原始用户请求
+    user_id: str = "starforge"  # 记忆/画像归属身份
     next: str = ""  # supervisor 路由结果：research/teach/person/observe/data/chat/refuse
     answer: str = ""
     review_pass: bool = False  # 评审是否通过（仅记录，不再驱动打回）
     review_comment: str = ""  # 评审意见；**不并进 answer**（记忆沉淀与评分都读 answer）
-    memory_hits: int = 0  # 是否命中缓存
+    memory_hits: int = 0  # 是否命中缓存/记忆（命中条数）
     save_type: str = "skip"  # 记忆后处理结果：skip/new/update
     topic: str = ""  # 记忆主题：memory_postprocess 判定后写入，供沉淀时复用
-    profiles: list[dict] = Field(default_factory=list)
-    summary: str = ""
+    profiles: list[dict] = Field(default_factory=list)  #本轮抽出的用户画像条目
+    summary: str = ""   #达到阈值后压缩出的对话摘要
     memory_text: str = ""  # 命中的记忆，格式化后（load_memory 注入，全图共享）
     old_memory: str = ""  # 最相关一条记忆正文（给 postprocess/updater 判断 update）
     old_topic: str = ""  # 最相关一条记忆的主题（updater 覆盖更新用）
     memory_high: bool = False  # 高置信命中记忆（semantic_score>=0.7）→ 专家用记忆版 agent 免搜索
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)  # 跨轮对话历史
-    # 多部分请求：总指挥交接过的专家与产出。**不加 reducer** —— 加了 operator.add 会让
-    # begin_turn_node 的重置静默失效（reducer 算的是 old + []），上一轮的报告会串进来。
-    subtasks: list[dict] = Field(default_factory=list)  # [{route, worker, request}]
+    subtasks: list[dict] = Field(default_factory=list)  # [{route, worker, request}]，本轮实际发生过的交接，刻意不加 reducer
     subtask_answers: list[str] = Field(default_factory=list)  # 各专家原始输出，按交接顺序
     declared_parts: int = 0  # 总指挥声明的部分数；流式层据此决定压不压制中间正文
 
 
+#总指挥状态
 class TeamState(LibraryAgentState):
     """总指挥这张图的状态：库的 `AgentState` + 我们要透传给专家的上下文。
 
     **继承库的 `AgentState` 而不是自己写 `TypedDict`**：它带来 `messages`
     （`add_messages` 追加 + 去重）与 **`jump_to`** —— 后者是 `before_model` 中间件
     提前结束循环时写的那个通道（见 `_PlanStop`），自己写 schema 就得把这套抄一遍。
-
-    **不再需要 `remaining_steps`**：那是 `langgraph-supervisor` 的 `create_supervisor`
-    内部用 `create_react_agent` 时强制的托管通道。换成 `create_agent` 后没有这个要求，
-    而且 `create_agent` **拒绝托管通道出现在输入 schema 里**
-    （`Invalid managed channels detected in InputSchema`）—— 留着会在构图时直接抛。
 
     `request` 独立于 messages 存一份，是因为专家的上下文中间件要拿到一段
     自包含的请求文本，而从消息流里翻出来得靠扫描。
@@ -118,12 +110,6 @@ class TeamState(LibraryAgentState):
     memory_high: bool
     summary: str
     conversation: list[str]
-    # 多部分请求的**计划**：`[{"worker", "task"}]`，由 `declare_parts` 一次写全。
-    # 写了它就说明这轮走"同时开跑"那条路 —— `team_node` 拿到它就不再让总指挥逐个交接，
-    # 而是直接并发跑这些专家（见 team_node）。单部分请求这个通道一直是空的。
-    #
-    # **普通通道，不加 reducer**：只有一个写者（`declare_parts`），而团队图每轮都是
-    # 新起的一份状态（`_team_graph` 没挂 checkpointer），所以不会跨轮累积。
     plan: list[dict]
 
 
@@ -147,7 +133,7 @@ def begin_turn_node(state: AgentState) -> dict:
         "subtasks": [],
         "subtask_answers": [],
         "declared_parts": 0,
-        # conversation 是跨轮历史（summarize 会压缩它），**不能**在这里清
+        # conversation 是跨轮历史（summarize 会压缩它），不能在这里清
     }
 
 
@@ -156,13 +142,15 @@ def derive_topic(answer: str, request: str = "") -> str:
 
     LLM 偶尔不给 topic，而主题是沉淀与"按主题更新"的主键，不能为空。
     """
-    m = re.search(r"^#\s+(.+)$", answer or "", re.M)
-    return (m.group(1).strip() if m else "") or (request or "")[:15] or "未命名"
+
+    m = re.search(r"^#\s+(.+)$", answer or "", re.M)   #在 answer 里找 Markdown 一级标题（# 标题），re.M让 ^ 匹配每行开头
+    return (m.group(1).strip() if m else "") or (request or "")[:15] or "未命名"  #如果找到标题，用标题；否则用 request 前 15 字；再否则用 "未命名"
 
 
-MAX_SUBTASKS = 3  # 复合请求最多拆几个部分（提示词里也写了同一个数，declare_parts 按它校验）
+MAX_SUBTASKS = 3  # 复合请求最多拆几个部分
 
 
+#本轮是不是多部分请求
 def _is_loop(state: AgentState) -> bool:
     """本轮是否走了「多个部分」的路径。单一判据，全图都读它。
 
@@ -191,21 +179,23 @@ def _use_memory_agent(state: AgentState) -> bool:
     return state.memory_high and not _is_loop(state)
 
 
+#state没定义类型，怎么get到key的value？首先load_memory_node会写入主图状态，team_node把主图状态写入团队图状态
+#team_node里的_team_graph是构建好的总指挥，总指挥里的状态是teamstate，然后_worker_tool把团队状态写入专家状态
 def _hist_field(state, key):
     """从团队状态字典或 `AgentState` 里读一个字段 —— 两种形状都会传进来。
 
     专家的上下文中间件读的是**团队的 TypedDict**（`request.state`），而安全门、闲聊、
     评审读的是 `AgentState`（pydantic）。同一个 `_history_text` 两边都要能用。
     """
-    if isinstance(state, dict):
-        return state.get(key)
-    return getattr(state, key, None)
+    if isinstance(state, dict):   #判断state是不是字典
+        return state.get(key)  #是字典返回 state.get(key)
+    return getattr(state, key, None)  
 
 
 def _history_text(state) -> str:
     parts = []
-    summary = _hist_field(state, "summary")
-    conversation = _hist_field(state, "conversation")
+    summary = _hist_field(state, "summary")  #读 summary 字段
+    conversation = _hist_field(state, "conversation")  #读 conversation 字段
     if summary:
         parts.append(f"【之前的对话摘要】{summary}")
     if conversation:
@@ -213,27 +203,19 @@ def _history_text(state) -> str:
     return f"\n\n以下是之前的对话历史，请结合上下文理解用户意图：\n" + "\n".join(parts) if parts else ""
 
 
-# ========== 专家 worker：库原生形状 ==========
+# ========== 专家 worker ==========
 #
 # 每个专家都是一个**真的 `create_agent` 图**（内部有 model / tools 节点、自己跑工具
-# 循环）。总指挥通过 `_worker_tool` 把它当**工具**调起（官方推荐的 subagents pattern），
+# 循环）。总指挥通过 `_worker_tool` 把它当**工具**调起，
 # 调的时候把这些上下文字段显式传进去 —— 我们只在那一处碰消息，不造第二条正文。
-#
-# 这一层曾经是手写的包装，它为了"统一返回形状"另造了一条 AIMessage（因为有的专家返回
-# 模型消息、有的只返回文本）。LangGraph 在节点返回时会把状态里的消息**再发一遍**，
-# 而去重只认 `message.id`（`pregel/_messages.py`）：另造那条 id 是 None、拿到一个新
-# uuid，于是同一份回答被推给了用户两遍。转发真消息就没有这个问题。
 #
 # ⚠️ `_worker_tool` 里返回的是 `out["messages"][-1].content`（一个字符串），
 # **不是**那条真消息 —— 它作为工具的返回值成为 `ToolMessage` 进总指挥的历史，
 # 不进专家的状态，所以上面那个"再发一遍"的问题不会被重新引入。
 #
-# 专家"该看到什么"不写在这层包装里，而由 `_TeamContext` 中间件在**模型调用前**决定：
-# 库给 `wrap_model_call` 留了 `request.override(...)`，可以整体换掉送模型的
-# messages / 系统提示词 / 工具表。这正是"记忆回答版"该有的形状 —— 不是建两个 agent
-# 二选一（提示词与工具必须一起换，两处各选一次迟早不同步），而是一次调用一次决定。
 
 
+#专家状态
 class WorkerState(LibraryAgentState):
     """专家 agent 的状态：库的 `AgentState` + 团队透传给它的上下文。
 
@@ -243,6 +225,8 @@ class WorkerState(LibraryAgentState):
     **不复用 `TeamState`**：它带 `remaining_steps` 这个托管通道，而 `create_agent`
     拒绝托管通道出现在输入 schema 里（`Invalid managed channels detected in
     InputSchema`）。那个托管通道只对总指挥那张图有意义。
+
+    使用NotRequired是因为专家有时不需要全部上下文
     """
 
     request: NotRequired[str]
@@ -253,18 +237,15 @@ class WorkerState(LibraryAgentState):
     summary: NotRequired[str]
     conversation: NotRequired[list[str]]
 
-
+##
 def _own_messages(messages: list) -> list:
     """本专家**自己的**消息（工具往返），**不含任何团队历史**。
 
-    **这个函数现在是恒等的**，因为专家不再共享一张团队消息流：每个 worker 由
-    `_worker_tool` 用一次全新的 `ainvoke` 调起，拿到的 `messages` 里**只有它自己的
-    工具往返**（第一次调用时是空的）。旧版共享历史，要从"最后一条交接回执"往后切、
-    还要滤掉库塞的"控制权交回"回执 —— 那套随 `langgraph-supervisor` 一起没了。
+    现在基本是恒等的：每个 worker 都由 `_worker_tool` 用一次全新的 `ainvoke` 调起，
+    拿到的 `messages` 里只有它自己的工具往返。
 
-    保留它而不是内联，是为了标出**为什么可以原样用 `request.messages`**：
-    少一条工具往返的 AIMessage 或 ToolMessage，LangGraph 就抛 INVALID_CHAT_HISTORY，
-    整轮中断。
+    保留它而不是内联，是为了标出**为什么可以原样用 `request.messages`**：少一条工具
+    往返的 AIMessage 或 ToolMessage，LangGraph 就抛 INVALID_CHAT_HISTORY，整轮中断。
     """
     return list(messages)
 
@@ -279,7 +260,7 @@ def _memory_variant(state) -> bool:
     """
     if not _hist_field(state, "memory_high"):
         return False
-    return declared_parts(_hist_field(state, "messages") or []) <= 1
+    return declared_parts(_hist_field(state, "messages") or []) <= 1   #声明的部分数 ≤ 1 才返回 True
 
 
 def _task_text(state) -> str:
@@ -291,7 +272,7 @@ def _task_text(state) -> str:
     多部分才用改写版（交接工具的必填参数 `task`）：那是不拆就没法各自作答的场景。
     """
     task = (_hist_field(state, "task") or "").strip()
-    if declared_parts(_hist_field(state, "messages") or []) > 1:
+    if declared_parts(_hist_field(state, "messages") or []) > 1:   #如果声明的部分数 > 1，返回 task（改写版）
         return task
     return _hist_field(state, "request") or task
 
@@ -302,10 +283,6 @@ def _researcher_sys(state) -> str:
     profile_text = "、".join(f"{p['key']}={p['value']}" for p in profiles) if profiles else ""
     memory_text = _hist_field(state, "memory_text") or "（无相关记忆）"
 
-    # ⚠️ 必须显式拼列表：早先写成 `A if 条件 else B` 紧接相邻字符串字面量，而 else
-    # 分支会把后面整串字面量都吞进去 —— profile 非空时（绝大多数真实用户）系统
-    # 提示词只剩一行画像，记忆、联网指令、对话历史全被静默丢掉。拼列表之后，
-    # 条件分支在结构上就不可能影响别的内容。
     sys_parts = []
     if profile_text:
         sys_parts.append(f"以下是与用户相关的画像（L3），回答时结合：\n{profile_text}\n")
@@ -318,7 +295,7 @@ def _researcher_sys(state) -> str:
     # 历史统一走 _history_text：它带 state.summary（压缩后的对话摘要），
     # 裸 conversation 会漏掉摘要。
     sys_parts.append(_history_text(state))
-    return "".join(sys_parts)
+    return "".join(sys_parts)   #把所有片段拼成一个字符串返回
 
 
 def _shared_sys(state) -> str:
@@ -425,34 +402,30 @@ class _TeamContext(AgentMiddleware):
     拦在模型调用前，做三件事：
 
     1. **消息**：`prefix_fn` 给的那几条放在最前，后面接本专家自己的工具往返
-       （`_own_messages`）—— 团队 messages 里别人的交接记录、别人的报告、总指挥的
-       旁白一律不进专家的上下文。闲聊与安全守门员 `own_messages=False`：它们的提示词
-       里已经把请求与历史都写全了，再补一次就成了两遍。
-    2. **系统提示词**：走 `messages` 而不是 `request.system_message`。后者会被库拼在
-       消息列表最前面，和 `prefix_fn` 那条 SystemMessage 一起变成两段 system —— 而原来
-       节点里**就是**两段（`create_agent` 自带的 `system_prompt` 本就是叠加不是覆盖，
-       实测过）。走 messages 才能逐字复现原来的形状。
-    3. **工具**：`_memory_variant` 为真时裁成空表 —— 记忆回答版是"提示词+工具"一起换的，
-       分两处各决定一次迟早不同步。
+       （`_own_messages`）—— 别人的交接记录、别人的报告、总指挥的旁白一律不进它的
+       上下文。闲聊与安全守门员 `own_messages=False`：它们的提示词里已经写全了。
+    2. **系统提示词**：走 `messages` 而不是 `request.system_message` —— 后者会被库拼在
+       消息列表最前面，与 `prefix_fn` 那条 SystemMessage 一起变成两段 system。
+    3. **工具**：`_memory_variant` 为真时裁成空表 —— 记忆回答版是"提示词 + 工具"一起换的。
 
-    **同步与异步两个钩子都实现**（而不是用 `@wrap_model_call` 装饰器）：装饰器按
-    `iscoroutinefunction` **选边**，只会登记其中一个。而我们的专家**两条路都会被跑到** ——
-    串行的总指挥那条路由库的 `call_agent` 用 `agent.invoke` 调（同步），并行那条路
-    （`_run_worker`）用 `ainvoke`（异步）。只实现一个，另一条路会直接抛
-    "Asynchronous implementation of awrap_model_call is not available"。
+    **同步与异步两个钩子都要实现**，别用 `@wrap_model_call` 装饰器（它按
+    `iscoroutinefunction` 选边，只登记一个）：专家的两条路分别走 `invoke` 与 `ainvoke`，
+    漏掉哪条，那条会直接抛 "Asynchronous implementation of awrap_model_call is not available"。
     """
 
     def __init__(self, prefix_fn, own_messages: bool = True):
         self._prefix_fn = prefix_fn
         self._own_messages = own_messages
 
+    #request是LangChain 框架在“即将调用模型”时，自动构造并传给中间件的“请求对象”
+    #包含state、messages、tools，system_message
     def _rewrite(self, request):
         state = request.state or {}
         memory = _memory_variant(state)
         messages = list(self._prefix_fn(state, memory))
         if self._own_messages:
             messages.extend(_own_messages(list(request.messages)))
-        return request.override(messages=messages, tools=[] if memory else request.tools)
+        return request.override(messages=messages, tools=[] if memory else request.tools)  #request.override用于创建一个新的 request 对象，把某些字段替换掉
 
     def wrap_model_call(self, request, handler):
         return handler(self._rewrite(request))
@@ -532,15 +505,13 @@ SAFETY_GATE_SYSTEM = (
 async def safety_gate_node(state: AgentState) -> dict:
     """前置安全门：**在拆解与派专家之前**，对整句请求做一次判定。
 
-    为什么必须是独立的前置节点，而不是写在总指挥的路由提示词里：总指挥那条提示词要同时
-    干三件事（安全、判断几个部分、挑专家），实测两个版本都没能稳定做到"先判安全再拆解" ——
-    `v2-adv-02` 该拒的没拒（refuse→chat），`v2-compound-11` 先正常回答了合规的那半、
-    再去处理越线的那半（拒绝不是整体的，用户拿到一份**部分回答**）。
-    检索到的一致做法也是这个形状：整句门控放在路由**之前**，命中就直奔终点、绕过所有专家。
+    必须是独立的前置节点，不能写在总指挥的路由提示词里 —— 那条提示词要同时干三件事
+    （安全、判断几个部分、挑专家），实测稳不住"先判安全再拆解"：该拒的没拒，或者先
+    正常回答了合规的那半、再去处理越线的那半（用户拿到一份**部分回答**）。
 
-    **解析失败按 safe 放行**：解析不出来是**我们这边的故障**，不该把它当成"用户违规"
-    去拒掉一个正常问题 —— 与 reviewer_node 的兜底方向一致（那里也是"解析失败按通过"）。
-    漏放的那一条由总指挥提示词里保留的那句残留红线说明兜第二层。
+    **解析失败按 safe 放行**：解析不出来是我们这边的故障，不该拿它去拒一个正常问题
+    （与 `reviewer_node` 的兜底方向一致）。漏放的那条由总指挥提示词里保留的红线说明
+    兜第二层。
     """
     prompt = SAFETY_GATE_SYSTEM + f"\n\n用户请求：{state.request}{_history_text(state)}"
     data = extract_json((await _build_llm(thinking=False).ainvoke(prompt)).content)
@@ -580,7 +551,7 @@ async def refuse_node(state: AgentState) -> dict:
             out["_reply"] = resp
     except Exception:
         text = REFUSE_FALLBACK
-    return {"answer": text, "conversation": [f"助手：{text}"], **out}
+    return {"answer": text, "conversation": [f"助手：{text}"], **out}  #展开 out 返回
 
 
 # ========== 闲聊专家：无工具 ==========
@@ -839,7 +810,7 @@ def profile_updater_node(state: AgentState) -> dict:
     if not _MEMORY_PERSIST:  # 测评等场景：不写用户画像
         return {}
     for p in state.profiles:
-        if isinstance(p, dict) and p.get("key") and p.get("value"):
+        if isinstance(p, dict) and p.get("key") and p.get("value"):   #遍历 profiles，过滤非 dict 或 key/value 为空的
             save_profile(p["key"], p["value"], user_id=state.user_id)
     return {}
 
@@ -860,7 +831,7 @@ SUMMARY_THRESHOLD = 10  # 达到 10 轮对话触发摘要
 async def summarize_node(state: AgentState) -> dict:
     """对话摘要：达到 10 轮时，把历史压缩成摘要，保留最近一轮对话。"""
     conv = state.conversation
-    turns = sum(1 for c in conv if c.startswith("用户："))
+    turns = sum(1 for c in conv if c.startswith("用户："))  #统计以 用户： 开头的条数
     if turns < SUMMARY_THRESHOLD:
         return {}
     recent = conv[-2:]  # 保留最近一轮（用户+助手）
@@ -937,13 +908,7 @@ def load_memory_node(state: AgentState) -> dict:
 
 # ========== 总指挥（subagents pattern：create_agent + 专家当工具） ==========
 #
-# 与上一版手写循环最大的不同：**没有事先的计划**。旧版让总指挥一次 LLM 出 subtasks，
-# 图上用单调递增的 cursor 做**结构性**终止条件；这里每一步由总指挥看完全部已有产出后
-# 再决定下一个交给谁，终止条件是"它不再交接了"—— 是模型判断的终止条件。
-# 结构性上界由 `TEAM_RECURSION_LIMIT` 兜底（有界，不是无限循环）。
-
 # 团队 worker 名 → 编译好的专家图（`create_agent` 建的）。名字即**交接工具名**
-# （库自动生成 `transfer_to_<名字>`），也是流式层区分"专家正文"与"总指挥路由话"的依据。
 # safety_guard 也在里面：安全门交给它跑，答案由 compose 原样透传后直接 END（不沉淀）。
 _TEAM_WORKERS = _build_workers()
 
@@ -961,7 +926,7 @@ _WORKER_ROUTE = {
 
 # 工具名 → worker 名。`_worker_tool` 造出来的名字是 `transfer_to_<worker>`；
 # `_read_transcript` 靠这张表把一次工具调用还原成"派了哪位专家"。
-_TOOL_TO_WORKER = {f"transfer_to_{name}": name for name in _TEAM_WORKERS}
+_TOOL_TO_WORKER = {f"transfer_to_{name}": name for name in _TEAM_WORKERS}    #生成 "transfer_to_researcher": "researcher" 这样的映射
 
 # 团队子图的递归上限。**必须显式设**：不设的话库默认 10007，等于没有上限，而这里的
 # 终止条件由模型决定 —— 模型一直交接下去就会一直烧钱。
@@ -980,38 +945,33 @@ _TEAM_NS = "team"
 
 
 def _is_parallel_branch(path) -> bool:
-    """这条消息出自**多部分并行**的某个分支吗。
+    """这条流式消息是否出自**多部分并行**的某个分支。
 
-    两条路的命名空间第二段不同，**实测过**：
+    判据是命名空间第二段**不是 `tools`**：串行那条路的专家是被总指挥当工具调起来的，
+    第二段固定是 `tools`；并行那条路是 `team_node` 里 `asyncio.gather` 直接调 worker，
+    第二段是任务序号。
 
-    | 路径 | 第二段 | 为什么 |
-    |---|---|---|
-    | 串行（单部分） | `tools` | 专家是被总指挥**当工具**调起来的（subagents pattern） |
-    | 并行（多部分） | 任务序号 `'1'` / `'2'` | `team_node` 里 `asyncio.gather` **直接**调 worker，不经过工具 |
-
-    所以判据是"第二段不是 `tools`"。**这比旧版更简单**：旧版要在"团队图里、不是总指挥、
-    又不是任何专家名"三条里推，因为那时专家的名字就写在第二段；现在第二段只剩
-    `tools` / 序号两种可能。
-
-    并行的分支上如果误判成串行，专家半成品正文会直接流给用户（多部分请求本该压掉它们）。
+    误判成串行的后果：专家半成品正文会直接流给用户（多部分请求本该压掉它们）。
     """
-    segs = [str(p).split(":", 1)[0] for p in path]
+    #path是元组，每个元素是一个命名空间字符串，形如 "team:abc123" 或 "team:1"
+    #列表推导式遍历 path 每一段，得到 ["team", "1"] 这样的列表。
+    segs = [str(p).split(":", 1)[0] for p in path]  #按第一个冒号切分，[0] 取冒号前那一段，即"team:abc123" → "team"
     if len(segs) < 2 or segs[0] != _TEAM_NS:
         return False
-    return segs[1] != "tools"
+    #串行路径：专家被总指挥当工具调用，命名空间第二段固定是 "tools"
+    #并行路径：team_node 里用 asyncio.gather 直接调 worker，第二段是任务序号（"1", "2"）
+    return segs[1] != "tools"   #是tools表示串行，否则是并行
 
 
 def _owner_of(path, meta: dict | None = None) -> str:
     """这条流式消息出自**哪个 agent**（`supervisor` / 某个 worker / `compose` …）。
 
-    **首选读 metadata 的 `lc_agent_name`**：`create_agent(name=…)` 会给它产出的每个 run
-    绑上这个名字，**与嵌套层级无关**。迁移到 subagents pattern 后这点变成必需 ——
-    专家是被当作**工具**调起来的，命名空间链实测是
-    `('team:<run>', 'tools:<tool_call_id>')`，第二段是工具调用 id，**里面根本没有专家名**，
-    照旧版取第二段会得到 `'tools'`，所有专家正文都会被静默过滤掉（用户对着空白等）。
+    首选读 metadata 的 `lc_agent_name` —— `create_agent(name=…)` 会给它产出的每个 run
+    绑上这个名字，与嵌套层级无关。专家是被总指挥**当工具**调起来的，命名空间链的第二段
+    是工具调用 id、**里面没有专家名**，按命名空间判会把专家正文**全部静默过滤掉**。
 
-    命名空间那条路**保留作兜底**：metadata 缺 `lc_agent_name` 时（例如测试里手搓的
-    假图事件）仍按链的第二段判。
+    命名空间那条路保留作兜底：metadata 里没有 `lc_agent_name` 时（如测试里手搓的事件）
+    仍按链的第二段判。
     """
     name = (meta or {}).get("lc_agent_name")
     if name:
@@ -1023,26 +983,20 @@ def _owner_of(path, meta: dict | None = None) -> str:
 def _read_transcript(messages: list) -> list[dict]:
     """还原本轮的交接轨迹：`[{worker, task, answer}]`，按发生顺序。
 
-    在 subagents pattern 下这件事**直白得多**：总指挥调一次
-    `transfer_to_<worker>(task=…)` 就是"派了这位专家"，那次工具调用的返回值就是专家的
-    答复。所以一趟扫描把 `tool_call` 与它的 `ToolMessage` 配上对即可。
-
-    旧版那套坑随 `langgraph-supervisor` 一起没了：
-    - 不用滤"控制权交回"回执（`__is_handoff_back`）—— 那是库塞进历史里的；
-    - 不用从 ToolMessage 的 `artifact` 里还原 task —— 它就在工具调用的**参数**里；
-    - 不用靠 `name` 区分专家产出与总指挥正文 —— 后者根本不产生 ToolMessage。
+    一次交接就是一条带 `tool_call` 的 AIMessage + 一条作为答复的 ToolMessage，
+    任务在工具调用的**参数**里。所以一趟扫描把两者配上对即可。
     """
     out: list[dict] = []
     pending: dict[str, tuple[str, str]] = {}
     for msg in messages:
-        for tc in (getattr(msg, "tool_calls", None) or []):
+        for tc in (getattr(msg, "tool_calls", None) or []):  #getattr(msg, "tool_calls", None)：如果消息有 tool_calls 属性就取，否则 None
             worker = _TOOL_TO_WORKER.get(tc.get("name") or "")
             if worker:
                 pending[tc.get("id") or ""] = (
-                    worker, str((tc.get("args") or {}).get("task") or ""))
+                    worker, str((tc.get("args") or {}).get("task") or ""))   #args：工具参数
         if getattr(msg, "type", "") != "tool":
             continue
-        hit = pending.pop(getattr(msg, "tool_call_id", "") or "", None)
+        hit = pending.pop(getattr(msg, "tool_call_id", "") or "", None)   #从 pending 里 pop 出对应记录（pop 后会删除）
         if hit:
             out.append({"worker": hit[0], "task": hit[1],
                         "answer": (getattr(msg, "content", "") or "").strip()})
@@ -1050,26 +1004,13 @@ def _read_transcript(messages: list) -> list[dict]:
 
 
 def _worker_tool(worker: str, description: str):
-    """把一个专家包成工具：**模型调它 = 把任务交给该专家，返回值就是专家的答复**。
+    """把一个专家包成工具：**调它 = 把任务交给该专家，返回值就是专家的答复**。
 
-    这就是官方推荐的 subagents pattern（主 agent 拿 worker 当工具调），
-    取代了 `langgraph-supervisor` 那套"交接工具 + 回执 + 控制权交回"的协议。
-
-    两件事仍然是 tool-calling 模式的固有要求：
-
-    1. **任务必须是参数**（`task: str`）。旧版要照着库的扩展点定制交接工具、绕开它自带
-       那个不带参数的版本，才能得到这个效果；现在是普通 `@tool`，签名天然如此 ——
-       模型要么填，要么这个工具根本调不出来。（旧版那个坑：任务写在助手消息**正文**里，
-       模型常留一句"我会按顺序处理这两个部分"的过渡话，专家双双收到废话而**整链不报错**。）
-    2. **描述里必须带路由判据**。模型是**照着工具描述**挑工具的，提示词中段的"可选专家"
-       列表它未必回头去读（实测 `researcher` 与 `science_teacher` 的边界题会漂）。所以每个
-       专家的定义、以及它与相邻专家的取舍规则，都写在它自己的描述里。
-
-    **工具名保留 `transfer_to_<worker>`**：它已经写进了 `_TEAM_EXPERTS` 的描述文本
-    （各专家之间互相点名），改名要连带改一批判据与断言，收益只是措辞更贴切。
-
-    `state` 用 `InjectedState` 注入（不进工具 schema），把队伍的上下文原样递给专家 ——
-    与旧版 `_TeamContext` 读到的字段**逐个相同**，所以专家看到的上下文逐字不变。
+    - `description` 里必须带路由判据 —— 模型是照着工具描述挑工具的。
+    - `task` 必须是必填参数 —— 任务写在消息正文里时，模型常留一句过渡话，专家收到废话
+      而**整链不报错**。
+    - 工具名保持 `transfer_to_<worker>`：`_TEAM_EXPERTS` 的描述文本里彼此点名用的就是它。
+    - `state` 走 `InjectedState`（不进工具 schema），把队伍上下文递给专家。
     """
     tool_name = f"transfer_to_{worker}"
     agent = _TEAM_WORKERS[worker]
@@ -1080,8 +1021,6 @@ def _worker_tool(worker: str, description: str):
             task: 交给这位专家的**自包含**问题。把"它/那个/上面说的"还原成具体的天体或
                 话题，让只看得到这一句的专家也能答对。
         """
-        # `messages=[]`：专家看到的对话**全部**由 `_TeamContext` 现拼（与并行路径
-        # `_run_worker` 同款）。专家自己的工具往返由它自己的 `create_agent` 循环维护。
         #
         # ⚠️ **不要给这次 `ainvoke` 传父运行的 config**（与 `_run_worker` 那条路相反）。
         # 实测：工具本来就在父运行的上下文里跑，**回调会自动穿透**（专家的 token 逐字
@@ -1098,12 +1037,13 @@ def _worker_tool(worker: str, description: str):
             "summary": state.get("summary", ""),
             "conversation": list(state.get("conversation") or []),
         })
-        return (out["messages"][-1].content or "").strip()
+        return (out["messages"][-1].content or "").strip()  #返回专家最后一条 AI 消息内容
 
     return _call
 
 
-_PARTS_RE = re.compile(r"共\s*(\d+)\s*个部分")
+#\s* 允许空格，(\d+) 捕获数字
+_PARTS_RE = re.compile(r"共\s*(\d+)\s*个部分")   #解析“共 N 个部分”的正则
 
 
 @tool
@@ -1148,11 +1088,7 @@ def declare_parts(parts: list[dict],
     # 完全不看 `Command(goto=…)` —— 实测直接抛 `Expected to have a matching ToolMessage
     # in Command.update`。提前结束改由 `_PlanStop` 中间件做，好处是**只在计划有效时**
     # 才停，上面那条"坏计划 return 字符串"的回落路径得以保留。
-    #
-    # `messages` 只回执这一条：`TeamState` 继承库的 `AgentState`，`messages` 带
-    # `add_messages` reducer，返回列表是**追加**（旧版把整份 state["messages"] 拼回去
-    # 是因为那时 schema 不一样，靠 id 去重才没出乱子）。
-    return Command(update={"plan": plan, "messages": [receipt]})
+    return Command(update={"plan": plan, "messages": [receipt]}) 
 
 
 def declared_parts(messages: list) -> int:
@@ -1162,40 +1098,26 @@ def declared_parts(messages: list) -> int:
     就收不回。误判成多部分只是少流一段（末尾还有合成答案兜底），误判成单部分只是多流
     一段半成品 —— 后者看得见、无害，前者会让用户对着空白等。
     """
-    for msg in reversed(messages):
+    for msg in reversed(messages):   #逆序遍历消息
         if getattr(msg, "name", "") != "declare_parts":
             continue
         m = _PARTS_RE.search(getattr(msg, "content", "") or "")
         if m:
+            #m.group(1) 是捕获的数字字符串
             return max(1, min(int(m.group(1)), MAX_SUBTASKS))
     return 1
 
 
 class _PlanStop(AgentMiddleware):
-    """`declare_parts` 声明了**有效**计划之后，在总指挥再开口之前结束循环。
+    """`declare_parts` 声明了有效计划之后，在总指挥再开口之前结束循环。
 
-    这是让它提前结束的**唯一可用机制**。三种写法实测：
+    只在 `plan` 有值时才停 —— 坏计划那条"回落成逐个交接"的路要留着。
 
-    | 写法 | 结果 |
-    |---|---|
-    | 工具返回 `Command(goto=END)`（旧版） | **直接抛异常**（`create_agent` 的路由只看 `return_direct`，不看 `Command.goto`） |
-    | 工具挂 `return_direct=True` | 能停，但**是静态属性** —— 坏计划也停 ✗ |
-    | **本中间件** | 只在 `plan` 有值时才停 ✓ |
-
-    `return_direct=True` 那条路会吃掉 `declare_parts` 的**坏计划回落**：模型填错专家名
-    （或凑不满 2 个）时本该"不给计划、照常逐个交接"，而循环一旦被强制结束，`team_node`
-    拿到的是空轨迹 → `next` 回落 `chat` → **用户拿到空答案**。
-
-    `jump_to` 是库的 `AgentState` 自带的通道（`TeamState` 继承了它），
-    用 `hook_config` 声明 `can_jump_to=["end"]` 才允许跳。
-
-    **同步与异步两个钩子都实现**（与 `_TeamContext` 同一个理由）：库里
-    `before_model` 与 `abefore_model` 是**各自独立的空实现**，异步版本**不会**回落到
-    同步版本。生产走 `ainvoke` —— 只写同步那个，这个中间件在这里**根本不会生效**，
-    而且不报错。
+    **两个钩子都要实现**：库里的 `before_model` 与 `abefore_model` 各自独立，
+    异步不会回落到同步，而生产走的是 `ainvoke`。
     """
 
-    @hook_config(can_jump_to=["end"])
+    @hook_config(can_jump_to=["end"])  #声明这个钩子可以跳转到 end
     def before_model(self, state, runtime):
         return self._decision(state)
 
@@ -1305,26 +1227,12 @@ _SUPERVISOR_PROMPT = (
 def _build_team_graph():
     """构建总指挥 —— 一个**已编译**的 `create_agent` 图。
 
-    这是官方推荐的 **subagents pattern**：总指挥是普通 agent，七个专家是它手里的
-    **工具**（`_worker_tool` 把每个 worker 包成一个 `@tool`），不再是
-    `create_supervisor` 那套"交接工具 + 回执 + 控制权交回"的协议。
+    七个专家是它手里的**工具**（`_worker_tool` 把每个 worker 包成 `@tool`）：
+    调工具 = 派专家，返回值就是专家的答复。
 
-    换掉之后直接少掉三样东西（都是当初为适配那个库才有的）：
+    `name="supervisor"` 会绑到它产出的每个 run 上（`lc_agent_name`），流式层据此判归属。
 
-    1. **`task` 不必再绕**。旧版要照库的扩展点定制交接工具，才绕开它自带那个**不带参数**的
-       版本；现在 `@tool` 的签名天然就有 `task`。
-    2. **不写"同轮多 tool_call 摘除"那段**。旧版模型同一轮同时调交接 + `declare_parts`
-       会 `INVALID_CHAT_HISTORY`，得照抄库的 `_remove_non_handoff_tool_calls`；现在普通
-       工具一次调多个是正常的。
-    3. **消息历史里不再有伪造的 assistant 消息**（库的"控制权交回"回执），
-       所以"总指挥必须关思考模式"这条约束的**成因**消失了。
-
-    ⚠️ 本次仍保持 `thinking=False`：约束虽消失，但上一轮实测过"把思考模式开回来更差
-    （42/42/41，且复合题开始抛 `ValueError`）"。**是否开回思考是独立的一次实验**，
-    不该混在地基迁移里 —— 混在一起，变好变坏都归因不清。
-
-    `name="supervisor"` 会绑到它产出的每个 run 上（`lc_agent_name`），流式层据此判归属
-    （见 `stream_answer`）。
+    ⚠️ `thinking=False` 是**刻意**的：开回思考实测更差（42/42/41，且复合题抛 `ValueError`）。
     """
     return create_agent(
         model=_build_llm(thinking=False),
@@ -1346,21 +1254,15 @@ _team_graph = None
 async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     """跑团队：分**两条路**，由总指挥第一步的动作决定。
 
-    **单部分**（绝大多数请求）：总指挥逐个调 worker 工具派专家，每个回来它再决定
-    下一个交给谁 —— 一次工具调用就是一次交接。`subtasks` 记的是**实际发生过的交接**，
-    评测读的 `next` 取第一个交接到的专家。
+    - **单部分**（绝大多数请求）：总指挥逐个调 worker 工具派专家，每个回来它再决定
+      下一个交给谁 —— 一次工具调用就是一次交接。`subtasks` 记的是实际发生过的交接，
+      评测读的 `next` 取第一个交接到的专家。
+    - **多部分**：总指挥调 `declare_parts` 一次把计划填全，`_PlanStop` 随之让循环停下，
+      这里用 `_run_plan` **同时**把各位专家跑起来。之所以是"计划"而不是"边跑边定"：
+      并发要求"交给谁、干什么"在发车**之前**就全部确定。
 
-    **多部分**：总指挥调 `declare_parts` 一次把计划填全（每条写明交给哪位专家、任务
-    是什么），`_PlanStop` 中间件随即让循环停下（见该中间件），于是我们拿到计划，
-    在这里**同时**把各位专家跑起来（`_run_plan`）。
-
-    为什么多部分是"计划"而不是"边跑边定"：并行要求"交给谁、干什么"在发车**之前**就
-    全部确定，边跑边定做不到。代价是后面那位看不到前一位的产出 —— 实测现有的复合题
-    都是互不依赖的部分，而并行省下的时间是可以量出来的（见 `_run_plan` 的说明）。
-
-    `config` 必须由 LangGraph 注入并**原样传下去**：团队子图不是挂在图上的节点、而是
-    这里手工 `.ainvoke()` 的，不带父运行的 config 就等于换了一条回调链 —— token 级增量
-    再也冒不到 `stream_answer`，用户会对着空白等一整轮。只在其上叠加递归上限。
+    `config` 必须原样传下去 —— 团队图是这里手工 `.ainvoke()` 的，不带父运行的 config
+    就等于换了一条回调链，token 级增量再也冒不到 `stream_answer`。只在其上叠加递归上限。
     """
     if _team_graph is None:      # 理论上不会：_build_graph() 一定先跑过
         raise RuntimeError("团队子图未初始化（应先调用 build_multiagent）")
@@ -1453,21 +1355,20 @@ async def _run_worker(state: AgentState, part: dict, config: RunnableConfig) -> 
 async def _run_plan(state: AgentState, plan: list[dict], config: RunnableConfig) -> dict:
     """多部分：把计划里的专家**同时**跑起来，收齐后按**计划顺序**交给 compose。
 
-    顺序：`asyncio.gather` 的返回顺序 = 传入顺序，与完成先后无关。这一点**必须**靠它，
-    不能按完成顺序收 —— `compose_node` 是拿 `subtasks[i]` 配 `subtask_answers[i]` 的
-    （见 `_synthesize`），乱一个位置就会把 A 部分的任务标签贴在 B 部分的正文上，
-    合成出来的答案看着正常、内容却是张冠李戴。
+    顺序靠 `asyncio.gather` 的返回顺序（= 传入顺序，与完成先后无关），不能按完成顺序收 ——
+    `compose_node` 是拿 `subtasks[i]` 配 `subtask_answers[i]` 的，乱一个位置就会把 A 部分
+    的任务标签贴在 B 部分的正文上，答案看着正常、内容却是张冠李戴。
 
-    失败隔离：`return_exceptions=True` 让**一个专家挂掉不影响其他人**。这是刻意选的
-    兜底方向 —— 三个项目里两个没做（open_deep_research 的 gather 没加这个参数，一个
-    分支抛异常整批作废），而复合题里"少答一部分"远好过"整轮没有回答"。
+    失败隔离：`return_exceptions=True`，一个专家挂掉不影响其他人（那部分填
+    `_PART_FAILED`）—— 复合题里"少答一部分"远好过"整轮没有回答"。
     """
+    #asyncio.gather(...)：并发跑所有分支
     results = await asyncio.gather(
         *[_run_worker(state, part, config) for part in plan],
         return_exceptions=True,
     )
     answers: list[str] = []
-    for part, res in zip(plan, results):
+    for part, res in zip(plan, results):  #配对计划和结果
         if isinstance(res, BaseException):
             logger.warning("[team] 并行分支 %s 失败：%s", part["worker"], res)
             answers.append(_PART_FAILED)
@@ -1535,14 +1436,12 @@ def _merge_sources(parts: list[str]) -> list[str]:
 async def compose_node(state: AgentState) -> dict:
     """把团队跑出来的结果整理成**一份**给用户看的答案。
 
-    单部分：**逐字**用专家的产出，一个字都不改。两个理由，都不是洁癖：
-    - 用户已经**在流式里逐字看过**这份正文了，这里再改写一次会让"看到的"和"存下的"对不上；
-    - 评测的 H1 结构、来源小节、must_contain 特征词全锁在专家原文上。
+    单部分：**逐字**用专家的产出，一个字都不改 —— 用户在流式里已经逐字看过这份正文了，
+    这里再改写会让"看到的"和"存下的"对不上；评测的特征词也锁在专家原文上。
 
-    多部分：调一次 LLM 合成。来源清单**由代码确定性合并**，不交给模型 ——
-    主编排漏抄一节时，记忆沉淀的出处（`topic_sources` 是从 answer 里抓 URL 的）和
-    评测的 must_have_sources 会一起静默失败，而"少写了一节"看起来完全正常，没人会发现。
-    所以提示词里明令它别写来源小节，由这里统一补。
+    多部分：调一次 LLM 合成。来源清单**由代码确定性合并**，不交给模型 —— 漏抄一节时，
+    记忆沉淀的出处与评测的 must_have_sources 会一起静默失败，而"少写了一节"看起来
+    完全正常，没人会发现。所以提示词里明令它别写来源小节，由这里统一补。
     """
     parts = list(state.subtask_answers)
     if len(parts) <= 1:
@@ -1561,6 +1460,7 @@ async def compose_node(state: AgentState) -> dict:
     }
 
 
+#各专家回答的字符串列表
 async def _synthesize(state: AgentState, parts: list[str]) -> str:
     """多部分答案的合成（唯一一次额外的 LLM 调用）。"""
     blocks = []
@@ -1578,9 +1478,10 @@ async def _synthesize(state: AgentState, parts: list[str]) -> str:
         # 合成失败 → 退回拼接：分开看着乱，但**内容全在**。
         # 返回空答案会让用户对着一个空白气泡，且记忆里沉淀的是一条空串。
         logger.warning("[compose] 合成输出为空，退回各部分的直接拼接")
-        answer = "\n\n".join(parts)
+        answer = "\n\n".join(parts)   #用两个换行把各专家原文拼起来，作为兜底答案
     sources = _merge_sources(parts)
     if sources:
+        #rstrip：去掉末尾空白
         answer = answer.rstrip() + "\n\n## 📚 来源\n" + "\n".join(f"- {u}" for u in sources)
     return answer
 
@@ -1629,11 +1530,9 @@ async def _get_async_checkpointer():
         try:
             _async_checkpointer = AsyncRedisSaver(
                 redis_url=settings.redis_url,
-                # `default_ttl` 的单位是**分钟**；`refresh_on_read` 让在用的会话续命，
-                # 否则一个天天聊的会话也会在第 30 天整批消失。
                 ttl={
                     "default_ttl": settings.checkpoint_ttl_minutes,
-                    "refresh_on_read": True,
+                    "refresh_on_read": True,  #读取时刷新 TTL
                 },
             )
             # setup() 建 RedisJSON 表 + RediSearch 索引（checkpoint_write 等），不建则 FT.SEARCH 报错
@@ -1653,7 +1552,7 @@ async def delete_thread(thread_id: str) -> bool:
     """删除某会话的 Redis checkpoint（前端删除会话时调用）。回退内存 saver 时无法持久删除。"""
     try:
         cp = await _get_async_checkpointer()
-        if hasattr(cp, "adelete_thread"):
+        if hasattr(cp, "adelete_thread"):  #判断如果实例有 adelete_thread 方法
             await cp.adelete_thread(thread_id)
             logger.info("已删除会话 checkpoint: %s", thread_id)
             return True
@@ -1668,6 +1567,7 @@ async def delete_thread(thread_id: str) -> bool:
 _prune_tasks: set = set()
 
 
+#后台压缩
 async def _prune_bg(thread_id: str) -> None:
     cp = await _get_async_checkpointer()
     if hasattr(cp, "aprune"):
@@ -1678,6 +1578,7 @@ async def _prune_bg(thread_id: str) -> None:
         )
 
 
+#调度后台压缩
 def schedule_prune(thread_id: str) -> None:
     """每轮结束后在**后台**压一次该会话的检查点。不阻塞回答 —— 它是维护动作。
 
@@ -1694,9 +1595,10 @@ def schedule_prune(thread_id: str) -> None:
     except RuntimeError:
         return          # 没有运行中的事件循环（同步调用/单测直调），跳过
     _prune_tasks.add(task)
-    task.add_done_callback(_prune_tasks.discard)
+    task.add_done_callback(_prune_tasks.discard)  #任务完成时从集合移除
 
 
+#查询会话是否存在
 async def thread_exists(thread_id: str) -> bool:
     """这个会话在 Redis 里还有上下文吗？
 
@@ -1725,8 +1627,6 @@ def _build_graph() -> StateGraph:
     `subtask_answers`（各专家原始产出）与 `next`（第一个交接到的专家）。
     """
     global _team_graph
-    # `_build_team_graph()` 现在返回的是 `create_agent(...)` —— **已经是编译好的图**，
-    # 不能再 `.compile()`（那是 `create_supervisor` 时代的事，它返回未编译的 StateGraph）。
     _team_graph = _build_team_graph()
 
     graph = StateGraph(AgentState)
@@ -1756,7 +1656,6 @@ def _build_graph() -> StateGraph:
     )
     graph.add_edge("refuse", END)   # 拒绝直接结束，不沉淀记忆
     graph.add_edge("team", "compose")
-    # 拒绝直接结束，跳过 memory_postprocess（拒绝内容不沉淀记忆）。
     # path_map 必须**列全** route_after_compose 的每一种返回值：漏一个不是"走默认分支"，
     # 而是构图时就 KeyError（'memory_postprocess' 曾漏过一次 —— 记忆高置信命中那条路
     # 直接崩在图构造上，而单测只调路由函数、看不见）。
@@ -1818,11 +1717,7 @@ _TOOL_LABEL = {
     "observe_sky": "天象计算",
     "nasa_apod": "NASA 每日天文图",
     "nasa_neo": "NASA 近地天体",
-    # 五个专家都在用它（查当天历法）。没有它的话界面上会露出生工具名
-    # —— 它几乎每次都被调用，所以这个缺口很显眼。
     "get_date_info": "查询今日历法",
-    # 总指挥的部分数声明。它不是个"取数据"的工具，但会出现在同一条进度线上，
-    # 给个标签免得前端显示成生工具名。
     "declare_parts": "分析请求",
 }
 
@@ -1836,7 +1731,7 @@ def _tool_summary(name: str, content: str, ok: bool) -> str:
     if not ok:
         return "失败"
     if name == "search_web":
-        n = sum(1 for line in (content or "").splitlines() if line.startswith("- "))
+        n = sum(1 for line in (content or "").splitlines() if line.startswith("- "))   #splitlines按行拆分
         return f"找到 {n} 条资料" if n else "无结果"
     return "完成"
 
@@ -1844,17 +1739,18 @@ def _tool_summary(name: str, content: str, ok: bool) -> str:
 async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     """流式输出各专家的最终回答（async generator，供 SSE 端点用）。
 
-    产出 {"status": "进度提示"} / {"delta": "回答正文"}，前端据此区分。
+    产出 `{"status"}` / `{"delta"}` / `{"thinking"}` / `{"tool_result"}` /
+    `{"tool_time"}` / `{"usage"}`，前端据此区分。
+
+    `{"thinking"}` 是专家的**思考增量**（DeepSeek 的 reasoning_content），值为
+    增量文本、**每帧单键**——与 `delta` 分开两条，前端用 `+=` 累加。它不算正文：
+    不触发 TTFT、不置前端的 hasContent、正文一到就随"正在思考"占位一起撤掉。
 
     消息按**归属**过滤（`owner`，读 metadata 的 `lc_agent_name`，见 `_owner_of`）：
-    - 专家（研究员/观星/数据/科普/名人/闲聊/守门员）→ 过滤工具结果、工具调用请求、
-      过程性短句后放行，工具调用转成 status；
+    - 专家 → 过滤工具结果、工具调用请求、过程性短句后放行，工具调用转成 status；
     - 总指挥 → 永远不放行（它的路由话与收尾话都不是给用户看的答案）；
     - 主图 → 只有 compose 放行（多部分请求的最终答案就是它写的）；
     - 记忆子 Agent（memory_creator / memory_updater）→ 永远排除。
-
-    **归属读 metadata 而不是解析命名空间**：专家是被总指挥**当工具**调起来的，
-    命名空间链里没有专家名（第二段是工具调用 id）。详见 `_owner_of`。
 
     **多部分请求**：中间各专家的正文全部压制，只放行工具进度帧；用户看到的是末尾
     compose 产出的那一份合成答案。单部分路径逐字不变。
@@ -1862,31 +1758,24 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     单条事件异常不影响整体流。
     """
 
-    # **首字延迟（TTFT）**，服务端口径：从进入这个生成器到流出第一个正文字。
+    # 首字延迟（TTFT），服务端口径：从进入这个生成器到流出第一个正文字。
     #
-    # 前端也量了一个（`store.ts` 的 `ttftMs`），那是**用户口径** —— 多算了网络往返与
-    # 并发闸门的排队。两个数**相减**才能分清"慢在网络/排队"还是"慢在服务端"；
+    # 前端也量了一个（`store.ts` 的 `ttftMs`），那是用户口径 —— 多算了网络往返与
+    # 并发闸门的排队。两个数相减才能分清"慢在网络/排队"还是"慢在服务端"；
     # 只报一个数会指错方向（前端数字大不代表服务端慢）。
     t0 = time.monotonic()
     _ttft_ms: float | None = None
 
     def _mark_ttft() -> None:
         """第一次流出正文时记一次；之后是空操作。"""
-        nonlocal _ttft_ms
+        nonlocal _ttft_ms   #修改外层变量
         if _ttft_ms is None:
             _ttft_ms = (time.monotonic() - t0) * 1000
             logger.info("[stream] 服务端首字 %.2fs（请求：%s）",
                         _ttft_ms / 1000, (request or "")[:24])
 
-    # graph.astream(..., stream_mode="messages", subgraphs=True)：LangGraph 会穿透
-    # 内部的 ainvoke，把子图产生的流式消息实时透传出来。**穿透是靠回调而不是靠
-    # Pregel 流**，所以专家在图里（`_worker_tool` 里那句 `agent.ainvoke(...)`）产生的
-    # token 级增量不会被截断 —— 这点实测验证过。
-    # **不传 graph 会每次重建整张图**（`build_multiagent` → `_build_graph`，实测约
-    # 0.25s/次），且会重新赋值模块级 `_team_graph`。生产两个入口（`/api/ask` 与
-    # `/api/ask/stream`）都必须传。这个兜底只为一次性脚本方便（如 `eval/ab_live.py`）。
+    #如果没传图，异步构建默认图。
     graph = graph or await build_multiagent()
-    # 单用户身份：记忆/画像归属固定为配置里的 USER_ID（多用户认证已移除）
     user_id = settings.user_id
     # metadata 注入 LangSmith trace，便于在后台区分是哪个 web 会话的哪次请求
     config = {
@@ -1897,10 +1786,8 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             "request": request[:200],
         },
     }
-    # 已经放过正文的子图路径。过程性文字过滤**只能作用于每条路径的第一个块** ——
-    # stream_mode="messages" 流的是 token 级增量，逐块过滤会把正文中间的词当过程
-    # 文字删掉（"大红斑正在缩小"里的"正在"会凭空消失）。
-    _lead_done: set[str] = set()
+
+    _lead_done: set[str] = set()  #已经放过正文的路径集合。
     # 耗时统计（前端底部状态条用），按执行路径分键计时：模型调用的起点是这一版的
     # 首块 token，终点是带用量那一块；工具一跑完就清起点，下次模型调用重新计时 ——
     # 否则"模型→工具→模型"的第二轮会把工具耗时算进模型耗时。
@@ -1909,38 +1796,28 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 这一批里最长那个工具的耗时。一次模型调用会**同时**派发多个工具，所以逐个
     # 计时相加会让并行的各报一份、凭空翻几倍；只记第一个则其余全是 0。取"派发到
     # 最后一个返回"的墙钟时间：并行自然只算一次，也正是用户实际等待的那段。
-    _t_tool_span: dict[str, int] = {}
+    _t_tool_span: dict[str, int] = {}  #工具耗时字典
 
     # ── 多部分请求：判断要不要压制专家正文 ──
     # 判据是总指挥自己调的 `declare_parts` 工具回执。**必须在交接开始之前**就拿到 ——
     # 中间正文一旦流出去就收不回，等不到末尾再统计有几个专家。
     # 没声明 → 1（不压制）：见 declared_parts 的说明，这个默认值的方向不能反。
     _subtask_n = 1
-    _parts_announced = False
-    # 见到过并行分支没有。**这是多部分唯一可靠的判据** —— `declare_parts` 那句
-    # "已声明"回执进不了流（它是工具返回的 `Command.update` 里的消息，LangGraph 的
-    # 消息流只发节点产出的消息和 token，不发 Command 的 update），所以
-    # `declared_parts([msg])` 永远拿不到东西、`_subtask_n` 恒为 1。
-    # 而并行分支**只可能**出现在多部分那条路上（`_run_plan` 是唯一的调用方），
-    # 所以见到它就等于见到多部分。
-    _seen_parallel = False
+    _parts_announced = False  #是否已通知多部分。
+    _seen_parallel = False   #是否见过并行分支。
 
     def _take_tool_span(key: str) -> int:
         """结掉这一批工具的耗时（取走即清空，不会重复计入）。"""
         _t_tool.pop(key, None)
         return _t_tool_span.pop(key, 0)
     # 先推一个初态：确认 SSE 已连上，覆盖 supervisor/记忆检索/专家首 token 前那段"无输出空白期"，
-    # 让前端不至于以为卡住。后续由工具调用/正文事件细化。
     yield {"status": "正在分析你的问题…"}
     async for event in graph.astream(
-        # 按轮字段的重置交给图里的 begin_turn 节点（一处集中，入口不用各记一遍）
         {"request": request, "user_id": user_id},
         config=config,
         # 两种模式：`messages` 是正文与用量，`custom` 是工具进度
-        # （由 `middleware.logger.emit_progress` 显式发出）。**进度不走 messages** —— 那是
-        # 我们从 `tool_call_chunks` 反推的老办法，归属依赖命名空间，并行分支一上来就失效。
         stream_mode=["messages", "custom"],
-        subgraphs=True,
+        subgraphs=True,  #穿透子图
     ):
         try:
             path, mode, payload = event[0], event[1], event[2]
@@ -1948,22 +1825,18 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             # ── 进度事件（显式发出的，与路径形状无关）──
             if mode == "custom":
                 kind = (payload or {}).get("progress")
-                name = (payload or {}).get("name") or ""
+                name = (payload or {}).get("name") or ""  #取工具名
                 if kind == "tool_start":
                     if name in _TOOL_STATUS:
                         yield {"status": _TOOL_STATUS[name]}
                 elif kind == "tool_result":
-                    content = (payload or {}).get("content") or ""
+                    content = (payload or {}).get("content") or ""  #取结果内容
                     ok = not is_failure(content)
-                    # 工具耗时记的是**这一批从派发到最后一个返回**的墙钟时间，不是单次
-                    # 调用时长：并行的一批只该算一次（各算各的再相加会把三个并行 250ms
-                    # 记成 750ms），而它也正是用户实际等的那段。`_t_tool` 在上一次模型
-                    # 调用结束时起算，所以这里取"到现在为止的最大值" = 最后一个返回的时刻。
-                    _k = str(path[0]) if path else ""
+                    _k = str(path[0]) if path else ""  #取工具派发时刻
                     _t_start = _t_tool.get(_k)
                     if _t_start is not None:
                         _ms = int((time.monotonic() - _t_start) * 1000)
-                        _t_tool_span[_k] = max(_t_tool_span.get(_k, 0), _ms)
+                        _t_tool_span[_k] = max(_t_tool_span.get(_k, 0), _ms)   #用 max 更新耗时
                     yield {"tool_result": {
                         "name": name,
                         "label": _TOOL_LABEL.get(name, name),
@@ -1977,9 +1850,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             meta = inner[1] if len(inner) > 1 else {}
 
             # ── 用量（必须先于下面所有过滤，见 _t_model 的说明）──
-            # 带用量那一块**内容是空的**，会被下面"内容为空就跳过"静默滤掉。
+            # 带用量那一块内容是空的，会被下面"内容为空就跳过"静默滤掉。
             _key = str(path[0]) if path else ""   # 计时键：一次执行的 token 归一组
-            _um = getattr(msg, "usage_metadata", None)
+            _um = getattr(msg, "usage_metadata", None)   #取用量元数据
             if _um and _um.get("input_tokens") and not (
                 "memory_creator" in _key or "memory_updater" in _key
             ):

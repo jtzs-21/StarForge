@@ -194,7 +194,7 @@ def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, 
                       "threshold": threshold, "hit": False, "embed_fail": True}
     # 追踪**全局**最高分（原实现在阈值内才更新，未过阈的 best_score 拿不到 ——
     # 而"差一点过阈"恰恰是遥测要回答的问题），最后统一判命中。
-    best, best_sim = None, -1.0
+    best, best_sim, nearest_query = None, -1.0, None
     for data in entries:
         try:
             sim = _cosine(emb, data["emb"])
@@ -202,9 +202,15 @@ def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, 
             continue
         if sim > best_sim:
             best_sim, best = sim, data["result"]
+            # 最近候选的**原始查询词**：只有把两边的词摆在一起，"改写幅度大 /
+            # 时效词不同 / embedding 对中文短句偏低"才能分辨 —— 分数本身
+            # 只能证明"相似度不足"，证明不了根因（旧条目无该字段记 "?" 兼容）。
+            nearest_query = str(data.get("query") or "?")
     hit = best_sim > threshold      # 与原行为一致：严格大于
-    stats = {"candidates": len(entries), "best": (best_sim if best is not None else None),
-             "threshold": threshold, "hit": hit, "embed_fail": False}
+    stats = {"candidates": len(entries),
+             "best": (best_sim if best is not None else None),
+             "threshold": threshold, "hit": hit, "embed_fail": False,
+             "nearest": nearest_query}
     return (best if hit else None), stats
 
 
@@ -218,7 +224,12 @@ def semantic_get(query: str, threshold: float = 0.7):
 
 
 def semantic_set(query: str, result: str, ttl: int) -> None:
-    """写入一条语义缓存：query 的 embedding + 结果。Redis 不可用或失败时静默忽略。"""
+    """写入一条语义缓存：query 的 embedding + 结果 + **原始查询词**。
+    Redis 不可用或失败时静默忽略。
+
+    `query` 单独留一份（不只存 embedding）：遥测要在 miss 时展示最近候选
+    用的是哪个词，才能把"为什么没匹配上"归因到具体差异（见 semantic_get_stats）。
+    """
     if not _SEMANTIC_CACHE:
         return
     r = _get_redis()
@@ -228,7 +239,8 @@ def semantic_set(query: str, result: str, ttl: int) -> None:
         emb = _embed(query)
         r.set(
             f"{SEMANTIC_PREFIX}{_key_hash(query)}",
-            json.dumps({"emb": emb, "result": result}, ensure_ascii=False),
+            json.dumps({"emb": emb, "result": result, "query": query},
+                       ensure_ascii=False),
             ex=ttl,
         )
     except Exception:

@@ -162,3 +162,21 @@ def test_semantic_stats_empty_candidates_no_embed(monkeypatch):
     assert result is None and stats["candidates"] == 0
     assert stats["hit"] is False and stats["best"] is None
     assert calls == [], "空候选不该付 embedding"
+
+
+def test_semantic_stats_reports_nearest_query(monkeypatch):
+    """最近候选的**原始查询词**要能取出来 —— 分数只能证明相似度不足，
+    两边的词摆在一起才可能把根因看死（旧条目无 query 字段记 "?" 兼容）。"""
+    _fake_semantic_redis(monkeypatch, {
+        "semantic:a": C.json.dumps({"emb": [1.0, 0.0], "result": "资料",
+                                    "query": "火星直径是多少公里"}),
+        "semantic:b": C.json.dumps({"emb": [0.0, 1.0], "result": "别的"}),
+    })
+    monkeypatch.setattr(C, "_embed", lambda q: [0.0, 1.0])   # 与 b 同向 → 最近=b
+
+    _, stats = C.semantic_get_stats("火星有多大")
+    assert stats["nearest"] == "?", "旧条目无 query 字段应回退 '?'"
+
+    monkeypatch.setattr(C, "_embed", lambda q: [1.0, 0.0])   # 改与 a 同向
+    _, stats = C.semantic_get_stats("火星有多大")
+    assert stats["nearest"] == "火星直径是多少公里", stats["nearest"]

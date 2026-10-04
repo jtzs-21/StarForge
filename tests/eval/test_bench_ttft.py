@@ -115,3 +115,16 @@ def test_read_log_window_bounds_are_inclusive(tmp_path: Path):
     assert len(lines) == 2                            # 边界含端点
 
     assert read_log_window(tmp_path / "missing.log", base, base) == []
+
+
+def test_frame_kind_is_the_single_frame_judgment():
+    """TTFT 记录与状态分类必须共用同一个判据 —— 两套判据（JSON vs 子串）
+    迟早漂移，子串那套已被 `{"error": "invalid delta 字段"}` 证伪。"""
+    from starforge.eval.bench_ttft import frame_kind
+
+    assert frame_kind('data: {"delta": "你"}') == "delta"
+    assert frame_kind('data: {"error": "invalid delta 字段"}') == "error"
+    assert frame_kind('data: {"thinking": "嗯"}') is None
+    assert frame_kind(': heartbeat') is None          # SSE 注释行
+    assert frame_kind('data: not-json') is None
+    assert frame_kind("") is None

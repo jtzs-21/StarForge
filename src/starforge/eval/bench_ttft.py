@@ -68,26 +68,37 @@ def pct(vals: list[float], p: float) -> float:
     return s[f] + (s[c] - s[f]) * (k - f)
 
 
-def sse_flags(lines) -> tuple[bool, bool]:
-    """从 SSE 行里判 (有正文 delta, 有错误帧)。纯函数，供离线测试。
+def frame_kind(line: str) -> str | None:
+    """这一行是哪种关键帧：`"delta"` / `"error"` / None（其他帧或无法解析）。
 
-    **解析 JSON 看顶层键**，不做子串匹配 —— 子串会把
-    `{"notice": "含\\"delta\\"字样的文案"}` 误判成正文帧；测量工具不该依赖
-    序列化文本的形状（协议今天是单键帧，明天加嵌套字段就会悄悄错）。
+    **唯一的判帧入口** —— TTFT 记录与最终状态分类都走这里。两套判据
+    （一处 JSON、一处子串）迟早漂移：子串那次会被
+    `{"error": "invalid delta 字段"}` 这类文案误判成正文。
+    JSON 顶层键判断，注释行/非 JSON 安静跳过；测量工具不该依赖序列化形状。
     """
+    if not line.startswith("data: "):
+        return None
+    try:
+        obj = json.loads(line[len("data: "):])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if "delta" in obj:
+        return "delta"
+    if "error" in obj:
+        return "error"
+    return None
+
+
+def sse_flags(lines) -> tuple[bool, bool]:
+    """从 SSE 行里判 (有正文 delta, 有错误帧)。纯函数，供离线测试。"""
     has_delta = has_error = False
     for line in lines:
-        if not line.startswith("data: "):
-            continue
-        try:
-            obj = json.loads(line[len("data: "):])
-        except (ValueError, TypeError):
-            continue                      # 注释行/空行/非 JSON：跳过
-        if not isinstance(obj, dict):
-            continue
-        if "delta" in obj:
+        kind = frame_kind(line)
+        if kind == "delta":
             has_delta = True
-        elif "error" in obj:
+        elif kind == "error":
             has_error = True
     return has_delta, has_error
 
@@ -106,7 +117,8 @@ def ask(base: str, question: str, thread_id: str, timeout: float = 120.0):
                 resp.raise_for_status()
                 for line in resp.iter_lines():
                     lines.append(line)
-                    if ttft is None and line.startswith("data: ") and '"delta"' in line:
+                    # 与最终状态分类同一个判据（frame_kind），两套判据会漂移
+                    if ttft is None and frame_kind(line) == "delta":
                         ttft = time.monotonic() - t0
     except Exception:
         has_delta, _ = sse_flags(lines)

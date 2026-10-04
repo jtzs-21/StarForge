@@ -974,12 +974,14 @@ def load_memory_node(state: AgentState) -> dict:
         high_score = memories[0]["entity"].get("semantic_score", memories[0]["score"]) if memories else 0.0
     # ③ L3：搜索结果缓存（key 是 agent 构造的搜索词，与用户问题语义高度相似）
     search_hit, l3 = semantic_get_stats(request)
-    # L3 命中遥测：没有它，"热轮不命中"分不清是没候选、差一点过阈、还是逻辑错 ——
-    # "键不匹配"就只能停在假设（第二版基线 20 热轮仅 3 命中，正是要回答的问题）。
-    logger.info("%s L3 candidates=%d best=%s threshold=%.2f hit=%s%s",
+    # L3 命中遥测：没有它，"热轮不命中"分不清是没候选、差一点过阈、还是逻辑错。
+    # nearest 是最近候选的**原始查询词** —— 分数只能证明"相似度不足"，
+    # 两边的词摆在一起才可能把根因（改写幅度/时效词/embedding 偏低）看死。
+    logger.info("%s L3 candidates=%d best=%s threshold=%.2f hit=%s nearest=%s%s",
                 timing_prefix(*state_ids(state)), l3["candidates"],
                 f"{l3['best']:.2f}" if l3["best"] is not None else "-",
                 l3["threshold"], "true" if l3["hit"] else "false",
+                (l3.get("nearest") or "?")[:40],
                 " embed_fail=true" if l3["embed_fail"] else "")
     if search_hit:
         # 必须包标签：这段以 system prompt 身份注入所有专家（_researcher_sys/_shared_sys），

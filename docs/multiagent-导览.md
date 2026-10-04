@@ -13,14 +13,18 @@
 七个专家是总指挥手里的**工具**。总指挥跑完，主图继续做**合成 → 评审 → 记忆沉淀**。
 
 ```
-begin_turn → summarize → load_memory → safety_gate ─┬→ refuse → END
-                                                     └→ team → compose ─┬→ END
-                                                                         ├→ reviewer → memory_postprocess
-                                                                         └→ memory_postprocess
-                                                          memory_postprocess → profile_updater ─┬→ memory_creator
-                                                                                                ├→ memory_updater
-                                                                                                └→ END
+begin_turn → summarize → safety_gate ─┬→ refuse → END
+                                       └→ team → compose ─┬→ END
+                                                          ├→ reviewer → memory_postprocess
+                                                          └→ memory_postprocess
+                                  memory_postprocess → profile_updater ─┬→ memory_creator
+                                                                        ├→ memory_updater
+                                                                        └→ END
 ```
+
+记忆加载没有独立节点：它在 `safety_gate` 节点内与门判定 **并行**（`gather` +
+`to_thread`，见该节点 docstring）—— 串行时这两段合计 5.2~7.2s，是首字前最大的
+固定开销。
 
 ---
 
@@ -38,7 +42,7 @@ begin_turn → summarize → load_memory → safety_gate ─┬→ refuse → EN
 | 569–612 | `_today_text` | 给没有日期概念的节点注入当日历法 |
 | 613–675 | `reviewer` | 只出建议、不打回 |
 | 676–840 | 记忆沉淀四件套 | postprocess / creator / updater / profile |
-| 841–962 | `summarize` / `load_memory` | 对话压缩 + 四级记忆加载 |
+| 841–962 | `summarize` / `load_memory` | 对话压缩 + 四级记忆加载（后者已并入 `safety_gate` 节点执行，函数仍在） |
 | 963–1242 | **团队层** | 归属判据、交接工具、`declare_parts`、`_PlanStop` |
 | 1243–1339 | `_build_team_graph` / `team_node` | 造总指挥、跑总指挥 |
 | 1340–1406 | `_run_worker` / `_run_plan` | 并行路径 |

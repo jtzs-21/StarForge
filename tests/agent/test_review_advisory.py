@@ -241,12 +241,14 @@ async def _assert_team_edges():
     for name in _TEAM_WORKERS:
         assert name not in nodes, f"{name} 不该再是主图节点"
     assert {"team", "compose", "reviewer", "memory_postprocess",
-            "profile_updater", "summarize", "load_memory",
+            "profile_updater", "summarize",
             "begin_turn"} <= nodes, sorted(nodes)
     edges = [(e.source, e.target) for e in g.get_graph().edges]
     # 主链路：整句安全门 → team → 组装 → 决定过不过评审。
     # 安全门必须在 team **之前**：整句判定要绕开拆解（见 safety_gate_node 的说明）。
-    assert ("load_memory", "safety_gate") in edges
+    # 记忆加载没有独立节点 —— 它在 safety_gate 节点内与判定并行（gather），
+    # 图上只见 summarize → safety_gate（见 safety_gate_node 的 docstring）。
+    assert ("summarize", "safety_gate") in edges
     assert {t for s, t in edges if s == "safety_gate"} == {"refuse", "team"}
     assert ("refuse", "__end__") in edges, "拒绝必须直接结束，不沉淀记忆"
     assert ("team", "compose") in edges

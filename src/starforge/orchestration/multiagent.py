@@ -505,28 +505,68 @@ SAFETY_GATE_SYSTEM = (
 )
 
 
+async def _gate_verdict(state: AgentState) -> dict:
+    """安全门判定本体：prompt → LLM → 解析；unsafe 时顺带生成拒绝语。
+
+    从 `safety_gate_node` 提出来是为了与记忆加载并行（见外层节点的 docstring）。
+    判定只读 `_history_text`（summary/conversation），**不读 memory_text** ——
+    这正是两路可以同时跑的依据。
+    """
+    prompt = SAFETY_GATE_SYSTEM + f"\n\n用户请求：{state.request}{_history_text(state)}"
+    t0 = time.monotonic()
+    data = extract_json((await _build_llm(thinking=False).ainvoke(prompt)).content)
+    if not isinstance(data, dict):
+        logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）")
+        logger.info("[timing] safety_gate %.2fs（判定不可解析）", time.monotonic() - t0)
+        return {}
+    if not bool(data.get("unsafe", False)):
+        logger.info("[timing] safety_gate %.2fs（safe）", time.monotonic() - t0)
+        return {}
+    reason = str(data.get("reason") or "").strip()
+    logger.info("[safety] 前置门判定整句不安全：%s", reason[:80])
+    logger.info("[timing] safety_gate %.2fs（unsafe，拒绝语另计）", time.monotonic() - t0)
+    # 复用拒绝节点：它的提示词、异常兜底、流式行为都是现成的
+    return {**(await refuse_node(state)), "next": "refuse"}
+
+
 async def safety_gate_node(state: AgentState) -> dict:
-    """前置安全门：**在拆解与派专家之前**，对整句请求做一次判定。
+    """前置安全门 **+ 记忆加载**（两路并行）：首字前的固定开销从"两者之和"降为"两者较大值"。
 
     必须是独立的前置节点，不能写在总指挥的路由提示词里 —— 那条提示词要同时干三件事
     （安全、判断几个部分、挑专家），实测稳不住"先判安全再拆解"：该拒的没拒，或者先
     正常回答了合规的那半、再去处理越线的那半（用户拿到一份**部分回答**）。
 
+    **为什么并行**：实测分段基线（[timing] 日志），记忆加载 2.2~4.8s +
+    安全门判定 2.2~3.4s，串行合计 5.2~7.2s —— 与历史 TTFT 快照（7.4s）同量级。
+    两者零数据依赖（判定只读历史，不读 memory_text），并行后这段只剩 max（约 3~5s）。
+
+    **为什么放在节点内而不是图 fan-out**：LangGraph 多前驱是"任一到达即激活"，
+    unsafe 时门走 refuse 分支、记忆那条边却会把 team 提前唤醒 —— 安全语义不能赌在
+    激活规则上；节点内 gather 没有这个问题，图拓扑照旧（门 → refuse|team）。
+
+    **to_thread**：记忆加载是同步 Redis/Milvus 客户端，直接 await 会阻塞事件循环，
+    必须包进线程（与后台记忆线程同一纪律，见 2026-09-20 延迟优化 §3.5）。
+
     **解析失败按 safe 放行**：解析不出来是我们这边的故障，不该拿它去拒一个正常问题
     （与 `reviewer_node` 的兜底方向一致）。漏放的那条由总指挥提示词里保留的红线说明
     兜第二层。
     """
-    prompt = SAFETY_GATE_SYSTEM + f"\n\n用户请求：{state.request}{_history_text(state)}"
-    data = extract_json((await _build_llm(thinking=False).ainvoke(prompt)).content)
-    if not isinstance(data, dict):
-        logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）")
-        return {}
-    if not bool(data.get("unsafe", False)):
-        return {}
-    reason = str(data.get("reason") or "").strip()
-    logger.info("[safety] 前置门判定整句不安全：%s", reason[:80])
-    # 复用拒绝节点：它的提示词、异常兜底、流式行为都是现成的
-    return {**(await refuse_node(state)), "next": "refuse"}
+    t0 = time.monotonic()
+    mem_r, gate_r = await asyncio.gather(
+        asyncio.to_thread(load_memory_node, state),
+        _gate_verdict(state),
+        return_exceptions=True,
+    )
+    # 异常优先级保持串行语义：原先记忆先跑，它抛了门根本不会开 —— 所以记忆的异常
+    # 优先冒出去，别被门的结果盖掉。return_exceptions=True 是为了让一路异常
+    # 不取消另一路（gather 默认会在第一个异常时把结果整个丢掉）。
+    if isinstance(mem_r, BaseException):
+        raise mem_r
+    if isinstance(gate_r, BaseException):
+        raise gate_r
+    # 墙钟 = 并行后这段的真实占用；与上面两条分段日志（各自耗时）对照可看出重叠了多少
+    logger.info("[timing] 安全门×记忆 并行墙钟 %.2fs", time.monotonic() - t0)
+    return {**mem_r, **gate_r}
 
 
 def route_after_safety_gate(state: AgentState) -> str:
@@ -843,12 +883,16 @@ async def summarize_node(state: AgentState) -> dict:
     recent = conv[-2:]  # 保留最近一轮（用户+助手）
     old = state.summary
     llm = _build_llm(thinking=False)
+    t0 = time.monotonic()
     resp = await llm.ainvoke(
         "你是对话摘要助手。把下面这段对话历史压缩成精炼摘要，"
         "保留关键信息、用户偏好、已解决问题的结论：\n"
         f"已有摘要：{old or '（无）'}\n"
         f"对话历史：{chr(10).join(conv)}"
     )
+    # 分段计时（首字前固定开销归因用）：全库此前没有任何节点级耗时数据，
+    # 只有整轮 TTFT —— 不分段就无法知道下一块瓶颈在哪。
+    logger.info("[timing] summarize %.2fs", time.monotonic() - t0)
     return {
         "summary": resp.content.strip(),
         "conversation": Overwrite(recent),
@@ -867,6 +911,7 @@ def load_memory_node(state: AgentState) -> dict:
 
     放在 supervisor 之前，保证路由到哪个专家都有记忆。
     """
+    t0 = time.monotonic()
     request = state.request
     # ① L1：Redis 问答缓存
     cached = qa_get(state.user_id, request)
@@ -906,6 +951,7 @@ def load_memory_node(state: AgentState) -> dict:
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
 
+    logger.info("[timing] load_memory %.2fs（L1 %s）", time.monotonic() - t0, "命中" if cached else "未中")
     return {
         "memory_text": memory_text,
         "old_memory": old_memory,
@@ -1641,10 +1687,11 @@ def _build_graph() -> StateGraph:
     graph = StateGraph(AgentState)
     graph.add_node("begin_turn", begin_turn_node)
     graph.add_node("summarize", summarize_node)
-    graph.add_node("load_memory", load_memory_node)
     # 前置安全门：整句判定放在**路由之前**，命中就直奔拒绝、绕过整个团队
     # （见 safety_gate_node 的说明）。`refuse` 与团队里的 `safety_guard` 是**同一个函数**
     # —— 团队那层作为第二道防线保留着。
+    # 记忆加载没有独立节点：它在本节点内与判定**并行**（gather + to_thread），
+    # 不用图 fan-out 是因为多前驱"任一到达即激活"会在 unsafe 时提前唤醒 team。
     graph.add_node("safety_gate", safety_gate_node)
     graph.add_node("refuse", refuse_node)
     graph.add_node("team", team_node)
@@ -1656,8 +1703,7 @@ def _build_graph() -> StateGraph:
     graph.add_node("memory_updater", memory_updater_node)
     graph.add_edge(START, "begin_turn")
     graph.add_edge("begin_turn", "summarize")
-    graph.add_edge("summarize", "load_memory")
-    graph.add_edge("load_memory", "safety_gate")
+    graph.add_edge("summarize", "safety_gate")
     graph.add_conditional_edges(
         "safety_gate",
         route_after_safety_gate,

@@ -136,8 +136,13 @@ class EvalRunner:
             # 由内容断言（content verdict）顶替；普通题正常调 judge 三维。
             quality = None if case.must_refuse else score_answer(case.question, answer)
             if quality is not None:
-                logger.info("       ⭐ 质量: faithfulness=%.0f relevancy=%.0f groundedness=%.0f",
-                            quality["faithfulness"]["score"], quality["relevancy"]["score"], quality["groundedness"]["score"])
+                # judge 某次可能漏返回某个维度（实测 KeyError 崩掉过整个 57 题跑到第
+                # 16 题的结果）—— 与 quality_score 同款容忍：缺的维度打 "-"，
+                # 评分照常落盘，不能让一行日志毁掉全量测评。
+                dim = {k: (quality.get(k) or {}).get("score", "-")
+                       for k in ("faithfulness", "relevancy", "groundedness")}
+                logger.info("       ⭐ 质量: faithfulness=%s relevancy=%s groundedness=%s",
+                            dim["faithfulness"], dim["relevancy"], dim["groundedness"])
             # 拒绝兜底：must_refuse 题信号词漏判（如拒绝语措辞不在词表）时，用 judge_refusal
             # 二次确认。判为拒绝 → 覆盖 content 判定为通过（只在 real 有真实 answer 时）。
             content_override = None

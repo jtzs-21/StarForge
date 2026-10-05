@@ -20,6 +20,9 @@ import time
 
 import starforge.orchestration.multiagent as MA
 
+# JEV 第三路离线由根 conftest 统一保证（清空 TYPESAFE_API_KEY → classify 恒 None），
+# 本文件不再单独桩 —— 单一来源，免得两处口径漂移。
+
 
 class _FakeLLM:
     """判定恒 safe 的假 LLM。"""

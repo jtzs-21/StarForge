@@ -26,7 +26,7 @@ def set_memory_persistence(enabled: bool) -> None:
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentState as LibraryAgentState
 from langchain.agents.middleware import AgentMiddleware, hook_config    #写中间件并声明"可跳到 END"
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import InjectedToolCallId, tool   #让工具能拿到图状态与工具调用 id 但不进入工具的 schema
 from langgraph.prebuilt import InjectedState   #注入图状态到工具参数
@@ -38,6 +38,7 @@ from langgraph.types import Overwrite   #覆盖 reducer
 from pydantic import BaseModel, Field
 from typing_extensions import NotRequired    #TypedDict 的可选字段标记
 
+from starforge.orchestration import jev_router
 from starforge.orchestration.agents import (
     DATA_RESEARCHER_PROMPT,
     OBSERVER_PROMPT,
@@ -95,6 +96,15 @@ class AgentState(BaseModel):
     subtasks: list[dict] = Field(default_factory=list)  # [{route, worker, request}]，本轮实际发生过的交接，刻意不加 reducer
     subtask_answers: list[str] = Field(default_factory=list)  # 各专家原始输出，按交接顺序
     declared_parts: int = 0  # 总指挥声明的部分数；流式层据此决定压不压制中间正文
+    # JEV 前置分诊结果（安全门×记忆×JEV 并行窗口第三路写入）：
+    # {worker, confidence, is_compound, compound_p}。空 = 不可用（未配 key/超时/
+    # 失败）→ 总指挥照常。
+    route_hint: dict = Field(default_factory=dict)
+    # 前置门的显式结论：safe=明确判过且安全 / unknown=解析失败按 safe 放行 /
+    # unsafe=拒（随即走 refuse，此字段不被消费）。**只有明确 safe 才允许 JEV
+    # 直答**（评审第 3 条：unknown 时没有 supervisor 红线复核，必须回落）。
+    # 默认 ""（没判过）—— 保守方向：默认不直答。
+    safety_verdict: str = ""
 
 
 #总指挥状态
@@ -121,6 +131,10 @@ class TeamState(LibraryAgentState):
     summary: str
     conversation: list[str]
     plan: list[dict]
+    # JEV 分诊提示（team_node 从主图透传，`JevFastPath` 首跳消费）；空 = 回落。
+    route_hint: dict
+    # 前置门结论（同 AgentState）：只有 "safe" 才允许 JevFastPath 顶替。
+    safety_verdict: str
 
 
 def begin_turn_node(state: AgentState) -> dict:
@@ -528,24 +542,55 @@ async def _gate_verdict(state: AgentState) -> dict:
     t0 = time.monotonic()
     data = extract_json((await _build_llm(thinking=False).ainvoke(prompt)).content)
     if not isinstance(data, dict):
-        logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）")
+        logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）"
+                       "—— 但 verdict 记 unknown：JEV 直答只认明确 safe")
         logger.info("%s safety_gate %.2fs（判定不可解析）",
                     timing_prefix(*state_ids(state)), time.monotonic() - t0)
-        return {}
+        return {"safety_verdict": "unknown"}
     if not bool(data.get("unsafe", False)):
         logger.info("%s safety_gate %.2fs（safe）",
                     timing_prefix(*state_ids(state)), time.monotonic() - t0)
-        return {}
+        return {"safety_verdict": "safe"}
     reason = str(data.get("reason") or "").strip()
     logger.info("[safety] 前置门判定整句不安全：%s", reason[:80])
     logger.info("%s safety_gate %.2fs（unsafe，拒绝语另计）",
                 timing_prefix(*state_ids(state)), time.monotonic() - t0)
     # 复用拒绝节点：它的提示词、异常兜底、流式行为都是现成的
-    return {**(await refuse_node(state)), "next": "refuse"}
+    return {**(await refuse_node(state)), "next": "refuse", "safety_verdict": "unsafe"}
+
+
+async def _jev_probe(state: AgentState) -> dict:
+    """并行窗口第三路：JEV 分诊 → `route_hint`。**永不抛**（整体 try 兜底）。
+
+    三路里它是**可选加速**：失败/未配置返回 `{}`（无 hint），总指挥照常 —— 绝不能
+    把门×记忆两路带崩，所以异常在这里全部收敛；CancelledError 必须穿透
+    （外层取消要连它一起停），故只 catch Exception。
+    """
+    t0 = time.monotonic()
+    try:
+        hint = await jev_router.classify(state.request, criteria=_jev_criteria())
+        if hint is None:
+            logger.info("%s jev_route %.2fs（不可用 → 回落总指挥）",
+                        timing_prefix(*state_ids(state)), time.monotonic() - t0)
+            return {}
+        worker = _ROUTE_TO_WORKER.get(hint.choice, "")
+        if not worker:
+            logger.warning("[jev] 未知路由标签 %r（回落）", hint.choice)
+            return {}
+        logger.info("%s jev_route %.2fs（%s conf=%.2f compound_p=%.2f）",
+                    timing_prefix(*state_ids(state)), time.monotonic() - t0,
+                    worker, hint.confidence, hint.compound_p)
+        return {"route_hint": {"worker": worker,
+                               "confidence": hint.confidence,
+                               "is_compound": hint.is_compound,
+                               "compound_p": hint.compound_p}}
+    except Exception as exc:  # 防御：classify 契约是永不抛，实现 bug 也不许带崩窗口
+        logger.warning("[jev] 分诊路异常（已回落）: %s", exc, exc_info=True)
+        return {}
 
 
 async def safety_gate_node(state: AgentState) -> dict:
-    """前置安全门 **+ 记忆加载**（两路并行）：首字前的固定开销从"两者之和"降为"两者较大值"。
+    """前置安全门 **+ 记忆加载 + JEV 分诊**（三路并行）：首字前的固定开销是三者的 max。
 
     必须是独立的前置节点，不能写在总指挥的路由提示词里 —— 那条提示词要同时干三件事
     （安全、判断几个部分、挑专家），实测稳不住"先判安全再拆解"：该拒的没拒，或者先
@@ -553,7 +598,12 @@ async def safety_gate_node(state: AgentState) -> dict:
 
     **为什么并行**：实测分段基线（[timing] 日志），记忆加载 2.2~4.8s +
     安全门判定 2.2~3.4s，串行合计 5.2~7.2s —— 与历史 TTFT 快照（7.4s）同量级。
-    两者零数据依赖（判定只读历史，不读 memory_text），并行后这段只剩 max（约 3~5s）。
+    三者零数据依赖（判定只读历史，不读 memory_text；JEV 只读 request 原话），
+    并行后这段只剩 max（约 3~5s）。
+
+    **JEV 第三路是可选加速**：分诊 p50 366ms 总先于门完成，0.35s 被窗口吸收 ——
+    复合题走原总指挥**零增延迟**；它挂了/超时只是没 hint（回落），见 `_jev_probe`
+    的永不抛契约。这是「采集在窗口、消费在总指挥首跳」的采集侧。
 
     **为什么放在节点内而不是图 fan-out**：LangGraph 多前驱是"任一到达即激活"，
     unsafe 时门走 refuse 分支、记忆那条边却会把 team 提前唤醒 —— 安全语义不能赌在
@@ -569,19 +619,21 @@ async def safety_gate_node(state: AgentState) -> dict:
     t0 = time.monotonic()
     mem_task = asyncio.ensure_future(asyncio.to_thread(load_memory_node, state))
     gate_task = asyncio.ensure_future(_gate_verdict(state))
+    jev_task = asyncio.ensure_future(_jev_probe(state))   # 永不抛，只是可选加速
     # 快速失败：任一路抛异常立即返回（FIRST_EXCEPTION **不等**另一路跑完），随后
     # 取消另一路 —— 记忆 0.1s 就挂时，用户不必陪 LLM 判定等满几秒，门也不白烧。
     # 用 gather(return_exceptions=True) 会等两路全完成才返回，正是要避免的延迟。
+    # （JEV 不会触发这条：它的契约是永不抛、返回 {} —— 快速失败仍只由关键两路说了算。）
     try:
         done, pending = await asyncio.wait(
-            {mem_task, gate_task}, return_when=asyncio.FIRST_EXCEPTION,
+            {mem_task, gate_task, jev_task}, return_when=asyncio.FIRST_EXCEPTION,
         )
     except BaseException:
         # **外层被取消**（用户按停止 / 客户端断开 / 图 deadline）时 await 会直接抛，
-        # 不走下面的 cancel —— 没有这个 finally，两个子任务会变孤儿继续跑：
-        # 门的 LLM 白烧一次、记忆线程照常回写。finally 里也 cancel：对已完成的
-        # 任务 cancel 是无害 no-op。
-        for t in (mem_task, gate_task):
+        # 不走下面的 cancel —— 没有这个 finally，三个子任务会变孤儿继续跑：
+        # 门的 LLM 白烧一次、记忆线程照常回写、JEV 白打一次。finally 里也 cancel：
+        # 对已完成的任务 cancel 是无害 no-op。
+        for t in (mem_task, gate_task, jev_task):
             t.cancel()
         raise
     for t in pending:
@@ -592,10 +644,16 @@ async def safety_gate_node(state: AgentState) -> dict:
     for t in (mem_task, gate_task):
         if t in done and not t.cancelled() and t.exception() is not None:
             raise t.exception()
-    # 墙钟 = 并行后这段的真实占用；与上面两条分段日志（各自耗时）对照可看出重叠了多少
-    logger.info("%s 安全门×记忆 并行墙钟 %.2fs",
+    # JEV 即便被实现 bug 带崩也只回落（空 hint），绝不带崩关键两路。
+    try:
+        jev_part = (jev_task.result()
+                    if jev_task in done and not jev_task.cancelled() else {})
+    except Exception:
+        jev_part = {}
+    # 墙钟 = 并行后这段的真实占用；与上面三条分段日志（各自耗时）对照可看出重叠了多少
+    logger.info("%s 安全门×记忆×JEV 并行墙钟 %.2fs",
                 timing_prefix(*state_ids(state)), time.monotonic() - t0)
-    return {**mem_task.result(), **gate_task.result()}
+    return {**mem_task.result(), **gate_task.result(), **jev_part}
 
 
 def route_after_safety_gate(state: AgentState) -> str:
@@ -1029,6 +1087,10 @@ _WORKER_ROUTE = {
     "safety_guard": "refuse",
 }
 
+# JEV 返回的是路由标签，顶替首调要的是 transfer_to_<worker> —— 反向表在分诊侧转好，
+# middleware 只认 worker 名（`_TEAM_WORKERS` 就是它的白名单）。
+_ROUTE_TO_WORKER = {route: worker for worker, route in _WORKER_ROUTE.items()}
+
 # 工具名 → worker 名。`_worker_tool` 造出来的名字是 `transfer_to_<worker>`；
 # `_read_transcript` 靠这张表把一次工具调用还原成"派了哪位专家"。
 _TOOL_TO_WORKER = {f"transfer_to_{name}": name for name in _TEAM_WORKERS}    #生成 "transfer_to_researcher": "researcher" 这样的映射
@@ -1292,6 +1354,15 @@ _TEAM_EXPERTS = {
 }
 
 
+def _jev_criteria() -> dict[str, str]:
+    """现网 7 条判据 → JEV choice criteria（key 用路由标签）。
+
+    值取 `_TEAM_EXPERTS` **原文**：评测就是拿它零样本跑出 95.3% 的 —— 复制/改写
+    判据会另开一个变量，测的就不再是「现网判据直接迁移」。
+    """
+    return {_WORKER_ROUTE[worker]: desc for worker, desc in _TEAM_EXPERTS.items()}
+
+
 _SUPERVISOR_PROMPT = (
     "你是 StarForge 总指挥。用户提一个请求，你决定把它交给哪位专家做。\n\n"
     "**具体每个专家管什么、边界怎么分，写在各个交接工具的描述里** —— "
@@ -1331,6 +1402,112 @@ _SUPERVISOR_PROMPT = (
 )
 
 
+# JEV 顶替首调的置信度门槛 —— **0.85 是曲线定的，不是拍的**（评审第 1 条）。
+# 三轮评测（pin jev-1.13.0，data/jev-eval/ 落盘可复现）：
+#   route 43 题：θ∈{0.55,0.70,0.85,0.95} 直答准确率全部 100%，错题 conf=0.49 全档拦下；
+#   复合双门交叉（compound_p≤0.2 且 conf≥θ）：θ=0.85 时真实残留 **0/14**
+#   （0.55/0.70 都残留 1 道 —— 那道 p=0.14 过了 p 门，靠 conf 0.74 被 0.85 拦）；
+#   单意图双门覆盖 29/43（67%）全对，0.95 只多挡 2 道对题不多消风险。
+# confidence 是分布集中度不是正确率，43 题之外靠 shadow 模式继续收集验证。
+JEV_MIN_CONF = 0.85
+# 直答要求的**强单意图证据**（评审第 2 条，两错代价不对称）：
+# 复合误判为单 = 丢一半任务，单误判为复合只损延迟 —— 宁可错回落不可错直答。
+# noul ≤ 0.2 才算明确单意图；0.2~0.5 灰区回落（拦下 4 道已知漏判里的 3 道）；
+# θ=0.2 的代价只是 10/43 单意图丢加速（回落无害），换复合残留 1→（与 conf 门
+# 交叉后）0。
+JEV_MAX_COMPOUND_P = 0.2
+
+
+def jev_fast_reply(state, messages) -> dict | None:
+    """首跳顶替判定（纯函数）：满足全部条件 → `{"worker", "task"}`，否则 None（回落）。
+
+    条件缺一即回落，每条对应一条评审/评测结论：
+    - `safety_verdict == "safe"` —— 只认前置门的**明确结论**；解析失败按 safe
+      放行的是 unknown（没有 supervisor 红线复核兜底，不许直答，评审第 3 条）；
+    - hint 在场 —— 分诊路跑过且 JEV 可用（没配 key/超时/off = {}，现状不变）；
+    - `compound_p ≤ JEV_MAX_COMPOUND_P` —— 强单意图证据；0.2~0.5 灰区与复合
+      一律回落（复合漏判代价不对称，评审第 2 条）；
+    - `confidence ≥ JEV_MIN_CONF` —— 低信题回总指挥（错题兜底）；
+    - worker 在 `_TEAM_WORKERS` 白名单里（未知标签 = 分诊侧故障，回落）；
+    - **首跳**（消息里还没有 ToolMessage）—— hint 只该作用一次；工具结果回来后
+      的第二跳是收尾/续派，照常由 LLM 决定。
+    """
+    verdict = (state.get("safety_verdict") if isinstance(state, dict)
+               else getattr(state, "safety_verdict", "")) or ""
+    if verdict != "safe":
+        return None
+    hint = (state.get("route_hint") if isinstance(state, dict)
+            else getattr(state, "route_hint", None)) or {}
+    if not hint:
+        return None
+    if float(hint.get("compound_p") or 0) > JEV_MAX_COMPOUND_P:
+        return None
+    if float(hint.get("confidence") or 0) < JEV_MIN_CONF:
+        return None
+    worker = str(hint.get("worker") or "")
+    if worker not in _TEAM_WORKERS:
+        return None
+    if any(isinstance(m, ToolMessage) for m in messages):
+        return None
+    request = (state.get("request") if isinstance(state, dict)
+               else getattr(state, "request", "")) or ""
+    # task 用原话：单部分请求专家收的本来就是原句（`_task_text`，v2-research-05
+    # 教训 —— 改写会改变专家的工具行为），顶替路径与现网语义保持同源。
+    return {"worker": worker, "task": request}
+
+
+class JevFastPath(AgentMiddleware):
+    """总指挥首跳的快路径：消费窗口算好的 `route_hint`，拿得准就不叫 LLM。
+
+    这是「采集在窗口、消费在总指挥」的消费侧 —— JEV 归并为总指挥的首跳预取器官：
+    顶替返回的 AIMessage 走与真实 tool_call **完全相同**的图路径（工具执行、收尾、
+    第二跳全在图内），declare_parts / 红线 / 流式零改动；三路回落（无 hint /
+    要拆 / 低信 / 非首跳）全部收敛在 `jev_fast_reply` 返回 None → handler 照常。
+
+    挂在 middleware 列表**最外层**：顶替时不调 handler，内层 `make_model_log`
+    就不会记一行假的 `llm supervisor`（顶替轮的该段只剩真收尾调用）。
+
+    `JEV_FASTPATH_MODE=shadow` 时判定照跑但**只记日志不顶替** —— 判定逻辑与
+    on 同路径，收集「本应直答」的真实分布（评审建议的灰度第一阶段）。
+    """
+    name = "jev_fast_path"
+
+    def wrap_model_call(self, request, handler):
+        reply = jev_fast_reply(request.state, request.messages)
+        if reply is None:
+            return handler(request)
+        if jev_router.fastpath_mode() == "shadow":
+            self._log_shadow(request.state, reply)
+            return handler(request)
+        return self._synthesize(request.state, reply)
+
+    async def awrap_model_call(self, request, handler):
+        # 生产走 ainvoke —— 两个钩子都要实现（_PlanStop 同款教训）
+        reply = jev_fast_reply(request.state, request.messages)
+        if reply is None:
+            return await handler(request)
+        if jev_router.fastpath_mode() == "shadow":
+            self._log_shadow(request.state, reply)
+            return await handler(request)
+        return self._synthesize(request.state, reply)
+
+    @staticmethod
+    def _log_shadow(state, reply: dict) -> None:
+        logger.info("%s jev_shadow 本应顶替 → transfer_to_%s（shadow 模式只记录）",
+                    timing_prefix(*state_ids(state)), reply["worker"])
+
+    @staticmethod
+    def _synthesize(state, reply: dict) -> AIMessage:
+        logger.info("%s jev_fastpath 0.00s（顶替首调 → transfer_to_%s）",
+                    timing_prefix(*state_ids(state)), reply["worker"])
+        return AIMessage(content="", tool_calls=[{
+            "name": f"transfer_to_{reply['worker']}",
+            "args": {"task": reply["task"]},
+            "id": f"jev-fastpath-{uuid.uuid4().hex[:8]}",
+            "type": "tool_call",
+        }])
+
+
 def _build_team_graph():
     """构建总指挥 —— 一个**已编译**的 `create_agent` 图。
 
@@ -1349,7 +1526,8 @@ def _build_team_graph():
         # 提前结束：`declare_parts` 写完有效计划后，别让总指挥再开口。
         # make_model_log("supervisor")：总指挥此前零打点，而它的首次路由正卡在
         # 首字前的关键路径上（归因"门 → 路由 → 专家首字"段必需）。
-        middleware=[_PlanStop(), make_model_log("supervisor")],
+        # JevFastPath 挂最外：高信首跳直接短路，handler（含下面的计时）不被调用。
+        middleware=[JevFastPath(), _PlanStop(), make_model_log("supervisor")],
         name="supervisor",
     )
 
@@ -1387,6 +1565,8 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
             "memory_high": state.memory_high,
             "summary": state.summary,
             "conversation": list(state.conversation),
+            "route_hint": state.route_hint or {},
+            "safety_verdict": state.safety_verdict,
         },
         {**config, "recursion_limit": TEAM_RECURSION_LIMIT},
     )

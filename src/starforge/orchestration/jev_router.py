@@ -42,13 +42,26 @@ DEFAULT_TIMEOUT = 1.5
 #   off    —— 窗口不发请求（等同没接 JEV，回落现状）
 #   shadow —— 照常分诊并判定，但**只记日志不顶替**（收集题库外真实问法的分布）
 #   on     —— 正常顶替（默认：本地单用户已全量验证，静默失效比风险更糟）
+#   非法值 —— 按 shadow：显式写了但拼错说明有意图，解析失败只许保守、不许增强
 MODE_ENV = "JEV_FASTPATH_MODE"
+
+_invalid_mode_warned = False
 
 
 def fastpath_mode() -> str:
-    """读三态开关；非法值按 on 处理（值只在这里解释一次）。"""
+    """读三态开关；非法值按 shadow 处理（值只在这里解释一次）。
+
+    顶替会跳过 supervisor 红线复核 —— fail 开关解析失败时落到「最强能力」是
+    反向的：写了 `=of` 想关的人不该被静默顶替。告警只打一次（每轮会读多次）。
+    """
+    global _invalid_mode_warned
     mode = (os.environ.get(MODE_ENV) or "on").strip().lower()
-    return mode if mode in ("off", "shadow", "on") else "on"
+    if mode in ("off", "shadow", "on"):
+        return mode
+    if not _invalid_mode_warned:
+        _invalid_mode_warned = True
+        logger.warning("[%s] 非法值 %r → 按 shadow 处理（不顶替）", MODE_ENV, mode)
+    return "shadow"
 
 # 与 _SUPERVISOR_PROMPT 同语义（专家管什么、边界怎么分在 criteria 里），
 # 不额外加料 —— 加了就是在测提示词工程，不是测现网判据迁移。

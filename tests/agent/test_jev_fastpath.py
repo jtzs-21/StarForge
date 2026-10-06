@@ -209,8 +209,21 @@ def test_classify_off_mode_skips_request(monkeypatch):
 
     monkeypatch.setattr(JR.httpx, "AsyncClient", NoNetwork)
     assert asyncio.run(JR.classify("你好", {"chat": "闲聊"})) is None
-    # 开关解析：缺省与非法值都按 on
+    # 开关解析：缺省按产品默认 on；非法值按 shadow（写错只许保守、不许增强）
     monkeypatch.delenv("JEV_FASTPATH_MODE")
     assert JR.fastpath_mode() == "on"
     monkeypatch.setenv("JEV_FASTPATH_MODE", "banana")
-    assert JR.fastpath_mode() == "on"
+    assert JR.fastpath_mode() == "shadow"
+
+
+# ── 跨轮状态重置（checkpoint 按 thread 持久化，eval 每题独立会话测不出） ────
+
+def test_begin_turn_resets_jev_fields():
+    """`begin_turn` 是每轮唯一的重置点。JEV 失败那轮 `_jev_probe` 返回 {}（无
+    route_hint 键 → 按键合并不覆盖），上一轮的 hint 若不清会拿去顶替本轮请求
+    （本轮门照常给 safe，双门看着全满足）。"""
+    state = MA.AgentState(request="第二个问题", route_hint=_hint(),
+                           safety_verdict="safe")
+    out = MA.begin_turn_node(state)
+    assert out["route_hint"] == {}
+    assert out["safety_verdict"] == ""

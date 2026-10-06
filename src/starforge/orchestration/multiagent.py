@@ -157,6 +157,11 @@ def begin_turn_node(state: AgentState) -> dict:
         "subtasks": [],
         "subtask_answers": [],
         "declared_parts": 0,
+        # JEV 分诊与门判定都是**按轮**的：JEV 失败那轮 `_jev_probe` 返回 {}（无
+        # route_hint 键，按键合并不覆盖），不清就会拿上一轮的 hint 顶替本轮请求
+        # —— checkpoint 按 thread 跨轮持久化，eval 每题独立会话所以测不出。
+        "route_hint": {},
+        "safety_verdict": "",
         # conversation 是跨轮历史（summarize 会压缩它），不能在这里清
     }
 

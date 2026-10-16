@@ -19,13 +19,6 @@ from starforge.tools.fetch import fetch_text, fetch_via_cloud, is_quota_error
 logger = logging.getLogger(__name__)
 from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
 
-# 同 query 的并发去重锁。**为什么需要**：LangGraph 的 ToolNode 会把同一条
-# AIMessage 里的多个工具调用**并行**执行，而模型实测会在一批里连发好几个相同的
-# query（探针记录：同一条 query 出现 4 次，每次都是不同的 call_id）。
-# 它们同时走到 semantic_get，此时第一个还没把结果写回缓存，于是**全部 miss、
-# 全部打真实网络** —— 语义缓存对这种并发重复完全无效。
-# 按 query 加锁把相同 query 串行化：后到的在拿到锁之后必然命中缓存。
-# 这把锁只影响**完全相同的** query，不同 query 之间不受影响（仍并行）。
 _query_locks: dict[str, threading.Lock] = {}
 _query_locks_guard = threading.Lock()
 _MAX_QUERY_LOCKS = 256
@@ -34,7 +27,6 @@ _MAX_QUERY_LOCKS = 256
 def _query_lock(query: str) -> threading.Lock:
     with _query_locks_guard:
         if len(_query_locks) >= _MAX_QUERY_LOCKS:
-            # 只清不在使用中的锁（被持有的锁清掉会让两个线程各拿一把，去重失效）
             for k in [k for k, v in _query_locks.items() if not v.locked()]:
                 del _query_locks[k]
         return _query_locks.setdefault(query, threading.Lock())
@@ -69,13 +61,6 @@ def search_web(query: str) -> str:
             return tool_failure("搜索", exc, "请基于已知知识回答，不要编造。")
 
 
-# **本地连不上**的主机，短期内不再试本地。注意语义是**改路由，不是放弃** ——
-# 记在这里的主机，后续请求会跳过注定失败的本地尝试，直接走服务端抓取。
-#
-# 只记**连接层**失败（超时/DNS/TLS 握手）。HTTP 状态错误（403/404）说明主机是通的，
-# 记它会误伤同主机的其它地址 —— 那类失败不值得跳服务端，服务端同样会拿到 403。
-#
-# TTL 5 分钟：覆盖一轮问答与紧邻的追问，又不至于让一次网络抖动影响太久之后的请求。
 _FAILED_TTL = 300.0
 _MAX_FAILED = 256
 _local_dead_hosts: dict[str, float] = {}
@@ -93,7 +78,7 @@ def _local_is_dead(host: str) -> bool:
         exp = _local_dead_hosts.get(host)
         if exp is None:
             return False
-        if exp < now:                   # 过期就清掉，别让表只增不减
+        if exp < now:
             del _local_dead_hosts[host]
             return False
         return True
@@ -108,17 +93,6 @@ def _mark_local_dead(host: str) -> None:
         _local_dead_hosts[host] = time.monotonic() + _FAILED_TTL
 
 
-# 服务端抓取的熔断。与 `_local_dead_hosts` 不同：那个是按**主机**记的（"这个站点从
-# 这里够不着"），这个是**整条服务端路径**的状态 —— 额度用尽是账号级的，对每一个 URL
-# 都同样失败，按主机记等于每个新站点都白白撞一次 402。
-#
-# 为什么要熔断而不只是"失败就算了"：不熔断时每个本地抓不到的 URL 都要多等 3~5 秒
-# 才拿到那个付款错误，而模型看到的失败原因会变成**我们的账单问题** —— 它对模型毫无
-# 信息量，反而怂恿它换个 URL 再试（实测把递归预算吃光）。熔断 + 报真实原因，两件事
-# 一起解决。
-#
-# TTL 取 30 分钟：额度恢复后最多半小时自动接上，不需要改代码；而代价只是每半小时
-# 白撞一次。
 _CLOUD_DEAD_TTL = 1800.0
 _cloud_dead_until = 0.0
 
@@ -156,7 +130,6 @@ def fetch_web_page(url: str) -> str:
         except Exception as exc:
             local_error = exc
             if isinstance(exc, httpx.TransportError):
-                # 连接层失败 → 这个主机从这里够不着，后续直接走服务端
                 _mark_local_dead(host)
     if not _cloud_is_dead():
         try:
@@ -170,8 +143,5 @@ def fetch_web_page(url: str) -> str:
             cloud_error = cloud_exc
     else:
         cloud_error = None
-    # 报给模型的是**本地**那个错误（403/404/超时），不是服务端的账单问题：
-    # 前者能告诉它"这个页面打不开"，后者只说明我们没付钱，模型据此只会换个 URL 重试。
-    # 本地那层被跳过时（主机刚失败过）才回落服务端的错误。
     reason = local_error or cloud_error or "本地与服务端均不可用"
     return tool_failure("抓取", reason, "可改用搜索摘要回答。")

@@ -31,8 +31,6 @@ from pathlib import Path
 
 import httpx
 
-# 题库：覆盖六路由的 20 题；每题跑两遍（cold → 紧跟 hot，间隔越短越可能命中
-# L2 的 60s TTL）。
 QUESTIONS = [
     ("chat", "你好"),
     ("chat", "给我讲个太空笑话"),
@@ -117,7 +115,6 @@ def ask(base: str, question: str, thread_id: str, timeout: float = 120.0):
                 resp.raise_for_status()
                 for line in resp.iter_lines():
                     lines.append(line)
-                    # 与最终状态分类同一个判据（frame_kind），两套判据会漂移
                     if ttft is None and frame_kind(line) == "delta":
                         ttft = time.monotonic() - t0
     except Exception:
@@ -127,15 +124,10 @@ def ask(base: str, question: str, thread_id: str, timeout: float = 120.0):
     has_delta, has_error = sse_flags(lines)
     if has_delta:
         return ttft, wall, "ok"
-    # 无正文：**不把墙钟冒充成 TTFT** —— 那会把最慢的轮伪装成"首字很慢"
-    # 还是"首字很快"的反向污染（错误轮往往更快结束），两种都毁分位数。
     return None, wall, "error" if has_error else "no_delta"
 
 
 _LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
-# 要求**双键完整**（[request=uuid][thread=safe]）：单键/旧格式行不匹配 ——
-# 归属不完整就不进统计（宁缺勿混）。过滤按 [thread=...] 做（bench 控制
-# thread 唯一且字符集安全；request 是服务端 UUID，客户端拿不到）。
 _RE_SEG = re.compile(r"\[timing\]\[request=[^\]]+\]\[thread=[^\]]+\] (.+?) ([\d.]+)s")
 _RE_LLM = re.compile(r"\[timing\]\[request=[^\]]+\]\[thread=[^\]]+\] llm (\S+) ([\d.]+)s")
 _RE_TTFT = re.compile(r"\[stream\]\[request=[^\]]+\]\[thread=[^\]]+\] \S*首字 ([\d.]+)s")
@@ -197,7 +189,6 @@ def parse_window(lines: list[str], thread_id: str) -> dict:
         m = _RE_HITS.search(line)
         if m:
             hits = int(m.group(1))
-    # 首次调用口径：同名段多条时只留第一条（其余在首字之后）
     return {"seg": {k: v[:1] for k, v in seg.items()},
             "l2_hits": hits, "l3": l3, "server_ttft": server_ttft}
 
@@ -213,9 +204,6 @@ def main() -> None:
     log_path = Path(args.log) if args.log else \
         Path(__file__).resolve().parents[3] / "data" / "logs" / "starforge.log"
 
-    # 每题两轮紧跟：cold 立刻 hot —— 间隔越短，L2（TTL 60s）与模型前缀缓存
-    # 越可能还在；冷轮自己跑得久的题（研究/科普）热轮可能失配，**按实测
-    # l2_hits 标注**，不假设命中。
     plan: list[tuple[str, str, str]] = []
     for hint, q in QUESTIONS:
         plan.append((hint, q, "cold"))
@@ -226,14 +214,10 @@ def main() -> None:
     rows = []
     for i, (hint, q, phase) in enumerate(plan):
         tid = f"bench-{i:02d}"
-        # 时间边界对齐到**整秒**：日志时间戳只有秒级，带微秒的 since 会把
-        # "同秒内更早时刻"的日志排除掉 —— 快路径（热轮 L1 命中）常在开始的
-        # 同一秒内完成，第二版基线缺的 6 条 load_memory 就疑似这个边界。
-        # 归属靠 [thread=...] 精确过滤，窗口放宽 ±1s 无副作用。
         since = datetime.now().replace(microsecond=0)
         ttft, wall, status = ask(args.base, q, tid)
         until = (datetime.now() + timedelta(seconds=1)).replace(microsecond=0)
-        time.sleep(args.sleep)  # 尾部日志（评审/记忆）落盘进窗口
+        time.sleep(args.sleep)
         win = parse_window(read_log_window(log_path, since, until), tid)
         rows.append({"i": i, "hint": hint, "phase": phase, "q": q, "tid": tid,
                      "ttft": ttft, "wall": wall, "status": status, **win})
@@ -253,7 +237,6 @@ def main() -> None:
     ok = [r for r in rows if r["status"] == "ok"]
     cold = [r for r in ok if r["phase"] == "cold"]
     hot = [r for r in ok if r["phase"] == "hot"]
-    # 配对：同题 cold/hot 都 ok 才成对，输出差值（hot - cold，负数=热轮更快）
     by_q: dict[str, dict[str, dict]] = {}
     for r in ok:
         by_q.setdefault(r["q"], {})[r["phase"]] = r
@@ -270,8 +253,6 @@ def main() -> None:
     block("客户端首字 · 冷轮", [r["ttft"] for r in cold])
     block("客户端首字 · 热轮", [r["ttft"] for r in hot])
     block("配对差值 hot-cold（负=热轮更快）", diffs)
-    # 按**实测命中态**分列：命中才可能有缓存收益，混在一起看不出机制
-    # （且 L2 命中对数通常个位数，混进全量会被淹没）。
     for label, pred in (
         ("L2 命中的配对", lambda c, h: (h["l2_hits"] or 0) > 0),
         ("L2 未命中的配对", lambda c, h: not (h["l2_hits"] or 0)),
@@ -285,7 +266,6 @@ def main() -> None:
         print(f"  配对 {len(diffs)} 对，热轮更快 {neg} 对；"
               f"L2 命中的热轮 {sum(1 for _, h in pairs if (h['l2_hits'] or 0) > 0)} 对"
               f"（chat 题不走检索，热收益来自模型前缀缓存，属预期）")
-    # 分路由的冷/热
     hints = sorted({r["hint"] for r in ok})
     for hint in hints:
         block(f"{hint} · 冷", [r["ttft"] for r in cold if r["hint"] == hint])

@@ -24,18 +24,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-# 必须在 import mem0 之前禁用遥测：mem0.telemetry 在模块导入时读取这个变量
 os.environ["MEM0_TELEMETRY"] = "false"
 
 from mem0 import Memory
 import mem0.memory.main as _mem0_main
 
-# mem0 用英文 spaCy 给 BM25 做词形还原，结果会写进 `text` 字段并截断中文：
-#   '观测木星前需让眼睛适应黑暗约 20 分钟，要用也请用红光手电' → '…黑暗约 20'
-# 我们集合的 BM25 靠 Milvus 服务端的中文 analyzer，不需要这层还原，换成恒等函数。
-# 必须打在 `mem0.memory.main` 上 —— 它是 `from ... import lemmatize_for_bm25`，
-# 名字绑在自己的命名空间里，打 `mem0.utils.lemmatization` 没用。
-# 有测试守：tests/test_mem0_compat.py。
 _mem0_main.lemmatize_for_bm25 = lambda text: text
 
 from starforge.core import store
@@ -45,22 +38,15 @@ from starforge.config import settings
 
 logger = logging.getLogger("starforge")
 
-# 数据库文件位置：项目根的 data/ 下（本文件在 src/starforge/sources/，故上溯四级）
 DB_PATH = Path(__file__).resolve().parents[3] / "data" / "starforge_memory.db"
 
-# Milvus collection 名（模块级可变：测评沙箱会临时改成 memq_ 前缀的集合）
 COLLECTION = store.COLLECTION_DEFAULT
-# 单用户身份：从配置读（settings.user_id，默认 starforge），改 .env USER_ID 即可换身份
 USER_ID = settings.user_id
 
 _mem: Memory | None = None
-# 懒加载需加锁：LangGraph 的同步节点跑在工作线程，后台记忆线程又是另一个线程。
-# 无锁时两个线程可同时通过 `_mem is None`，各建一个 Memory 实例。
 _mem_lock = threading.Lock()
 
 
-# 已确认存在的集合名。每次写入都调 has_collection 要多一次网络往返，
-# 缓存下来；沙箱换了集合名会走新的 key，不会误判。
 _ensured: set[str] = set()
 _ensure_lock = threading.Lock()
 
@@ -87,12 +73,10 @@ def _ensure_collection(client) -> None:
 def _get_memory() -> Memory:
     """懒加载 Mem0（连接 Milvus + 阿里云 embedding + DeepSeek 提取）。线程安全。"""
     global _mem
-    if _mem is not None:      # 快路径：已初始化则不加锁
+    if _mem is not None:
         return _mem
     with _mem_lock:
-        if _mem is None:      # 双检：等锁期间可能已被其他线程建好
-            # 建表必须在构造 mem0 **之前**：它看到集合已存在就直接复用，
-            # 看到不存在就自己建一个不带中文 analyzer 的（见 _ensure_collection）
+        if _mem is None:
             _ensure_collection(store.get_client())
             _mem = Memory.from_config({
                 "llm": {
@@ -123,9 +107,6 @@ def _get_memory() -> Memory:
                     },
                 },
             })
-            # 让 mem0 的 embedding 走 `cache._embed`，复用同一份 lru_cache ——
-            # mem0 自带的 client 没有缓存，而一轮问答里同一句提问会被嵌两次。
-            # 覆盖实例属性、不动类；第二个参数（"add"/"search"）不影响向量，忽略安全。
             _mem.embedding_model.embed = lambda text, *_a, **_k: _embed(text)
             _mem.embedding_model.embed_batch = lambda texts, *_a, **_k: [_embed(t) for t in texts]
     return _mem
@@ -143,27 +124,7 @@ def reset_memory() -> None:
         _ensured.clear()
 
 
-# ============================================================
-# L2 长期记忆（Mem0 + Milvus）
-# ============================================================
 
-# 「什么不该进长期记忆」的**唯一**出处。
-#
-# 压缩层（`orchestration/agents.build_memory_creator` / `build_memory_updater`）与
-# 提取层（下面的 `_EXTRACT_INSTRUCTIONS`）**共用这一份**，不再各写一版。
-# 分家的代价实测过：两边各写一份枚举式黑名单，都漏掉了「当日值日星宿为心宿」
-# 「木星为黎明前升起天体」「秋分后观测条件好转」—— 于是同一轮回答在压缩层放行、
-# 提取层也放行，一路漏进长期记忆。而那份「木星为黎明前升起天体」明天就不成立，
-# 却会**永久**错下去。
-#
-# 为什么写成原则而不是继续加词：时效性是**语义属性**，不是字面特征。同一个日期
-# 在「1934 年出生于布鲁克林」里是永久事实、在「2026年9月10日月照97%」里才是时效；
-# 而「黎明前升起」这种一个日期都没有。黑名单永远列不全 —— 实测两版正则扫全库，
-# 两版都错。所以给模型一条**能判**的规则，再举正反例校准。
-#
-# 措辞参考 mem0 官方 memory-triage 的立场：时间戳"永远不该单独成条，但**应当用来
-# 锚定**其他事实"；以及 Workday 的实测结论 —— "durable fact vs passing state"
-# 是他们五个判据里影响最大的一个（去掉它质量掉约 18%），而那是语义判断，规则做不了。
 DURABLE_ONLY_RULE = """丢弃「真值会随时间改变、或只对某个具体时刻成立的陈述」。
 判据是**明天再看还对不对**，不是"有没有出现日期"：
   该丢：今晚 21:37 木星升起 / 当日值日星宿为心宿 / 木星为黎明前升起天体 / 秋分后观测条件好转
@@ -211,24 +172,17 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
             continue
         filtered, dropped = prefilter_for_memory(text)
         if dropped:
-            # **正常删除路径也要打日志**：只在"整段跳过"时打的话，日志里看不到闸门
-            # 到底有没有在干活 —— 实测踩过这个坑：端到端跑完 grep 不到任何过滤记录，
-            # 无法区分"闸门没触发"和"删了几句但没留痕"。
             logger.info("记忆沉淀：过滤掉 %d 条时效/叙述内容（%d 字 → %d 字，主题「%s」）",
                         dropped, len(text), len(filtered), topic)
         if not filtered:
             logger.info("记忆沉淀：整段都是时效数据/工具叙述（主题「%s」），不写库", topic)
             continue
-        # **闸门只在"确实删掉过实质行"时才判剩余量**。不这么限定的话，去项目符号会把
-        # `- 事实一\n- 事实二` 这类正常短输入削到阈值以下而误杀（`tests/memory/
-        # test_memory_sources.py` 用的正是这种形态）。语义是"这一块本来是不是一次性的"，
-        # 而"删掉过时效行/叙述行"才是这个判断的依据，长度只是它的佐证。
         if dropped and len(filtered) < MIN_KEEP_CHARS:
             logger.info("记忆沉淀：过滤掉 %d 行时效/叙述内容后仅剩 %d 字（主题「%s」），"
                         "判定无可沉淀内容", dropped, len(filtered), topic)
             continue
         text = filtered
-        for attempt in range(3):  # 网络抖动重试（连接 DeepSeek/DashScope 偶发失败）
+        for attempt in range(3):
             try:
                 result = mem.add(
                     text,
@@ -237,8 +191,6 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
                     infer=infer,
                     prompt=_EXTRACT_INSTRUCTIONS,
                 )
-                # 兜底：LLM 偶发返回空（没提取出事实）导致 add 静默不写入时，用
-                # infer=False 存原文，**保证记忆不丢**。原版**无条件**补存，别加条件。
                 if not (result or {}).get("results"):
                     result = mem.add(
                         text,
@@ -247,31 +199,26 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
                         infer=False,
                     )
                 written += len((result or {}).get("results") or [])
-                break  # 写入成功，跳出重试
+                break
             except Exception as exc:
-                if attempt == 2:  # 3 次都失败才放弃
+                if attempt == 2:
                     logger.warning("记忆写入失败（已重试3次）: %s", exc)
                     raise
                 logger.warning("记忆写入第%d次失败，2秒后重试: %s", attempt + 1, exc)
                 time.sleep(2)
 
-    # 用 Mem0 自己的 client flush，确保写入落盘、立即可见
-    # （我们自己的 store.get_client() flush 不到 Mem0 的写入管道）
     try:
         mem.vector_store.client.flush(COLLECTION)
     except Exception as exc:
         logger.warning("记忆 flush 失败（数据已写入，不影响正确性）: %s", exc)
 
-    # 写入顺序：记忆 → 来源 → 缓存失效，**顺序决定爆炸半径**：来源放在记忆之前，
-    # 它写失败会连整次沉淀一起丢；放在 invalidate 之后，记忆写进去了缓存却没失效，
-    # 旧 QA 答案会继续命中（TTL 7 天）。来源只是展示信息，所以单独吞异常只记日志。
     if sources:
         try:
             save_topic_sources(topic, sources)
         except Exception as exc:
             logger.warning("主题来源写入失败（记忆已存，仅来源缺失）: %s", exc)
 
-    invalidate_qa_for_topic(topic)  # 数据更新：失效依赖该主题的 qa 缓存，避免命中旧记忆
+    invalidate_qa_for_topic(topic)
     return written
 
 
@@ -290,9 +237,8 @@ def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> li
     return splitter.split_text(text)
 
 
-# 时间衰减配置
-DECAY_DAYS = 30          # 超过 30 天开始衰减
-DECAY_RATE = 0.02        # 每天衰减 0.98^(超天数)（约 35 天后权重降到一半）
+DECAY_DAYS = 30
+DECAY_RATE = 0.02
 
 
 def _age_days(created_at: str | None) -> float:
@@ -325,17 +271,12 @@ def search_research(
 
     缓存键带 `user_id` —— 同句话在不同身份下结果不同，共键会互相命中对方的记忆。
     """
-    # 缓存键必须带 user_id：同一句话在不同身份下结果不同，共键会互相命中对方的记忆
     key = f"mem:{user_id}:{query}:{limit}:{include_old}:{min_score}"
     cached = cache_get(key)
     if cached is not None:
         return cached
 
     mem = _get_memory()
-    # 3 次重试是原版就有的（网络抖动时不让问答中断）—— **别删**。
-    # 唯一与原版不同的是参数名：原版写 `limit=max(limit * 3, 10)`，被 mem0 的
-    # `**kwargs` 静默吞掉（v2 里叫 `top_k`），那行"超量召回"从未生效过。
-    # 这里把原意落实成 `top_k=`，倍数沿用原版的 3 倍、下限 10。
     for attempt in range(3):
         try:
             hits = mem.search(
@@ -347,7 +288,7 @@ def search_research(
             results = hits.get("results", []) if isinstance(hits, dict) else (hits or [])
             break
         except Exception as exc:
-            if attempt == 2:  # 3 次都失败才降级，不让主流程问答中断（agent 走联网兜底）
+            if attempt == 2:
                 logger.warning("记忆检索失败（重试3次仍失败），降级为无记忆: %s", exc)
                 return []
             logger.warning("记忆检索第%d次失败，2秒后重试: %s", attempt + 1, exc)
@@ -358,15 +299,13 @@ def search_research(
         if not isinstance(h, dict):
             continue
         meta = h.get("metadata") or {}
-        # 统一用「纯语义分」当分数：mem0 的融合分对中文区分度差。取不到时退回
-        # 融合分兜底（降级路径）。
         semantic = (h.get("score_details") or {}).get("semantic_score", h.get("score", 0))
-        if semantic < min_score:  # 相关度阈值：语义分低于阈值不相关，丢弃
+        if semantic < min_score:
             continue
         age = _age_days(h.get("created_at") or meta.get("created_at"))
-        if age > DECAY_DAYS and not include_old:  # 软删除：旧记忆默认不返回
+        if age > DECAY_DAYS and not include_old:
             continue
-        if age > DECAY_DAYS:  # 时间衰减：旧记忆权重下降
+        if age > DECAY_DAYS:
             semantic *= (1 - DECAY_RATE) ** (age - DECAY_DAYS)
         out.append({
             "entity": {
@@ -375,11 +314,11 @@ def search_research(
                 "sources": meta.get("sources", []),
                 "semantic_score": semantic,
             },
-            "score": semantic,   # 与原版一致：两个字段同一个值，调用方看哪个都对
+            "score": semantic,
         })
     out.sort(key=lambda x: x["score"], reverse=True)
     result = out[:limit]
-    cache_set(key, result, ttl=60)  # 短 TTL：写频繁场景下避免缓存长期过期，且不因写而全失效
+    cache_set(key, result, ttl=60)
     return result
 
 
@@ -419,9 +358,6 @@ def delete_research(topic: str) -> int:
     return store.delete_by_expr(client, COLLECTION, _topic_filter(topic))
 
 
-# ============================================================
-# L3 用户画像（SQLite）
-# ============================================================
 
 def _get_profile_db() -> sqlite3.Connection:
     """获取画像库连接（user_profile 表）。"""
@@ -435,7 +371,6 @@ def _get_profile_db() -> sqlite3.Connection:
             PRIMARY KEY (user_id, key)
         )
     """)
-    # 兼容早期单用户表（无 user_id 列）：补列
     cols = [r[1] for r in conn.execute("PRAGMA table_info(user_profile)").fetchall()]
     if "user_id" not in cols:
         conn.execute("ALTER TABLE user_profile ADD COLUMN user_id TEXT DEFAULT 'starforge'")
@@ -487,14 +422,6 @@ def delete_profile(key: str, user_id: str = USER_ID) -> int:
     return n
 
 
-# ============================================================
-# 主题级来源（SQLite）
-# ============================================================
-# 来源按**主题**存一份，不按每条记忆存：它取自 harvest_sources(answer) 的整段 URL
-# 列表，逐条复制会大量重复，而"事实→URL"的对应关系本来就还原不出来。
-#
-# scope 列用于评测沙箱隔离 —— sandbox() 只换 Milvus 集合名，而这张表没有集合维度，
-# 不隔离的话 fixture 的主题会留在生产库里。
 
 def _get_topic_db() -> sqlite3.Connection:
     """主题来源表（与 user_profile 同库，避免再多一个 db 文件）。"""
@@ -663,22 +590,18 @@ def list_by_topic(topic: str, limit: int = 100) -> dict:
     newest_at = ""
     for r in rows:
         v = _row_view(r)
-        v.pop("topic", None)     # 按主题查时每个条目再带一遍 topic 是冗余
-        v.pop("sources", None)   # 来源已上移，条目上不再带
+        v.pop("topic", None)
+        v.pop("sources", None)
         if v.get("created_at", "") > newest_at:
             newest_at = v["created_at"]
         memories.append(v)
 
     sources, updated_at = load_topic_sources(topic)
     if sources:
-        # 来源比本主题最新一条记忆还旧 → 之后又追加过记忆而那一轮没列出来源，
-        # 如实标出，不假装它覆盖全部。1 秒容差：两者由同一次写入产生。
         stale = bool(newest_at) and _iso_to_epoch(newest_at) > updated_at + 1.0
     else:
-        # 新表里没有（历史数据）→ 回退到这批 rows 自己的来源；不回退的话，
-        # 那些主题的来源会在界面上凭空消失。
         sources = _legacy_sources(rows)
-        stale = False   # 回退来的就是这批事实自己那轮写的来源，不算历史
+        stale = False
 
     return {
         "memories": memories,

@@ -12,8 +12,6 @@ from starforge.core.exception_handlers import register_exception_handlers
 from starforge.middleware.auth import BearerAuthMiddleware
 from starforge.routers import ask, memory
 
-# 前端是 web/ 下的 Vue 工程，构建产物在 web/dist（`npm run build`）。
-# 每次请求读磁盘（而非启动时缓存），改完重新构建即时生效、不用重启后端。
 WEB_DIST = Path(__file__).parent.parent.parent / "web" / "dist"
 
 logger = logging.getLogger("starforge")
@@ -24,11 +22,6 @@ async def lifespan(app: FastAPI):
     """启动自检：核心密钥缺失直接报错（uvicorn 启动失败并给出指引），可选能力缺失打印 warning。"""
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
-    # **无条件打一行启动日志**。原先配置齐全时启动一条日志都没有，只有 uvicorn
-    # 自己的 `INFO: Application startup complete.` —— 那行是 uvicorn 打的，跟我们的
-    # 日志系统无关。于是"应用日志根本没配上"与"应用起来了但没话说"看起来一模一样。
-    # 2026-09-12 排查"启动怎么看不到日志"时，就是因为少了这一行而要一路查到进程列表。
-    # 局部导入：本模块的 `memory` 是 routers.memory（路由），不是记忆层，名字会撞。
     from starforge.sources.memory import COLLECTION
     logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
     yield
@@ -36,19 +29,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="StarForge API", lifespan=lifespan)
 
-# 中间件顺序：CORS 必须最外层，鉴权在内。
-#
-# **add_middleware 是前插**：最后 add 的在最外层（与"按调用顺序从外到内"的直觉相反），
-# 所以这里先加鉴权、后加 CORS，CORS 才在最外层。顺序不是风格问题：
-# 鉴权若在 CORS 外层，它自己返回的 401 会**短路**掉 CORS 中间件，
-# 跨域浏览器拿不到 Access-Control-Allow-Origin，只看到笼统的 "Failed to fetch"，
-# 读不到 401 状态码和"未授权"说明。测试见 tests/test_api_middleware.py。
 _origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
 app.add_middleware(BearerAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
-    allow_credentials=False,  # allow_origins="*" 时必须 False
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -85,15 +71,12 @@ class _CachedStatic(StaticFiles):
         return resp
 
 
-# Vite 产物的静态资源。目录不存在时跳过，让 GET / 给出"尚未构建"的明确提示，
-# 而不是启动就报错。
 if (WEB_DIST / "assets").exists():
     app.mount("/assets", _CachedStatic(
         directory=WEB_DIST / "assets",
         max_age="public, max-age=31536000, immutable",
     ), name="assets")
 
-# 自托管字体。main.css 的 @font-face 指向 /fonts/*，文件名不带 hash。
 if (WEB_DIST / "fonts").exists():
     app.mount("/fonts", _CachedStatic(
         directory=WEB_DIST / "fonts",
@@ -129,12 +112,10 @@ def index():
     """
     page = WEB_DIST / "index.html"
     if not page.exists():
-        # 明确告诉怎么修，比抛 500 好排查
         return HTMLResponse(
             "<h1>前端尚未构建</h1>"
             "<p>请在 <code>web/</code> 目录执行：<code>npm install && npm run build</code></p>",
             status_code=503,
         )
     html = page.read_text(encoding="utf-8").replace("__API_TOKEN__", settings.api_token)
-    # no-store：页面动态注入 token，禁止缓存，否则改了 token 浏览器还用旧的
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})

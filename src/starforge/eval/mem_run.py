@@ -41,10 +41,6 @@ def render(summary: dict, baseline: dict | None) -> None:
     from rich.console import Console
     from rich.table import Table
 
-    # 跨版本对比必须先拦住：cap_ok 依赖每个 fixture 的 max_items，
-    # 版本一变，"同样是 0.9" 背后的判据已经不同了。不拦的话会静默打印一个
-    # 无意义的 Δ，把 fixture 预算调整的收益记到提示词改动的账上。
-    #{基线是 v1、当前是 v2 时}——
     if baseline:
         bver = baseline.get("criteria")
         if bver and bver != summary["criteria"]:
@@ -117,7 +113,6 @@ def main() -> int:
         baseline = json.loads(Path(args.compare).read_text(encoding="utf-8"))
     render(summary, baseline)
 
-    # 同 run.py：默认落到项目根的 data/eval-runs/，不写进源码包
     out = Path(args.out) if args.out else (
         Path(__file__).resolve().parents[3] / "data" / "eval-runs"
         / f"memq-{datetime.now():%Y-%m-%dT%H-%M-%S}")

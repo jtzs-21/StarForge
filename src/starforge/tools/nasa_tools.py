@@ -17,8 +17,6 @@ def nasa_apod(date: str = "") -> str:
     cached = cache_get(key)
     if cached is not None:
         return cached
-    # 原先没有 try/except：nasa.py 的 raise_for_status 直接冒到 LangChain，
-    # 失败被框架转成它自己版本的错误文本（格式随版本变），证据门控无法可靠识别。
     try:
         text = apod(date)
     except Exception as exc:

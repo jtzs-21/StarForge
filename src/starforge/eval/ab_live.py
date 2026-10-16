@@ -37,10 +37,8 @@ from starforge.core.textutil import _EPHEMERAL_RE, extract_json
 from starforge.eval.memquality import _flush_cache, sandbox
 from starforge.orchestration.multiagent import build_multiagent, stream_answer
 
-# 复合问题：一半是观测计划（天生时效），一半是科普（耐久）—— 与出事的那个同形。
 DEFAULT_QUESTION = "今晚在中山几点能看到木星？顺便讲讲木星的伽利略卫星。"
 
-# 本次改动之前那一版提示词（枚举式黑名单）。用来复现"改前"。
 OLD_CREATOR_PROMPT = (
     "你是记忆创建专家。用户会给你一段研究回答，请**压缩成精炼摘要**后存入记忆库。\n"
     "务必保留：核心结论、关键数据、重要发现；能覆盖问题即可，**不要过度展开**。\n"

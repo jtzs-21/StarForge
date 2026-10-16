@@ -37,14 +37,8 @@ from starforge.orchestration.multiagent import _TEAM_EXPERTS, _WORKER_ROUTE
 
 API_URL = "https://api.typesafe.ai/v1/systemone"
 
-# 与 _SUPERVISOR_PROMPT 同语义（「专家管什么、边界怎么分，写在工具描述里」），
-# 不额外加料 —— 加了就是在测提示词工程，不是测判据迁移。
 _INSTRUCTIONS = "把这句用户请求交给最合适的一位专家。判据与易混边界见各选项描述。"
 
-# 复合判断的 noul 指令（v2）：v1 只抄了「同类只算一个意图」这半句，zero-shot 下
-# 模型没有 7 类职责上下文，把「先查X再讲Y」都当成「都是天文=同类」——14 道复合
-# 漏判 9。v2 把「同类」锚定到**专家类别**（现网 supervisor 本来就是看着这些
-# 判据做拆分判断的，对齐它的信息量才算公平测试）。
 _COMPOUND_INSTRUCTIONS = (
     "这句用户请求需要拆成多个部分、分别交给不同专家吗？判据："
     "两件事如果属于**不同类处理方式**——查资料写报告、讲故事做科普、算今晚哪看、"
@@ -176,7 +170,7 @@ def main() -> None:
                     help="结果 JSON 落盘路径（默认 data/jev-eval/时间戳-task.json）")
     args = ap.parse_args()
 
-    load_dotenv()  # .env → 环境变量（config 也会加载，这里显式做是为了单独跑脚本时不依赖 import 顺序）
+    load_dotenv()
     key = os.environ.get("TYPESAFE_API_KEY", "").strip()
     if not key:
         sys.exit(
@@ -187,16 +181,12 @@ def main() -> None:
     criteria = build_criteria()
     if args.task == "route":
         if args.subset == "single":
-            # 单意图题：expected_route 非空
             cases = [c for c in CASES if c.expected_route]
         else:
-            # 复合题跑 choice：没有单一标准答案，「对」= 选中任一期望子路由，
-            # 真正要看的是它们的 conf（低 → 靠低信回落就能兜住，不用单独问 noul）
             cases = [c for c in CASES if c.expected_routes]
         print(f"题数 {len(cases)} · 判据选项 {sorted(criteria)} · "
               f"task=route/{args.subset} · model={args.model}")
     else:
-        # 复合判断：43 单意图（负样本）+ 14 复合（正样本）全量都进
         cases = list(CASES)
         n_multi = sum(1 for c in cases if c.expected_routes)
         print(f"题数 {len(cases)}（正 {n_multi} 复合 / 负 {len(cases) - n_multi} 单意图）"
@@ -208,8 +198,6 @@ def main() -> None:
     rows: list[dict] = []
     with httpx.Client(timeout=30.0) as client:
         for i, c in enumerate(cases):
-            # 期望标签只依赖题目本身，先算 —— 失败行也要带它，否则错题统计缺项。
-            # route+compound 子集：展示成 "research+observe"，判对 = 命中子集。
             if args.task == "route":
                 expected = (c.expected_route or
                             "+".join(sorted(c.expected_routes)))
@@ -240,7 +228,6 @@ def main() -> None:
                 else:
                     noul = float(body["answers"]["is_compound"]["noul"])
                     choice = compound_label(noul)
-                    # 「把握度」= 距 0.5 多远，让 low_conf（<0.5）语义在两种任务下统一
                     conf = max(noul, 1.0 - noul)
                     probs = {}
                     detail = f"noul={noul:.2f}"
@@ -255,7 +242,7 @@ def main() -> None:
                 note = "" if row["ok"] else f" → 期望 {expected}"
                 print(f"[{i:02d}] {mark} {choice:6s} {detail:12s} "
                       f"{ms:5.0f}ms  {c.question[:24]}{note}")
-            except Exception as exc:  # 网络/HTTP/解析任一失败都只废这一题，不中断整轮
+            except Exception as exc:
                 ms = (time.monotonic() - t0) * 1000
                 row = {"id": c.id, "expected": expected, "choice": "",
                        "confidence": 0.0, "probabilities": {}, "noul": 0.0,
@@ -274,7 +261,6 @@ def main() -> None:
     print(f"  confidence<0.5 的题 {len(s['low_conf'])} 道"
           f"（低置信 → 回落 supervisor 的候选集）")
     if args.task == "compound":
-        # 正负样本的 noul 分布 —— 分离度决定阈值好不好定（重叠带就是模糊区）
         def _dist(label: str) -> str:
             vals = sorted(r["noul"] for r in rows
                           if not r.get("failed") and r["expected"] == label)
@@ -298,7 +284,6 @@ def main() -> None:
 
     scans: dict = {}
     if args.task == "route" and args.subset == "single":
-        # 覆盖率—准确率曲线：θ 是什么才配当生产阈值，用这张表说话（评审第 1 条）
         scans["route"] = scan_route_thresholds(rows)
         print("  阈值曲线（直答 = conf ≥ θ；错入快路径必须 ≈0）：")
         for row in scans["route"]:
@@ -334,7 +319,7 @@ def main() -> None:
     print(f"  结果已落盘 {out_path}")
 
     if s["failed"]:
-        sys.exit(1)  # 只有请求失败算脚本失败；判错是数据，人看报告下结论
+        sys.exit(1)
 
 
 if __name__ == "__main__":

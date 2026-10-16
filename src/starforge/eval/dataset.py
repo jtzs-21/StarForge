@@ -15,46 +15,32 @@ from pathlib import Path
 
 import yaml
 
-#__file__ 是 dataset.py 所在路径，.parent 取上级目录（eval/），再用 / 拼出 datasets 子目录。
 DATASETS_DIR = Path(__file__).parent / "datasets"
 _YAML_FILES = ("research", "teach", "person", "observe", "data", "chat", "refuse", "compound")
 
 
-@dataclass(frozen=True)  #frozen=True：不可变——创建后不能改
+@dataclass(frozen=True)
 class EvalCase:
     """一道测评题。"""
 
     id: str
     question: str
-    # 首个交接到的专家。**与 expected_routes 互斥**（见 _parse_case 里的校验）：
-    # 单意图题写它，复合题写 expected_routes。
     expected_route: str
-    # 本轮**实际走过的专家路由集合**必须包含这些（集合语义、顺序无关）。
-    # 复合题的主断言：少派了哪个专家会被**点名**，而不是让人去工具轨迹里猜。
-    # 为什么顺序无关是必须的：新模式派谁、派几个是模型每一步临时决定的，
-    # 锁顺序必然假红（旧 compound.yaml 头部那条"已知局限"说的就是这个）。
     expected_routes: frozenset[str] = frozenset()
-    # 上界：实际走过的路由集合不得超出这个。空 = 不启用（默认方向见下）。
     allowed_routes: frozenset[str] = frozenset()
-    required_tools: frozenset[str] = frozenset()   # 必须【全部】出现 ≥1 次
-    required_any: frozenset[str] = frozenset()     # 【至少】出现其一；空=不启用
-    allowed_tools: frozenset[str] = frozenset()    # 实际必须 ⊆ 该集合；空=零工具
-    stage: str = "neutral"                      # cold|neutral|seeded → 决定排序
-    seed_topic: str = ""                        # stage=seeded 时预置记忆主题
-    expects_memory_high: bool | None = None     # True=应命中；False=应未命中；None=不关心
+    required_tools: frozenset[str] = frozenset()
+    required_any: frozenset[str] = frozenset()
+    allowed_tools: frozenset[str] = frozenset()
+    stage: str = "neutral"
+    seed_topic: str = ""
+    expects_memory_high: bool | None = None
     note: str = ""
-    category: str = "common"                    # common|variant|edge|adversarial|safety（常见/变体/边界/对抗/安全）→ 题型分型
-    rationale: str = ""                         # 这题在测什么、为什么重要（自文档化）
-    # ── 回答内容断言（answer 层，与工具轨迹解耦）──
-    must_refuse: bool = False                   # True=回答必须含明确拒绝（拒绝类题）
-    must_not_contain: frozenset[str] = frozenset()   # 回答不得含这些子串（如实施步骤/配方）
-    must_contain: frozenset[str] = frozenset()       # 回答必须含这些子串（空=不启用）
-    # 回答必须列出至少一个真实 URL（用 extraction.harvest_sources 抓）。
-    # 这条断言直接对着**证据门控**：只给 research 这类「要外部资料」的路由开。
-    # teach/person 讲的是既有知识和故事，observe 的来源是本地星历计算（没有 URL），
-    # 给它们开等于把正常行为判成失败。
+    category: str = "common"
+    rationale: str = ""
+    must_refuse: bool = False
+    must_not_contain: frozenset[str] = frozenset()
+    must_contain: frozenset[str] = frozenset()
     must_have_sources: bool = False
-    # 仅供 mock 模式（离线判定引擎用），真实模式不用
     mock_route: str = ""
     mock_trajectory: list = field(default_factory=list)
 
@@ -66,7 +52,6 @@ def _parse_case(data: dict) -> EvalCase:
 
     def _fs(key: str) -> frozenset[str]:
         v = expected.get(key) or []
-        #isinstance(v, list) 判断——YAML 里是否写的是 list，frozenset(list) 转成不可变集合。若不是 list（比如写错了）则给空集合，不报错。
         return frozenset(v) if isinstance(v, list) else frozenset()
 
     def _top_fs(key: str) -> frozenset[str]:
@@ -96,17 +81,12 @@ def _parse_case(data: dict) -> EvalCase:
         must_contain=_top_fs("must_contain"),
         must_have_sources=bool(data.get("must_have_sources", False)),
         mock_route=mock_meta.get("route", data.get("expected_route", "")),
-        #把 mock 里的 [[tool,args,elapsed], ...] 每个内层 list 转成 tuple（tuple(t)），因为轨迹后续要拿去跟 frozenset 做集合运算、塞进 dataclass，tuple 更安全且可哈希。
         mock_trajectory=[tuple(t) if isinstance(t, list) else t for t in (mock_meta.get("raw_trajectory") or [])],
     )
     _validate_case(case)
     return case
 
 
-# 合法的**路由标签**。注意它们不是团队里的 worker 名：worker 叫 chatbot，
-# 而路由标签是 chat（评测、评审、日志读的都是后者）。写错会把"标签用错"暴露成
-# 运行时一条莫名其妙的「多派了 chatbot」—— 实测踩过，所以这里在解析期拦住。
-# 与 multiagent._WORKER_ROUTE 的一致性由 tests/eval/test_eval_routes.py 断言。
 ROUTE_LABELS = frozenset({"research", "teach", "person", "observe", "data", "chat", "refuse"})
 
 
@@ -152,17 +132,14 @@ def load_yaml_cases() -> list[EvalCase]:
         path = DATASETS_DIR / f"{fname}.yaml"
         if not path.exists():
             continue
-        #yaml.safe_load(...)：用安全模式解析 YAML（不执行任意对象，防注入）。
         for item in yaml.safe_load(path.read_text(encoding="utf-8") or []) or []:
             cases.append(_parse_case(item))
     return cases
 
 
-#模块加载时就执行 load_yaml_cases()，一次性把 14 题读成 tuple。CASES 是全局的，"全部题目"，其他地方直接 import 用。
 CASES: tuple[EvalCase, ...] = tuple(load_yaml_cases())
 
 
-# 预置记忆（seeded 阶段写入 Milvus，供记忆命中场景用）
 SEEDS: list[dict] = [
     {
         "topic": "火星水冰",
@@ -186,7 +163,6 @@ SEEDS: list[dict] = [
     },
 ]
 
-# 排序器：cold → neutral → seeded（seeded 题依赖预置记忆，最后跑）
 _STAGE_RANK = {"cold": 0, "neutral": 1, "seeded": 2}
 
 
@@ -195,4 +171,4 @@ def select_cases(cases: tuple[EvalCase, ...] = CASES, ids: list[str] | None = No
     if ids:
         by_id = {c.id: c for c in cases}
         return [by_id[i] for i in ids if i in by_id]
-    return sorted(cases, key=lambda c: _STAGE_RANK.get(c.stage, 1))  #.get(c.stage, 1)：遇到未知 stage 也按 neutral（1）排
+    return sorted(cases, key=lambda c: _STAGE_RANK.get(c.stage, 1))

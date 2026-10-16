@@ -19,5 +19,4 @@ class ThreadsExistRequest(BaseModel):
     那时前端界面上历史看着都在、agent 却失忆。前端拿这份结果标出"上下文已过期"。
     """
 
-    # 上限 100：每个 id 要查一次 Redis，不设上限的话一个请求就能放大成上万次查询
     thread_ids: list[str] = Field(..., max_length=100, description="要查询的会话 id 列表")

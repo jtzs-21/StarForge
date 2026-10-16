@@ -18,9 +18,6 @@ from starforge.config import settings
 
 logger = logging.getLogger(__name__)
 
-# 语义层（qa:* / semantic:*）总开关。测评必须关：这两层跨题共享，后面的题会吃到前面
-# 同主题题的产物，结果依赖题目顺序、不可复现。`--clean-redis` 挡不住 —— 它只在开跑前
-# 清一次，而这些键是在跑的过程中被填进去的。
 _SEMANTIC_CACHE = True
 
 
@@ -34,15 +31,13 @@ def set_semantic_cache(enabled: bool) -> None:
     _SEMANTIC_CACHE = enabled
 
 
-_r = None  # None=未初始化，False=不可用，Redis=可用
-# 加锁理由：LangGraph 工作线程与后台记忆线程会并发进来，无锁时各自建连接，
-# 且 _r=False 的降级判断会互相覆盖。
+_r = None
 _r_lock = threading.Lock()
 
 
 def _get_redis():
     global _r
-    if _r is not None:        # 快路径
+    if _r is not None:
         return _r if _r else None
     with _r_lock:
         if _r is None:
@@ -90,25 +85,9 @@ def _key_hash(s: str) -> str:
     return hashlib.md5(s.encode("utf-8")).hexdigest()
 
 
-# ============ 语义缓存（embedding 余弦相似度匹配） ============
-# 解决"措辞不同但语义相同"的复用（"太阳的东升西落"/"太阳的起落"）。
-#
-# 阈值 0.7：中文的语义相似度整体偏低（0.8~0.92 是英文经验值）。实测 40 道真题两两
-# 配对，不相关题 p90 只有 0.53，0.7 落在干净空隙里 —— 别凭感觉收紧，收紧会把
-# "同主题不同问法"这种最有价值的复用打掉。
 
 SEMANTIC_PREFIX = "semantic:"
 
-# `scan_iter` 的 COUNT。**必须显式给** —— 不给的话 redis-py 用服务端默认值 10，
-# 于是"扫完一轮"要走上千次往返。
-#
-# 根因：`SCAN` 遍历的是**整个键空间**，`MATCH` 只过滤"返回哪些"，不减少遍历量。
-# 所以扫 8 个缓存键的成本，取决于这个库里一共有多少个键（绝大多数是 LangGraph
-# 的检查点）—— 实测 30698 键时 1.233s、5555 键时 0.233s，几乎成正比。
-#
-# 500 的依据（2026-09-20 实测 + 社区经验）：同一次扫描，默认 COUNT 1.233s、
-# COUNT=500 0.035s（35 倍）。redis-cli --scan 自己也是 1000，取 500 是在
-# "减少往返"与"单次不让服务端扫太久"之间折中。见 redis/redis-py#1102。
 _SCAN_COUNT = 500
 
 _embed_client = None
@@ -128,7 +107,7 @@ def _get_embed_client() -> OpenAI:
     return _embed_client
 
 
-@lru_cache(maxsize=512)  #同样的参数第二次进来，函数体一行都不执行，直接把上次的返回值交出去。
+@lru_cache(maxsize=512)
 def _embed_cached(query: str) -> tuple[float, ...]:
     """带进程内记忆化的 embedding。
 
@@ -184,7 +163,7 @@ def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, 
             entries.append(json.loads(r.get(key)))
         except Exception:
             continue
-    if not entries:          # 没有候选：直接 miss，不付 embedding
+    if not entries:
         return None, {"candidates": 0, "best": None, "threshold": threshold,
                       "hit": False, "embed_fail": False}
     try:
@@ -192,8 +171,6 @@ def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, 
     except Exception:
         return None, {"candidates": len(entries), "best": None,
                       "threshold": threshold, "hit": False, "embed_fail": True}
-    # 追踪**全局**最高分（原实现在阈值内才更新，未过阈的 best_score 拿不到 ——
-    # 而"差一点过阈"恰恰是遥测要回答的问题），最后统一判命中。
     best, best_sim, nearest_query = None, -1.0, None
     for data in entries:
         try:
@@ -202,11 +179,8 @@ def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, 
             continue
         if sim > best_sim:
             best_sim, best = sim, data["result"]
-            # 最近候选的**原始查询词**：只有把两边的词摆在一起，"改写幅度大 /
-            # 时效词不同 / embedding 对中文短句偏低"才能分辨 —— 分数本身
-            # 只能证明"相似度不足"，证明不了根因（旧条目无该字段记 "?" 兼容）。
             nearest_query = str(data.get("query") or "?")
-    hit = best_sim > threshold      # 与原行为一致：严格大于
+    hit = best_sim > threshold
     stats = {"candidates": len(entries),
              "best": (best_sim if best is not None else None),
              "threshold": threshold, "hit": hit, "embed_fail": False,
@@ -247,13 +221,9 @@ def semantic_set(query: str, result: str, ttl: int) -> None:
         pass
 
 
-# ============ 问答缓存（L1：高频问题 → 记忆片段） ============
-# 三级缓存的第一层：跨会话的高频相似问题直接命中，省 Milvus 检索 + 联网。
-# 与 semantic 同构（embedding 匹配），但**按 user_id 隔离** —— 存的是记忆片段
-# （因人而异），不能跨身份共用。
 
 QA_PREFIX = "qa:"
-QA_TTL = 86400 * 7  # 7 天：高频问题跨会话持久命中
+QA_TTL = 86400 * 7
 
 
 def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old_topic: str = "", topics: list | None = None) -> None:
@@ -299,8 +269,6 @@ def invalidate_qa_for_topic(topic: str) -> None:
         for k in r.scan_iter(f"{QA_PREFIX}*", count=_SCAN_COUNT):
             try:
                 d = json.loads(r.get(k))
-                # topics（新格式）或 old_topic（旧格式兜底）命中即失效：
-                # topics 是召回片段涉及的全部主题，old_topic 是其中最相关的一条
                 if topic in d.get("topics", []) or d.get("old_topic") == topic:
                     r.delete(k)
             except Exception:
@@ -329,7 +297,7 @@ def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
             entries.append(json.loads(r.get(key)))
         except Exception:
             continue
-    if not entries:          # 没有候选：直接 miss，不付 embedding
+    if not entries:
         return None
     try:
         emb = _embed(query)
@@ -338,7 +306,7 @@ def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
     best_data, best_sim = None, threshold
     for data in entries:
         try:
-            sim = _cosine(emb, data["emb"])   # 原写法算了两遍（判断一次、赋值又一次）
+            sim = _cosine(emb, data["emb"])
         except Exception:
             continue
         if sim > best_sim:

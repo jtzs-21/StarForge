@@ -21,11 +21,9 @@ logger = logging.getLogger("starforge")
 
 COLLECTION_DEFAULT = "starforge_memory"
 DIM = 1024
-# 稀疏索引算法。k1/b 这两个 BM25 参数用 Milvus 默认值，此处不指定。
 _BM25_PARAMS = {"inverted_index_algo": "DAAT_MAXSCORE"}
 
 _client = None
-# 懒加载需加锁：LangGraph 同步节点跑在工作线程，后台记忆线程又是另一个线程
 _client_lock = threading.Lock()
 
 
@@ -58,8 +56,6 @@ def create_collection(client: MilvusClient, name: str = COLLECTION_DEFAULT) -> N
     schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
     schema.add_field("id", DataType.VARCHAR, is_primary=True, max_length=512)
     schema.add_field("vectors", DataType.FLOAT_VECTOR, dim=DIM)
-    # 全文检索字段：enable_analyzer 与 analyzer_params 缺一不可 —— 少了后者会退化成
-    # standard analyzer，中文几乎不切词（整句变成一个 token），BM25 恒为 0。
     schema.add_field(
         "text", DataType.VARCHAR, max_length=65535,
         enable_analyzer=True, analyzer_params={"type": "chinese"},

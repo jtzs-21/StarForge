@@ -20,7 +20,6 @@ class SearchProvider:
 class TavilyProvider(SearchProvider):
     def __init__(self, api_key: str):
         self._client = TavilyClient(api_key=api_key)
-        # Tavily 国内直连可达，绕过系统代理（梯子），避免 TLS 连接被重置
         self._client.session.trust_env = False
 
     def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
@@ -35,7 +34,6 @@ class TavilyProvider(SearchProvider):
         ]
 
 
-#同时能做搜索 + 抓取
 class FirecrawlProvider(SearchProvider):
     """用 Firecrawl 搜索（返回标题/URL/描述）。"""
 

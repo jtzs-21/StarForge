@@ -18,52 +18,22 @@
 import json
 import re
 
-# 从「## 📚 来源」小节抓 URL。`_SOURCE_HEAD_RE` 认那段小节的标题行。
 _URL_RE = re.compile(r"https?://[^\s)\]>，。；、\"']+")
 _SOURCE_HEAD_RE = re.compile(r"^\s*#{1,6}\s*📚?\s*来源")
 
-# ── 记忆沉淀的行级前置过滤 ────────────────────────────────────────────────
-# 工具执行叙述：写的是"我做了什么"，不是"世界是什么"
 _NARRATION_RE = re.compile(
     r"我来|让我|正在|已搜索|根据搜索结果|调用工具|下一步|获取到|抓取|打开网页|搜索一下|我来查"
 )
-# 时效数据：**只认「当下此刻」的明确标记**，不认日期本身。
-#
-# 为什么**不**把 `\d{4}年\d{1,2}月\d{1,2}日` 算进来：一个日期本身不表示时效。
-# 它在「萨根 1934 年 11 月 9 日出生于布鲁克林」里是永久事实，在「2026年9月10日月照97%」
-# 里才是时效。整行删掉前者，丢的是人物传记最耐久的常识 —— 实测过，真发生了。
-# mem0 官方的 memory-triage 也是这个立场：时间戳"永远不该单独成条，但**应当用来锚定
-# 其他事实**"，时效事实的正确处理是加锚（`As of YYYY-MM-DD, …`）而不是删除。
-# 所以日期行留给写入侧的提示词原则去判，这一层不碰。
-#
-# **已知漏网**（接受，因为漏网可挽回、误杀不可逆）：认不出"木星为黎明前升起天体"
-# "当日值日星宿为心宿"这类**语义**时效 —— 真值锚在某一天，句子里却没有日期标记。
-# 那类只能靠写入侧的提示词原则兜。"durable fact vs passing state"是语义判断，
-# 正则原理上做不了。
-# **已知误伤**：历史叙述里的"当晚"（"伽利略于 1610 年 1 月 7 日晚观测到…"）会被整行删掉。
 _EPHEMERAL_RE = re.compile(
     r"今晚|今夜|明晚|今晨|本周|本月|今日|当天|当日"
     r"|\d{1,2}\s*[:：]\s*\d{2}"
     r"|照明度|月相|月照|满月|高度角|方位角|视直径|中天时间|最佳观赏时间"
 )
-# Markdown 脚手架：结构标记本身不是知识
 _SCAFFOLD_RE = re.compile(r"^\s*(#{1,6}\s|>\s|\||```|~~~|---\s*$|\*\*\*\s*$)")
 
 BULLET_RE = re.compile(r"^\s*[-*+•]\s*|^\s*\d+[.、)]\s*")
-# 句子边界：中文句读 + 换行由调用方按行处理。零宽断言，保留标点。
 _SENT_SPLIT_RE = re.compile(r"(?<=[。！？；!?;])")
 
-# 过滤后少于这么多字、**且确实删掉过实质行** → 判定"这一段本来就是一次性的"，不写库。
-#
-# **只留「几乎为空」这一档，不设"太短就不值得存"的档。** 曾取 80（约两三句完整话），
-# 实测它把真耐久内容一起丢了：`木星是太阳系最大行星。今晚 04:51 木星中天，高度角 21°。
-# 大红斑是反气旋风暴。` 删掉时效句后剩 22 字的**真知识**，被那道闸一并丢掉。
-#
-# 取 5 是照 mem0 官方进阶课给的 `is_meaningful()` 示例（`if len(content) < 5: return False`），
-# 不是自己拍的数字。再低就没有意义（只剩标点/单字）。
-#
-# 为什么宁可留着碎片也不愿设高阈值：**错误代价不对称**。漏掉一句时效是"延迟绑定、
-# 可逆"；误杀一段真知识是"破坏原始信号、不可逆"。所以阈值只用来挡"过滤完什么都不剩"。
 MIN_KEEP_CHARS = 5
 
 
@@ -93,22 +63,16 @@ def prefilter_for_memory(content: str) -> tuple[str, int]:
     for raw in content.splitlines():
         line = raw.strip()
         if not line or _SCAFFOLD_RE.match(line):
-            continue                      # 排版，不算丢内容
+            continue
         for sent in _SENT_SPLIT_RE.split(BULLET_RE.sub("", line)):
             s = sent.strip()
             if not s:
                 continue
             if _NARRATION_RE.search(s) or _EPHEMERAL_RE.search(s):
-                dropped += 1              # 真的丢了内容
+                dropped += 1
                 continue
             kept.append(s)
     if not dropped:
-        # **一条都没删 → 原样返回，字节级不动。**
-        # 不这么做的话，句子切分后用 `\n` 重排会**静默改变**喂给 mem0 的文本，
-        # 即使一个字都没删。实测代价：两条 fixture 的 `cap_ok` 从 1.000/0.667 掉到
-        # 0.000（存进去的条数变多、越过上限），而它们一个时效词都没命中 ——
-        # 也就是说这个副作用在"本该零影响"的输入上产生了影响。
-        # 过滤器该做的只有"删"，不该顺带重排正文。
         return content, 0
     return "\n".join(kept).strip(), dropped
 
@@ -126,7 +90,6 @@ def harvest_sources(content: str) -> list[str]:
     """
     lines = content.splitlines()
     start = next((i for i, l in enumerate(lines) if _SOURCE_HEAD_RE.match(l)), None)
-    # 来源小节到下一个同级/更高级标题为止
     if start is not None:
         block, level = [], len(lines[start]) - len(lines[start].lstrip("#"))
         for l in lines[start + 1:]:
@@ -164,12 +127,10 @@ def extract_json(text: str) -> dict | None:
     text = text.strip().replace("```json", "```")
     if text.startswith("```") and "```" in text[3:]:
         text = text.split("```", 2)[1].strip()
-    # 正序整串直接解析（content 就是干净 JSON 的最常见情形）
     try:
         return json.loads(text, strict=False)
     except (json.JSONDecodeError, ValueError):
         pass
-    # 括号配对：跳过字符串内的 {}，收集每个深度归零的完整 {...} 块，逐个尝试
     blocks: list[str] = []
     start, depth = -1, 0
     in_str, esc = False, False

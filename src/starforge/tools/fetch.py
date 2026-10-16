@@ -39,9 +39,6 @@ def fetch_text(url: str, timeout: float | None = None) -> str:
     return extract_text_from_html(resp.text)
 
 
-# 服务端抓取"额度用尽"的判据。Firecrawl 没额度时返回 HTTP 402，但 SDK 把它包装成
-# 什么异常类型随版本变（实测消息就是下面第一、二条）。所以匹配消息文本而不是认类型 ——
-# 换个 SDK 版本它照样认得出。**只认额度，不认限流**：限流是暂时的，熔断掉反而误伤。
 _QUOTA_MARKERS = ("payment required", "insufficient credits", "out of credits")
 
 
@@ -69,14 +66,14 @@ def fetch_via_cloud(url: str) -> str:
 
     失败抛异常，由上层决定是否记入失败备忘。
     """
-    from firecrawl import Firecrawl          # 延迟导入：只有真需要兜底时才加载 SDK
+    from firecrawl import Firecrawl
 
     if not settings.firecrawl_api_key:
         raise RuntimeError("未配置 firecrawl_api_key，无法走服务端抓取")
     doc = Firecrawl(api_key=settings.firecrawl_api_key).scrape(
         url,
         formats=["markdown"],
-        only_main_content=True,   # 与本地 trafilatura 对齐：只要正文，不要导航/页脚
+        only_main_content=True,
         timeout=settings.fetch_cloud_timeout_ms,
     )
     text = (getattr(doc, "markdown", None) or "").strip()

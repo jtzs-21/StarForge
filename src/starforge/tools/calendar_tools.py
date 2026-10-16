@@ -15,7 +15,6 @@ from starforge.tools.contract import tool_failure
 @tool
 def get_date_info() -> str:
     """获取今天的阳历与农历日期、星期、生肖、节气、值日星宿（二十八宿之一）。需要联网。"""
-    # 缓存键带日期：跨过零点自然失效，不会把昨天的农历喂给今天
     key = f"dayinfo:{date.today():%Y-%m-%d}"
     cached = cache_get(key)
     if cached is not None:

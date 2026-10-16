@@ -27,22 +27,9 @@ import httpx
 logger = logging.getLogger(__name__)
 
 API_URL = "https://api.typesafe.ai/v1/systemone"
-# **pin 版本号，不用 jev-latest 别名**：alias 会随新版本移动 —— 阈值是对着
-# 某个版本的 confidence 分布调的，别名一漂阈值就静默失效、评测也没法复现
-# （官方 models 页自己建议 pin：调过阈值的按版本 ID 钉住，升级时自己重测）。
-# 评测三轮时 alias 恰指向 1.13.0（响应 model 字段记录），pin 住行为一致。
 DEFAULT_MODEL = "jev-1.13.0"
-# p50 366ms / p95 1304ms（评测实测）。1.5s 上限：超时的代价只是白白回落
-# （丢直答收益、不产生错误），拖窗口的代价是主链路变慢 —— 宁可误超时。
-# 1.3s 的 p95 留 0.2s 抖动余量；即便极端情况下拖到 1.5s，实测安全门
-# （p50 3.53s，最短 2.06s）也仍在它之后完成，窗口不吃亏。
 DEFAULT_TIMEOUT = 1.5
 
-# 快路径三态（评审建议的灰度开关）：
-#   off    —— 窗口不发请求（等同没接 JEV，回落现状）
-#   shadow —— 照常分诊并判定，但**只记日志不顶替**（收集题库外真实问法的分布）
-#   on     —— 正常顶替（默认：本地单用户已全量验证，静默失效比风险更糟）
-#   非法值 —— 按 shadow：显式写了但拼错说明有意图，解析失败只许保守、不许增强
 MODE_ENV = "JEV_FASTPATH_MODE"
 
 _invalid_mode_warned = False
@@ -63,11 +50,7 @@ def fastpath_mode() -> str:
         logger.warning("[%s] 非法值 %r → 按 shadow 处理（不顶替）", MODE_ENV, mode)
     return "shadow"
 
-# 与 _SUPERVISOR_PROMPT 同语义（专家管什么、边界怎么分在 criteria 里），
-# 不额外加料 —— 加了就是在测提示词工程，不是测现网判据迁移。
 _ROUTE_INSTRUCTIONS = "把这句用户请求交给最合适的一位专家。判据与易混边界见各选项描述。"
-# 对齐 _SUPERVISOR_PROMPT 的拆分契约（评测 v2 指令：v1 只抄「同类只算一个」半句，
-# zero-shot 下模型把「先查X再讲Y」都当成同类，14 道复合漏判 9）。
 _COMPOUND_INSTRUCTIONS = (
     "这句用户请求需要拆成多个部分、分别交给不同专家吗？判据："
     "两件事如果属于**不同类处理方式**——查资料写报告、讲故事做科普、算今晚哪看、"
@@ -101,10 +84,10 @@ async def classify(
 ) -> JevHint | None:
     """问一次 JEV（route + is_compound）。**永不抛**：任何失败 → None（回落）。"""
     if fastpath_mode() == "off":
-        return None  # 显式关闭：连请求都不发（等同没接 JEV）
+        return None
     key = os.environ.get("TYPESAFE_API_KEY", "").strip()
     if not key or not request or not criteria:
-        return None  # 未配置/空入参是常态（没接 JEV 的部署），静默回落
+        return None
     payload = {
         "state": request,
         "model": model,
@@ -140,7 +123,7 @@ async def classify(
                 compound_p=compound_p,
                 model=str(body.get("model") or model),
             )
-    except Exception as exc:  # noqa: BLE001 —— 契约就是全吞：可选加速不许带崩主链
+    except Exception as exc:
         logger.warning("[jev] 分诊失败（回落总指挥）%s: %s",
                        type(exc).__name__, exc)
         return None

@@ -20,18 +20,14 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 
 logger = logging.getLogger("starforge")
 
-# 允许抓取的协议白名单（SSRF/危险协议防护）
 ALLOWED_PROTOCOLS = {"http", "https"}
-# 明确禁止的协议
 BLOCKED_PROTOCOLS = {"file", "ftp", "javascript", "data", "gopher", "dict"}
-# search_web 敏感词（空列表=关闭；加词如 "非法内容" 后命中即拦截）
 BLOCKED_KEYWORDS: list[str] = []
 
 
 def _is_internal_host(host: str) -> bool:
     """判断 host 是否指向内网/本机（SSRF 防护）。"""
     if not host:
-        # urlparse 对 "http://::1/admin" 会因冒号歧义把 hostname 解析成空 → 此路必拦
         return True
     if host in ("localhost", "0.0.0.0", "::1"):
         return True
@@ -40,7 +36,6 @@ def _is_internal_host(host: str) -> bool:
         return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
     except ValueError:
         pass
-    # 无端口裸 host（urlparse 已剥端口）；补 "::1" 这类带方括号解析出的地址判定
     bare = host.split(":")[0]
     if bare:
         try:
@@ -49,7 +44,6 @@ def _is_internal_host(host: str) -> bool:
                 return True
         except ValueError:
             pass
-    # .internal/.local/.lan 后缀 + 常见云元数据/容器内部域名
     return host.endswith((".local", ".internal", ".lan")) or host in (
         "host.docker.internal",
         "metadata.google.internal",
@@ -69,8 +63,6 @@ def _check_url(url: str) -> str | None:
     if parsed.scheme not in ALLOWED_PROTOCOLS:
         return f"协议 {parsed.scheme}:// 不在白名单（仅允许 http/https）"
     host = parsed.hostname or ""
-    # SSRF 双重防线：内网/本机/IP/云元数据域名必拦；主机名含 "internal/localhost/metadata"
-    # 等内网字样（如 internal.host）也拦——即使不在 .internal 结尾。
     if _is_internal_host(host) or any(k in host.lower() for k in (
             "internal", "localhost", "metadata.google", "host.docker")):
         return f"URL 指向内网地址 {host}（SSRF 防护拦截）"

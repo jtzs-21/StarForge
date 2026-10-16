@@ -20,13 +20,8 @@ from langchain.agents.middleware import AgentMiddleware, AgentState, after_model
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
 logger = logging.getLogger("starforge")
-# 不冒泡到 root：否则同一条日志会被自己 handler 打一遍、又被 eval 里 logging.basicConfig
-# 配的 root handler 冒泡再打一遍（终端两遍、格式还不一样）。关传播后只走自身 handler。
 logger.propagate = False
 
-# 测评录制侧信道：默认 None（不录制，生产零开销）。测评时设为一个 list，
-# tool_monitor 每次调用工具时追加 (tool_name, args, elapsed)。
-# 只影响"多记一条到 list"，不改变工具执行/返回，可用完即置回 None 恢复原状。
 _trajectory_recorder: list | None = None
 
 
@@ -72,15 +67,13 @@ def state_ids(state) -> tuple[str, str]:
         str(getattr(state, "thread_id", "") or "")
 
 
-if not logger.handlers:  # 只配置一次，避免重复 handler
+if not logger.handlers:
     logger.setLevel(logging.INFO)
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")  #年月日时分秒
-    console = logging.StreamHandler()  # 控制台（启动服务的终端）
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    console = logging.StreamHandler()
     console.setFormatter(fmt)
     logger.addHandler(console)
-    try:  # 日志文件（项目根/data/logs/starforge.log），便于回溯。
-        # 轮转：单文件到 5MB 自动滚动为 .1/.2/...（保留 5 份），防无限增长。
-        # 本文件在 src/starforge/middleware/，故上溯四级到项目根。
+    try:
         log_dir = Path(__file__).resolve().parents[3] / "data" / "logs"
         os.makedirs(log_dir, exist_ok=True)
         fh = logging.handlers.RotatingFileHandler(
@@ -123,8 +116,6 @@ class _ToolMonitor(AgentMiddleware):
     （`set_trajectory_recorder`）。
     """
 
-    # 进度事件里带的正文上限。只为了给 `_tool_summary` 数搜索结果条数、判失败与否，
-    # 不需要全文（搜索结果动辄几 KB，整段塞进事件是白花带宽）。
     _CONTENT_LIMIT = 2000
 
     def _start(self, request: ToolCallRequest) -> None:
@@ -139,11 +130,6 @@ class _ToolMonitor(AgentMiddleware):
         if _trajectory_recorder is not None:
             _trajectory_recorder.append(
                 (tool_name, dict(request.tool_call.get("args", {})), round(elapsed, 3)))
-        # 进度帧只交**原始素材**（工具名 + 结果正文），不判成败、不算摘要：
-        # `ok` 是 `tools.contract.is_failure` 的职责，摘要（"找到 N 条资料"）也由流式层
-        # 从正文里算 —— 判据与展示都只该有一处，放这里会变成两份实现。
-        # 耗时同理不由这里给：流式层报的是"这一批从派发到最后一个返回"的墙钟时间，
-        # 而不是单次调用时长（并行的一批各算各的会被加总误报）。
         emit_progress({"progress": "tool_result", "name": tool_name,
                        "content": str(content)[:self._CONTENT_LIMIT]})
 
@@ -254,7 +240,6 @@ def make_model_log(route: str):
             try:
                 return handler(request)
             finally:
-                # finally：异常返回的调用也计时（失败耗时同样是归因数据）
                 rid, tid = state_ids(request.state)
                 logger.info("%s llm %s %.2fs",
                             timing_prefix(rid, tid), route, time.monotonic() - t0)

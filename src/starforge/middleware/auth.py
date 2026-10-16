@@ -14,13 +14,11 @@ from starforge.config import settings
 
 logger = logging.getLogger("starforge")
 
-# 开放路径：/health 健康检查；/ 是前端页面入口（token 靠它注入，页面本身无敏感数据，数据都在 /api/*）。
 _OPEN_PATHS = {"/health", "/"}
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
-        # 未配置 token = 鉴权关闭，直接放行（不打断本地开发）
         if not settings.api_token or request.url.path in _OPEN_PATHS:
             return await call_next(request)
         auth = request.headers.get("Authorization", "")

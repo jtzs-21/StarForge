@@ -35,10 +35,7 @@ def is_failure(content: str) -> bool:
     return (content or "").lstrip().startswith(FAILURE_PREFIX)
 
 
-# ---------- 外部不可信内容的标记（OWASP LLM01 #6：分离并标记） ----------
 
-# 标签名带 "untrusted"，对模型本身就是第一层信号。
-# 与 UNTRUSTED_NOTE 同居本模块：改名/改结构两处必须同步。
 _UNTRUSTED_TAG = "untrusted_data"
 
 

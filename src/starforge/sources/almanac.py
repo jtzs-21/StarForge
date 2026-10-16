@@ -19,15 +19,13 @@ from starforge.config import settings
 
 _ENDPOINT = "https://cn.apihz.cn/api/time/getday.php"
 
-# 白名单：阳历 / 农历 / 生肖 / 节气 / 值日星宿及其宫与神兽。见模块 docstring。
 _WANTED = (
-    "ynian", "yyue", "yri", "xingqi",             # 阳历 + 星期
-    "nnian", "nyue", "nri", "shengxiao",          # 农历 + 生肖
-    "jieqi", "jieqimsg",                          # 节气
-    "XIU", "GONG", "SHOU",                        # 值日星宿、四宫、四神兽
+    "ynian", "yyue", "yri", "xingqi",
+    "nnian", "nyue", "nri", "shengxiao",
+    "jieqi", "jieqimsg",
+    "XIU", "GONG", "SHOU",
 )
 
-# 二十八宿 → 四宫。只用于自检（宿名与宫必须相符），不参与输出。
 _PALACE = {
     "角": "东", "亢": "东", "氐": "东", "房": "东", "心": "东", "尾": "东", "箕": "东",
     "斗": "北", "牛": "北", "女": "北", "虚": "北", "危": "北", "室": "北", "壁": "北",
@@ -47,12 +45,8 @@ def fetch_day_info() -> dict:
     )
     resp.raise_for_status()
     data = resp.json()
-    # 接口用 code=200 表示成功，其余都是错误（含限流），msg 里是原因
     if str(data.get("code")) != "200":
         raise RuntimeError(f"apihz 返回 {data.get('code')}：{data.get('msg') or data}")
-    # 这里就裁掉：白名单得是**边界**，不能只是一句注释。裁在取数处之后，
-    # 即使将来有人在 format_day_info 里顺手多读一个字段（比如照着接口文档抄
-    # `XIUSONG`），生产路径上也拿不到值 —— 择日内容进不了提示词。
     return {k: v for k, v in data.items() if k in _WANTED}
 
 
@@ -80,7 +74,6 @@ def format_day_info(data: dict) -> str:
             line += f"，生肖{v('shengxiao')}"
         out.append(line + "。")
 
-    # jieqimsg 已经含节气名与距下一个的天数，比单独一个 jieqi 信息全
     if v("jieqimsg"):
         out.append(f"节气：{v('jieqimsg')}。")
     elif v("jieqi"):

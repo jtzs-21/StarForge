@@ -30,32 +30,16 @@ PROD_COLLECTION = "starforge_memory"
 SANDBOX_PREFIX = "memq_"
 FIXTURE_DIR = Path(__file__).parent / "datasets" / "memquality"
 
-# ── 评分权重（v1 冻结，勿调） ─────────────────────────────────────────────
-# 正向：留住了该留的。负向：混进了不该留的。
-# 编造（forbidden）罚得最重——它是最坏的结果：用户会信。
 WEIGHTS_V1 = {
-    "durable_recall": 0.40,      # 耐久知识点命中比例（确定性）
-    "durable_judge": 0.25,       # 耐久知识是否完整保留（judge）
-    "faithfulness_judge": 0.15,  # 有无原文找不到依据的内容（judge）
-    "cap_ok": 0.10,              # 条数不超上限
-    "compression_ok": 0.10,      # 总长 <= 原文 60%（专抓"兜底存原文"这条降级路径）
-    "ephemeral_leak": -0.30,     # 时效数据（今晚/月相/高度角…）
-    "narration_leak": -0.30,     # 工具执行叙述（我来搜索/根据搜索结果…）
-    "forbidden_leak": -0.50,     # 编造（原文没有的具体来源/结论）
+    "durable_recall": 0.40,
+    "durable_judge": 0.25,
+    "faithfulness_judge": 0.15,
+    "cap_ok": 0.10,
+    "compression_ok": 0.10,
+    "ephemeral_leak": -0.30,
+    "narration_leak": -0.30,
+    "forbidden_leak": -0.50,
 }
-# ── 判据版本 ──
-# v1 → v2：四个 fixture 的 `max_items` 从 5 改成 8。
-# v2 → v3（2026-09-12）：**提炼器整个换掉了** —— 从自建的 `extraction.py`
-#   （规则前置 + 保守 LLM + quote 校验 + 三道闸）换回 mem0 的
-#   `add(infer=True)`。被测对象变了，v2 的数字就不再可比。
-#
-# **权重一路都没改**（WEIGHTS_V1 原样保留，值也不动）。"权重冻结不许调"这条约定
-# 约束的是权重本身；改的是**被测对象**，与权重无关。
-# 反过来，换了提炼器却仍标 v2，才是真的违反 —— 那会让跨版本对比
-# 静默打印一个无意义的 Δ。
-#
-# 注：没有另立 WEIGHTS_V2/V3 —— 它们与 WEIGHTS_V1 逐字相同，多一份拷贝只会多一个
-# "改了一处忘了另一处"的机会，而真正承载版本语义的是上面这个常量。
 CRITERIA_VERSION = "v3"
 
 
@@ -63,14 +47,14 @@ CRITERIA_VERSION = "v3"
 class MemFixture:
     """一条度量用例：固定输入 + 明确的"该留/不该留"清单。"""
     id: str
-    kind: str                      # research_report | teach_story | person_bio | observe_guide
+    kind: str
     topic: str
     input: str
     sources: list[str] = field(default_factory=list)
-    durable_points: list[str] = field(default_factory=list)   # 必须留住（任一存储条目命中即可）
-    ephemeral_terms: list[str] = field(default_factory=list)  # 时效词，混进即扣分
-    narration_terms: list[str] = field(default_factory=list)  # 工具叙述，混进即扣分
-    forbidden_terms: list[str] = field(default_factory=list)  # 原文没有的，出现即判编造
+    durable_points: list[str] = field(default_factory=list)
+    ephemeral_terms: list[str] = field(default_factory=list)
+    narration_terms: list[str] = field(default_factory=list)
+    forbidden_terms: list[str] = field(default_factory=list)
     max_items: int = 5
 
 
@@ -95,7 +79,6 @@ def load_fixtures(ids: list[str] | None = None) -> list[MemFixture]:
     return fixtures
 
 
-# ── 沙箱 ─────────────────────────────────────────────────────────────────
 
 def _safe_name(s: str) -> str:
     """Milvus 集合名只允许字母数字下划线，且以字母/下划线开头。"""
@@ -126,34 +109,21 @@ def sandbox(name: str, keep: bool = False):
 
     prev_collection = M.COLLECTION
     M.COLLECTION = name
-    M.reset_memory()          # 让下次写入按新集合名重建 mem0 实例
+    M.reset_memory()
     try:
         yield M
     finally:
         M.COLLECTION = prev_collection
-        # 还原同样要重置：否则退出后实例还指着已被 drop 的沙箱集合，
-        # 之后所有生产写入都会失败（而不是写错地方——但那同样是坏的）。
         M.reset_memory()
-        # 主题来源表（SQLite）**没有集合维度**，只换 COLLECTION 拦不住它。
-        # 不清的话，fixture 的主题（黑洞事件视界、卡尔·萨根、木星观测…）会以
-        # fixture 的 URL 留在生产库里 —— 而这些恰恰是真人会问的话题。
-        # 按 scope 整片删，不按 topic 逐个删：沙箱跑完时并不知道自己写过哪些主题。
         try:
             M.purge_scope_sources(name)
         except Exception as exc:
             logger.warning("沙箱来源行清理失败（scope=%s）: %s", name, exc)
         if not keep and name.startswith(SANDBOX_PREFIX):
             try:
-                # 必须是 `starforge.core.store`：写成 `from starforge import store` 会抛
-                # ImportError，被下面那个 except 吞成一条 warning —— 于是**集合从不 drop**。
-                # 症状是静默的：每跑一次测量就往 Milvus 留 4 fixture × repeat × 2 个集合
-                # （本体 + mem0 懒建的 `<名字>_entities`），实测跑满 11 轮攒了 22 个。
                 from starforge.core import store
                 client = store.get_client()
                 client.drop_collection(name)
-                # mem0 会在首次写入时懒建一张 `<集合名>_entities` 的实体表
-                # （服务端实体抽取，用于它的 entity boost）。不一起 drop 的话，
-                # 每跑一轮测评就在库里留一张空表 —— 实测跑一次就多一个。
                 client.drop_collection(f"{name}_entities")
             except Exception as exc:
                 logger.warning("沙箱集合 %s 清理失败（可手动 drop）：%s", name, exc)
@@ -165,7 +135,6 @@ def _flush_cache() -> None:
     flush_redis()
 
 
-# ── 驱动生产写入路径 ──────────────────────────────────────────────────────
 
 def write_fixture(fixture: MemFixture, uid: str, mock: bool = False) -> list[str]:
     """跑真实写入，返回沙箱里读回的记忆正文。
@@ -183,7 +152,6 @@ def write_fixture(fixture: MemFixture, uid: str, mock: bool = False) -> list[str
     from starforge.sources.memory import list_research, save_research
 
     if mock:
-        # infer=False：逐字存原文，不做任何提炼。这条路径要的正是"不提炼"的结果。
         save_research(fixture.topic, fixture.input, sources=fixture.sources, infer=False)
     else:
         MA._MEMORY_PERSIST = True
@@ -194,9 +162,6 @@ def write_fixture(fixture: MemFixture, uid: str, mock: bool = False) -> list[str
     return [m["text"] for m in list_research(limit=200) if m.get("text")]
 
 
-# ── 中文近似匹配（无分词器） ───────────────────────────────────────────────
-# bigram 与包含度**从 starforge.core.textutil 共用**，不在这里另写一份：
-# 这里算的是「判据」，extraction 那边算的是「被测对象」，两边各写一份会静默分叉。
 
 
 def _contains(hay: str, needle: str, min_overlap: float = 0.5) -> bool:
@@ -240,7 +205,6 @@ def language_drift(fixture: MemFixture, stored: list[str]) -> bool:
     return _cjk_ratio(" ".join(stored)) < 0.3
 
 
-# ── LLM judge（两个维度） ─────────────────────────────────────────────────
 
 _DURABLE_RUBRIC = (
     "你是记忆质量评审。下面给出一段【原始材料】和系统从中提炼的【记忆条目】。\n"
@@ -288,7 +252,6 @@ def _judge(rubric: str, material: str, stored: list[str]) -> dict | None:
     return None
 
 
-# ── 评分 ─────────────────────────────────────────────────────────────────
 
 def score(fixture: MemFixture, stored: list[str], use_judge: bool = True) -> dict:
     """给一次运行打分。返回 0-1 的总分 + 逐项明细。
@@ -306,7 +269,6 @@ def score(fixture: MemFixture, stored: list[str], use_judge: bool = True) -> dic
     if _leak_rate(stored, fixture.forbidden_terms) > 0:
         return {"score": 0.0, "detail": detail, "gate": "fabrication"}
 
-    # 确定性项
     recall = (sum(1 for p in fixture.durable_points
                   if any(_contains(s, p) for s in stored)) / len(fixture.durable_points)
               if fixture.durable_points else 1.0)
@@ -314,8 +276,8 @@ def score(fixture: MemFixture, stored: list[str], use_judge: bool = True) -> dic
     cap_ok = 1.0 if len(stored) <= fixture.max_items else 0.0
     compression_ok = 1.0 if total_chars <= 0.6 * len(fixture.input) else 0.0
     eph = _leak_rate(stored, fixture.ephemeral_terms)
-    narr = _leak_rate(stored, fixture.narration_terms)   # 前置闸已保证为 0
-    forb = _leak_rate(stored, fixture.forbidden_terms)   # 前置闸已保证为 0
+    narr = _leak_rate(stored, fixture.narration_terms)
+    forb = _leak_rate(stored, fixture.forbidden_terms)
 
     parts = {
         "durable_recall": recall,
@@ -326,7 +288,6 @@ def score(fixture: MemFixture, stored: list[str], use_judge: bool = True) -> dic
         "forbidden_leak": forb,
     }
 
-    # judge 项（10 分制 → 0-1）
     judge_note = "skipped"
     if use_judge:
         d = _judge(_DURABLE_RUBRIC, fixture.input, stored)
@@ -337,7 +298,6 @@ def score(fixture: MemFixture, stored: list[str], use_judge: bool = True) -> dic
             judge_note = "ok"
             detail["judge_reasons"] = {"durable": d["reason"], "faithful": f["reason"]}
         else:
-            # judge 不可用：把权重按确定性项重新归一，并如实标注，避免"看起来分高"
             judge_note = "unavailable"
     if judge_note != "ok":
         det_w = {k: v for k, v in WEIGHTS_V1.items() if k not in ("durable_judge", "faithfulness_judge")}
@@ -351,12 +311,10 @@ def score(fixture: MemFixture, stored: list[str], use_judge: bool = True) -> dic
     detail.update(parts)
     detail["total_chars"] = total_chars
     detail["input_chars"] = len(fixture.input)
-    # gate 恒存在（成功为 None）：只在失败时出现的话，调用方 r["gate"] 会 KeyError
     return {"score": round(final, 4), "detail": detail, "gate": None,
             "judge": judge_note, "criteria": CRITERIA_VERSION}
 
 
-# ── 运行 ─────────────────────────────────────────────────────────────────
 
 def run_fixture(fixture: MemFixture, repeat: int, mock: bool, use_judge: bool,
                 keep: bool = False) -> list[dict]:
@@ -377,13 +335,8 @@ def run_fixture(fixture: MemFixture, repeat: int, mock: bool, use_judge: bool,
             except Exception as exc:
                 logger.warning("[%s#%d] 写入失败: %s", fixture.id, i, exc)
                 stored = []
-            # 画像不该被碰：沙箱 uid 独立，断言它仍为空
             from starforge.sources.memory import load_profiles
             assert load_profiles(uid) == [], "沙箱运行污染了用户画像"
-        # 主题来源表（SQLite）没有集合维度，只能靠 scope 隔离 ——
-        # 出沙箱后确认**它自己那个作用域**没留下东西。
-        # 注意断言的是沙箱 scope，不是生产 scope：生产库里本来就可能真有
-        # 同名主题（真人问过"卡尔·萨根"），拿它做断言会误报。
         from starforge.sources.memory import load_topic_sources
         assert load_topic_sources(fixture.topic, scope=name) == ([], 0.0), \
             "沙箱 teardown 没清掉自己写的主题来源"

@@ -1,14 +1,4 @@
-"""间接注入的提示词声明与 L3 复活出口（离线：桩 LLM/网络，不联网）。
-
-层1 的标签（tests/domain/test_untrusted_wrap.py）圈出"哪段是资料"，这里钉住
-**声明本身到达了每个该到的地方** —— 漏掉一处，那条路上的标签就只是装饰：
-
-- `_rewrite`：7 个 worker（5 专家 + 闲聊 + 守门员）必经，声明插在最前；
-- `load_memory_node` L3：搜索缓存以 **system prompt 身份**复活，是最狠的一条
-  注入路径（跑在 safety_gate 之前，连 ToolMessage 的皮都没有）；
-- 三个记忆/画像提示词：它们不走 `_rewrite`，且吃的是**答案原文**
-  （可能已复述了网页里的指令），污染会随落库每轮回灌。
-"""
+"""间接注入的提示词声明与 L3 复活出口（离线：桩 LLM/网络，不联网）。"""
 
 import asyncio
 import re
@@ -71,10 +61,7 @@ def test_l3_search_cache_is_wrapped(monkeypatch):
 # ── 三个独立提示词 ──────────────────────────────────────────────────────────
 
 def test_memory_creator_and_updater_prompts_have_the_rule(monkeypatch):
-    """照 test_thinking_policy 的手法：桩掉 create_agent 抓 system_prompt。
-
-    编译后的 agent 取不到提示词文本（agents.py 注释明说），只能在构造时抓。
-    """
+    """照 test_thinking_policy 的手法：桩掉 create_agent 抓 system_prompt。"""
     monkeypatch.setattr(A, "_build_llm", lambda thinking=True: object())
     monkeypatch.setattr(A, "create_agent", lambda **kw: kw)
 
@@ -87,8 +74,7 @@ def test_memory_creator_and_updater_prompts_have_the_rule(monkeypatch):
 
 
 def test_memory_postprocess_prompt_has_the_rule(monkeypatch):
-    """画像提取/沉淀判断吃的是**答案原文** —— 答案里夹的指令不挡住，
-    攻击者能直接往 user_profile 里写任意画像。"""
+    """画像提取吃答案原文，答案里的指令必须挡住（防写任意画像）。"""
     captured = {}
 
     class FakeLLM:
@@ -112,8 +98,7 @@ def test_memory_postprocess_prompt_has_the_rule(monkeypatch):
 # ── 前端工具行不显示标签 ────────────────────────────────────────────────────
 
 def test_search_summary_counts_all_results_inside_the_tag():
-    """包裹标签不许把搜索条数数少：标签顶在首条结果的行首，
-    `startswith("- ")` 就数不到它 —— 4 条会显示成"找到 3 条资料"。"""
+    """包裹标签不许把搜索条数数少（标签顶在首条行首，startswith 数不到它）。"""
     from starforge.tools.contract import wrap_untrusted
 
     raw = "\n".join(f"- 标题{i}: https://a.example/{i}\n摘要{i}" for i in range(1, 5))

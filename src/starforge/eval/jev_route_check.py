@@ -1,24 +1,4 @@
-"""JEV zero-shot 路由评测：现网 7 类判据直接喂 TypeSafe API，量迁移准确率与延迟。
-
-为什么要这把尺子：supervisor 首次路由 p50 3.55s 是首字前的关键路径第二大块
-（`docs/changes/2026-10-05-基线口径修正与第二版配对基线.md` §四），而 JEV 的
-System 1 choice 正是「定型选项 + 校准概率」的定型决策 —— 官方文档就有
-patterns/intent-routing 配方（choice 分类 + 低 confidence 回落）。能否替换用
-三个数说话：
-
-1. **准确率**：中文判据零样本迁移（官方明说 CJK 弱于英文，不测只能靠信仰）；
-2. **延迟**：单发 p50/p95，对照 supervisor 的 3.55s；
-3. **confidence 分布**：决定「低置信回落 supervisor」的阈值放哪。
-
-criteria 用 `_TEAM_EXPERTS` **原文**（key 从 worker 名换成路由标签）—— 测的是
-「现网判据直接迁移」，不是「JEV 被调教后能多好」。复合题（expected_routes，
-14 道）不进 choice，本轮只测单意图（expected_route，43 道）。
-
-用法（.env 需有 `TYPESAFE_API_KEY`；key 从 https://console.typesafe.ai/keys 取）：
-
-    uv run python -m starforge.eval.jev_route_check            # 全部单意图题
-    uv run python -m starforge.eval.jev_route_check --limit 5  # 冒烟
-"""
+"""JEV zero-shot 路由评测：现网 7 类判据直接喂 TypeSafe API，量迁移准确率与延迟。"""
 
 import argparse
 import json
@@ -80,23 +60,18 @@ def build_compound_payload(text: str, model: str) -> dict:
 
 
 def compound_label(noul: float) -> str:
-    """noul 概率 → 标签；0.5 边界归 single（与现网 declared_parts 默认 1 同向：
-    拿不准就当单部分走原路，少拆的代价是多部分被当单部分答，方向上更安全）。"""
+    """noul 概率 → 标签；0.5 边界归 single（拿不准当单部分走原路）。"""
     return "multi" if noul > 0.5 else "single"
 
 
 def margin_of(probabilities: dict[str, float]) -> float:
-    """top1 − top2：模型自己有多纠结。评测里错题 margin 低至 0.04（0.52/0.48
-    几乎平分），比 confidence 更直接地暴露内部矛盾（评审第 1 条建议的信号）。"""
+    """top1 − top2：模型自己有多纠结。"""
     vals = sorted((probabilities or {}).values(), reverse=True)
     return (vals[0] - vals[1]) if len(vals) >= 2 else 0.0
 
 
 def scan_route_thresholds(rows: list[dict]) -> list[dict]:
-    """覆盖率—准确率曲线：直答 = conf ≥ θ，只在直答区算准确率（纯函数）。
-
-    「错误进入快路径数」是评审点名的指标 —— 生产上宁可降覆盖率也要它≈0。
-    """
+    """覆盖率—准确率曲线：直答 = conf ≥ θ，只在直答区算准确率（纯函数）。"""
     done = [r for r in rows if not r.get("failed")]
     out = []
     for theta in (0.55, 0.70, 0.85, 0.95):
@@ -109,11 +84,7 @@ def scan_route_thresholds(rows: list[dict]) -> list[dict]:
 
 
 def scan_compound_thresholds(rows: list[dict]) -> list[dict]:
-    """复合灰区扫描：单意图证据 = noul ≤ θ 才可能直答（纯函数）。
-
-    - **漏判残留**：复合题里 noul ≤ θ 的（会被误当单意图）—— 这是要压到 0 的风险；
-    - **单意图被拦**：单意图题里 noul > θ 的 —— 只是丢直答机会，无害。
-    """
+    """复合灰区扫描：单意图证据 = noul ≤ θ 才可能直答（纯函数）。"""
     done = [r for r in rows if not r.get("failed")]
     multi = [r for r in done if r["expected"] == "multi"]
     single = [r for r in done if r["expected"] == "single"]
@@ -128,11 +99,7 @@ def scan_compound_thresholds(rows: list[dict]) -> list[dict]:
 
 
 def summarize(rows: list[dict]) -> dict:
-    """逐题行 → 汇总统计（纯函数，供离线测试）。
-
-    `failed`（请求本身失败）与 `wrong`（判错）分开计：前者是可达性问题，后者才是
-    准确率问题，混在一起会让「网络挂了」看起来像「模型不行」。
-    """
+    """逐题行 → 汇总统计（纯函数，供离线测试）。"""
     done = [r for r in rows if not r.get("failed")]
     ok = [r for r in done if r["ok"]]
     confusion: dict[tuple[str, str], int] = {}

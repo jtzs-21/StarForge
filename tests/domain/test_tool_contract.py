@@ -1,9 +1,4 @@
-"""工具失败契约（离线：桩掉 provider / 网络层，不联网、不调 LLM）。
-
-失败若不显式标记，调用方就分不清"工具跑过"和"工具拿到了东西"，用户看到的是一个
-没有来源的回答，看不出是搜索挂了。所以这里不只测 `is_failure` 这个纯函数，更要测
-**每个工具在失败时真的返回了这个哨兵**——否则契约只是纸面上的。
-"""
+"""工具失败契约（离线：桩掉 provider / 网络层，不联网、不调 LLM）。"""
 
 import pytest
 from starforge.tools.contract import FAILURE_PREFIX, is_failure, tool_failure
@@ -51,13 +46,7 @@ def test_search_web_returns_sentinel_on_failure(monkeypatch):
     assert is_failure(out), f"搜索失败未返回哨兵: {out!r}"
 
 def test_fetch_web_page_returns_sentinel_on_failure(monkeypatch):
-    """**两层都失败**才返回哨兵 —— 本地与服务端都要打断。
-
-    只 stub 本地那层的话，`fetch_web_page` 会接着去调**真实的** Firecrawl：
-    测试变成依赖网络，而且在有额度、能抓到 example.com 的环境里会**直接失败**
-    （那时返回的是正文，不是哨兵）。抓取是两层的（见 web_tools.fetch_web_page），
-    测它就得把两层一起按住。
-    """
+    """**两层都失败**才返回哨兵 —— 本地与服务端都要打断。"""
     import starforge.tools.web_tools as W
 
     def boom(*a, **kw):
@@ -69,12 +58,7 @@ def test_fetch_web_page_returns_sentinel_on_failure(monkeypatch):
     assert is_failure(out), f"抓取失败未返回哨兵: {out!r}"
 
 def test_fetch_reports_the_local_error_not_our_billing_problem(monkeypatch):
-    """两层都失败时，报给模型的是**本地**那个错误。
-
-    曾经报的是服务端的 `Payment Required: Insufficient credits` —— 那是在告诉模型
-    **我们没付钱**。它对模型毫无信息量（页面到底存不存在？不知道），反而会怂恿它换个
-    URL 再试，实测把递归预算吃光。真实的 403/404/超时才能让它决定换 URL 还是放弃。
-    """
+    """两层都失败时，报给模型的是**本地**那个错误。"""
     import starforge.tools.web_tools as W
 
     monkeypatch.setattr(W, "fetch_text", lambda url: (_ for _ in ()).throw(
@@ -91,11 +75,7 @@ def test_fetch_reports_the_local_error_not_our_billing_problem(monkeypatch):
 
 
 def test_cloud_fetch_is_skipped_after_a_quota_error(monkeypatch):
-    """服务端额度用尽 → **整条跳过**，后续 URL 不再白撞。
-
-    不熔断的代价是每个本地抓不到的 URL 都要多等 3~5 秒才拿到那个付款错误 ——
-    而且它按**主机**记不了：额度是账号级的，每个新站点都会重新撞一次 402。
-    """
+    """服务端额度用尽 → **整条跳过**，后续 URL 不再白撞。"""
     import starforge.tools.web_tools as W
 
     calls: list[str] = []
@@ -156,8 +136,7 @@ def test_observe_sky_returns_sentinel_on_failure(monkeypatch):
 
 @pytest.mark.parametrize("name", ["nasa_apod", "nasa_neo"])
 def test_nasa_tools_return_sentinel_on_failure(monkeypatch, name):
-    """异常若冒到 LangChain，会被转成框架自己版本的错误文本（格式随版本变），
-    `is_failure` 认不出来 —— 所以每个工具都得自己兜住并返回哨兵。"""
+    """工具必须自己兜住异常并返回哨兵（冒到 LangChain 的错误文本 is_failure 认不出）。"""
     import starforge.tools.nasa_tools as N
 
     def boom(*a, **kw):

@@ -1,9 +1,4 @@
-"""API 鉴权 — 可选 Bearer Token 校验（Starlette HTTP 中间件）。
-
-- settings.api_token 为空：不启用（本地裸跑，维持原行为）。
-- settings.api_token 非空：除 /health 外的所有请求需带 `Authorization: Bearer <token>`，
-  否则 401。公网/多端暴露时用，防陌生请求烧你的模型/搜索配额。
-"""
+"""API 鉴权 — 可选 Bearer Token 校验（Starlette HTTP 中间件）。"""
 import logging
 
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint

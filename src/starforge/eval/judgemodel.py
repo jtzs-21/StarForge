@@ -1,19 +1,4 @@
-"""LLM-as-judge：用独立 judge 模型（GLM）对 agent 回答打分。
-
-用独立于被测 agent 的模型（GLM），避免 DeepSeek 自测偏好。按结构化 rubric
-分维度打分（不用单一 0-100），输出每维分数 + 理由。
-
-维度（对"检索记忆→回答"型系统最有判别力）：
-- faithfulness  忠实度：回答是否被提供上下文支撑，还是无依据编造
-- relevancy     相关性：是否答了所问，还是跑题
-- groundedness  来源合规：是否虚构了不存在的来源（StarForge 特别强调这点）
-
-GLM-5.3 是"始终思考"的推理模型：会把大量 token 花在隐藏推理上，JSON 常落在
-reasoning_content 而 content 为空，且低 max_tokens 会稳定截断 JSON。因此：
-1. 给足 max_tokens（4096）
-2. finish_reason=length 判定截断 → 重试一次
-3. 从 content / reasoning_content 里反向提取最后一个合法 JSON
-"""
+"""LLM-as-judge：用独立 judge 模型（GLM）对 agent 回答打分。"""
 
 import logging
 
@@ -44,11 +29,7 @@ _RUBRIC = """你是严格的回答质量评审。针对【用户问题】和【a
 
 def _call_judge(question: str, answer: str, system_prompt: str = _RUBRIC,
                 max_tokens: int = JUDGE_MAX_TOKENS) -> tuple[str, str, str]:
-    """发起一次 judge 调用，返回 (content, reasoning_content, finish_reason)。
-
-    finish_reason=length 说明 max_tokens 被 GLM 思考烧完、最终 JSON 未生成（长回答尤甚，
-    实测 >3000 字时 4096 必截断，个别'讲故事'题甚至 8192 也不够）——调用方据此加大 token 重试。
-    """
+    """发起一次 judge 调用，返回 (content, reasoning_content, finish_reason)。"""
     from openai import OpenAI
     client = OpenAI(api_key=settings.judge_api_key, base_url=settings.judge_base_url)
     resp = client.chat.completions.create(

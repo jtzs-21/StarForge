@@ -1,14 +1,4 @@
-"""测评数据集：EvalCase 定义 + 从 YAML 加载 14 道测试题 + 种子记忆。
-
-预期轨迹用「集合语义」而非精确顺序（LLM 搜索次数不定、review 重试会重复搜索、
-fetch_web_page 可选）。用 required / required_any / allowed 三个断言解耦
-「必须出现哪些」与「不得多出哪些」。
-
-题目配置在 datasets/*.yaml（按路由拆 6 个文件），本文件负责：
-- EvalCase 定义
-- 读 YAML → EvalCase（load_yaml_cases）
-- 运行时条件（stage 排序、SEEDS、seed 回验逻辑）留在 Python，不进 YAML
-"""
+"""测评数据集：EvalCase 定义 + 从 YAML 加载 14 道测试题 + 种子记忆。"""
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,15 +81,7 @@ ROUTE_LABELS = frozenset({"research", "teach", "person", "observe", "data", "cha
 
 
 def _validate_case(case: EvalCase) -> None:
-    """解析期硬校验：路由断言不能两个都空、也不能两个都写。
-
-    - **都空** = 这题的路由检查被静默关掉，而报告照样显示 PASS。这个项目最怕的就是
-      "看不出来的失效"（judge.REFUSE_SIGNALS 那段注释骂的是同一类问题）。
-    - **都写** = 得回答"哪个生效"，而任何一种"让另一个静默失效"的方案都不可接受。
-      互斥就没有歧义，也不需要 `route_mode` 这种要人记住的开关。
-
-    放在解析期（而不是跑完 43 题才暴露）：数据集是 import 时就加载的，写错立刻炸。
-    """
+    """解析期硬校验：路由断言不能两个都空、也不能两个都写。"""
     if not case.expected_route and not case.expected_routes:
         raise ValueError(
             f"测评题 {case.id} 既没写 expected_route 也没写 expected_routes —— "

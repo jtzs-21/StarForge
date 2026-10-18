@@ -1,10 +1,4 @@
-"""观星观测计划 — Skyfield 算天体坐标 + Open-Meteo Astronomy API 算日落/时区。
-
-天体高度角/方位角：Skyfield 本地计算（离线可用，星历随 skyfield-data 包分发）。
-日落/当地时间：Open-Meteo Astronomy API（免费无 key，timezone=auto 直接给当地时间）。
-月相/月照：Skyfield almanac.moon_phase。
-地理编码：预置城市离线可用；其他城市调 Nominatim（成功结果缓存，失败友好降级）。
-"""
+"""观星观测计划 — Skyfield 算天体坐标 + Open-Meteo Astronomy API 算日落/时区。"""
 
 import logging
 from datetime import timedelta, datetime, timezone as dt_timezone
@@ -76,11 +70,7 @@ def _moon_phase_text(fraction: float) -> str:
 
 
 def _visible_run(rows: list[tuple[int, float, float]], start: int) -> tuple[int, int]:
-    """从 start 起连续可见（高度角 > 0）到第几个采样点。返回 (start, end)。
-
-    抽成纯函数是为了能测：原先的"可见时长"直接在 plan_observation 里算，
-    依赖 datetime.now()，没法对一个具体的夜晚做断言。
-    """
+    """从 start 起连续可见（高度角 > 0）到第几个采样点。返回 (start, end)。"""
     end = start
     while end + 1 < len(rows) and rows[end + 1][1] > 0:
         end += 1
@@ -147,10 +137,7 @@ def _resolve_location(location: str | tuple) -> tuple[float, float]:
 
 
 def _fetch_sunset(lat: float, lon: float) -> tuple[datetime | None, int]:
-    """Open-Meteo Astronomy API 查日落：返回 (日落 UTC 时间, 时区偏移秒)。
-
-    失败返回 (None, 0)——跳过日落约束，不影响主体功能。
-    """
+    """Open-Meteo Astronomy API 查日落：返回 (日落 UTC 时间, 时区偏移秒)。"""
     try:
         resp = httpx.get(
             "https://api.open-meteo.com/v1/forecast",
@@ -172,10 +159,7 @@ def _fetch_sunset(lat: float, lon: float) -> tuple[datetime | None, int]:
 
 
 def plan_observation(target: str, location: str | tuple = "北京", hours_ahead: int = 12) -> str:
-    """生成观测计划：任意天体 + 任意地点（城市名/经纬度）。
-
-    含日落约束（天黑后才算"最佳时机"）、当地时间、月相干扰提示、可见时长。
-    """
+    """生成观测计划：任意天体 + 任意地点（城市名/经纬度）。"""
     body = _resolve_body(target)
     lat, lon = _resolve_location(location)
     observer = _earth + wgs84.latlon(lat, lon)

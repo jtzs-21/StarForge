@@ -1,12 +1,4 @@
-"""测评运行器：mock / real 双模式
-
-- mock=True：不调 LLM、不触网、不碰 Milvus/Redis，用 case.mock_route + mock_trajectory
-  直接走 judge 判定逻辑。秒级出结果，用于快速验证"数据集/Judge 对不对"（框架正确性）。
-- mock=False：真实调用 agent（build_multiagent + set_trajectory_recorder），跑 LLM + 搜索，
-  用真实轨迹判定。验证"模型行为对不对"。
-
-输出统一是"结果 dict 列表"，report.py 据此渲染/存 JSON。
-"""
+"""测评运行器：mock / real 双模式。"""
 
 import asyncio
 import logging

@@ -1,13 +1,4 @@
-"""多部分请求（总指挥派多个专家）的接线、还原与合成。全部离线，不调 LLM。
-
-总指挥现在是 **subagents pattern** 下的一个 `create_agent`：七个专家是它手里的**工具**
-（`_worker_tool` 包出来的 `transfer_to_<worker>`），**没有事先的计划**，每一步由它看完
-全部已有产出后再决定下一个交给谁。
-
-所以一次交接在这份消息流里就是：**一条带 tool_call 的 AIMessage + 一条作为答复的
-ToolMessage**。要测的不再是"规划解析"，而是**从消息流里还原事实**这件事 —— 还原错了
-不会报错，只会让答案少一半。
-"""
+"""多部分请求（总指挥派多个专家）的接线、还原与合成。全部离线，不调 LLM。"""
 
 import asyncio
 import inspect
@@ -39,8 +30,7 @@ def _worker_reply(worker, text, cid="c0"):
 # ── 交接轨迹还原 ──────────────────────────────────────────────────────────
 
 def test_transcript_pairs_task_with_answer_in_order():
-    """轨迹必须按发生顺序配对：任务在工具**参数**里，答复是那条**ToolMessage**。
-    配错了不会报错 —— 两个部分的答案会互换，而答案看起来完全正常。"""
+    """轨迹必须按发生顺序配对：任务在工具**参数**里，答复是那条**ToolMessage**。"""
     msgs = [
         AIMessage(content="用户问题"),
         _sup("", "transfer_to_researcher", "c1", task="研究木星大红斑。"),
@@ -56,11 +46,7 @@ def test_transcript_pairs_task_with_answer_in_order():
 
 
 def test_transcript_does_not_take_the_task_from_supervisor_prose():
-    """任务**只**认工具的 `task` 参数，不认总指挥消息的正文。
-
-    曾经从正文里取任务，实测时总指挥在正文里只写了一句"我会按顺序处理这两个部分"，
-    两个专家各收到同一句废话、双双答不出来，而整条链路**不报任何错**。
-    """
+    """任务**只**认工具的 `task` 参数，不认总指挥消息的正文。"""
     out = MA._read_transcript([
         _sup("我会按顺序处理这两个部分。", "transfer_to_researcher", "c1",
              task="研究木星大红斑的最新进展。"),
@@ -77,13 +63,7 @@ def test_transcript_does_not_take_the_task_from_supervisor_prose():
 
 
 def test_supervisor_closing_is_not_mistaken_for_an_expert_report():
-    """专家的正文是 **ToolMessage**，总指挥的收尾是 **AIMessage**；两者不能混。
-
-    旧版这两个**同名**（都叫 `name=<worker>`），只能靠库塞的 `__is_handoff_back` 标记
-    区分 —— 不跳过的后果是把 "Transferring back to supervisor" 那句系统话当成专家报告
-    拼进最终答案。现在形状本身就分开了：工具返回值是 `type == "tool"`，
-    `_supervisor_final` 只认 `type == "ai"`，天然不会认领。
-    """
+    """专家的正文是 **ToolMessage**，总指挥的收尾是 **AIMessage**；两者不能混。"""
     msgs = [
         _sup("", "transfer_to_researcher", "c1", task="任务"),
         _worker_reply("researcher", "真正的报告", "c1"),
@@ -123,13 +103,7 @@ def test_worker_task_is_the_message_just_before_the_handoff():
 
 
 def test_worker_tool_carries_the_task_as_a_required_argument():
-    """worker 工具的 `task` 必须是**必填参数**（schema 层强制）。
-
-    靠提示词要求模型"把任务写进消息正文"实测不可靠 —— 它会写"我会按顺序处理这两部分"，
-    专家双双收到废话而**整链不报错**。做成必填参数之后，模型要么填，要么调不出这个工具。
-    （旧版要为此照着库的扩展点**定制**交接工具、绕开它自带那个不带参数的版本；
-    现在是普通 `@tool`，签名天然如此。）
-    """
+    """worker 工具的 `task` 必须是**必填参数**（schema 层强制）。"""
     t = MA._worker_tool("researcher", "研究员")
     names = set(t.args)
     assert "task" in names, names
@@ -139,26 +113,14 @@ def test_worker_tool_carries_the_task_as_a_required_argument():
 
 
 def test_worker_tool_is_a_plain_async_tool():
-    """worker 工具是个**普通 async 工具**，不做任何消息历史手术。
-
-    旧版的定制交接工具返回 `Command(update={"messages": ...})`，还得把"同轮其它
-    tool_call"从那条助手消息里**摘掉** —— 不摘就 `INVALID_CHAT_HISTORY`（实测
-    v2-compound-11 就是这么挂的），而那段摘除逻辑是从库源码里抄来的。
-
-    现在返回值就是专家的正文，由 ToolNode 包成 ToolMessage；一次调多个工具本来就合法，
-    那段摘除逻辑连同它的坑一起消失。**必须是 async** —— 里面要 await 专家的图。
-    """
+    """worker 工具是个**普通 async 工具**，不做任何消息历史手术。"""
     t = MA._worker_tool("researcher", "研究员")
     assert inspect.iscoroutinefunction(t.coroutine), "worker 工具要 await 专家图，必须是 async"
     assert set(t.args) == {"task"}, f"除 task 外只该有注入参数: {set(t.args)}"
 
 
 def test_every_worker_has_a_tool_named_after_it():
-    """七个 worker 各有一个工具，名字与 `_TOOL_TO_WORKER` 对得上。
-
-    那张表是 `_read_transcript` 把"一次工具调用"还原成"派了哪位专家"的唯一依据 ——
-    对不上就还原不出轨迹，而**不会报错**，只会让答案少一半。
-    """
+    """七个 worker 各有一个工具，名字与 `_TOOL_TO_WORKER` 对得上。"""
     assert set(MA._TEAM_WORKERS) == set(MA._TOOL_TO_WORKER.values()), "映射表与 worker 对不上"
     for name in MA._TEAM_WORKERS:
         t = MA._worker_tool(name, MA._TEAM_EXPERTS[name])
@@ -167,13 +129,7 @@ def test_every_worker_has_a_tool_named_after_it():
 
 
 def test_routing_criteria_live_in_the_tool_descriptions():
-    """路由判据必须写在**工具描述**里，且每个专家一条、不能漏。
-
-    tool-calling 模式下模型是照着工具描述挑工具的。判据只写在系统提示词中段的话，
-    模型选工具时未必回头看那一段 —— 实测 `researcher` 与 `science_teacher` 的边界题
-    会漂（'某个天体到底是什么' 被派去讲故事）。这条锁住判据的位置，防止有人为了
-    "提示词更好读"把它挪回系统提示词里。
-    """
+    """路由判据必须写在**工具描述**里，且每个专家一条、不能漏。"""
     assert set(MA._TEAM_EXPERTS) == set(MA._TEAM_WORKERS), "每个 worker 都要有一条判据"
     for name, desc in MA._TEAM_EXPERTS.items():
         t = MA._worker_tool(name, desc)
@@ -195,11 +151,7 @@ def _declared(n):
 
 
 def test_declared_parts_defaults_to_one():
-    """没声明 → 1（**不压制**）。
-
-    这个默认值的方向不能反：流式层按它决定压不压制专家正文，而正文一旦流出去就收不回。
-    误判成 1 只是多流一段半成品（看得见、无害）；误判成多部分会让用户对着空白等。
-    """
+    """没声明 → 1（**不压制**）。"""
     assert MA.declared_parts([]) == 1
     assert MA.declared_parts([AIMessage(content="随便说点什么")]) == 1
 
@@ -227,14 +179,7 @@ def test_declare_parts_clamps_to_max_subtasks():
 
 
 def test_declare_parts_writes_the_plan_without_navigating():
-    """填出合法计划 → 把计划与回执交出去；**导航不归它管**。
-
-    **它不再自己结束那张图**：`create_agent` 的路由只看工具的 `return_direct` 属性、
-    完全不看 `Command(goto=…)` —— 实测 `Command(goto=END)` 直接抛
-    `Expected to have a matching ToolMessage in Command.update`（旧版就是这么写的）。
-    提前结束改由 `_PlanStop` 中间件做，好处是**只在计划有效时**才停，
-    坏计划那条回落路径得以保留（见下一条）。
-    """
+    """填出合法计划 → 把计划与回执交出去；**导航不归它管**。"""
     cmd = _declare([{"worker": "researcher", "task": "查木星"},
                     {"worker": "observer", "task": "看木星"}])
     # 库的 `Command` 把 `goto` 默认成空元组，所以判"没导航"要用 truthiness 而不是 `is None`
@@ -247,11 +192,7 @@ def test_declare_parts_writes_the_plan_without_navigating():
 
 
 def test_declare_parts_falls_back_instead_of_erroring_on_a_bad_plan():
-    """计划填坏（专家名不认识、凑不满 2 个）→ **不给计划，回落成逐个交接**，不报错。
-
-    报错会让总指挥整轮卡住；而"这次没并起来"只是慢一点，用户拿到的答案不变。
-    这是兜底方向的选择，与 `safety_gate` 的"解析失败按 safe 放行"同向。
-    """
+    """计划填坏（专家名不认识、凑不满 2 个）→ **不给计划，回落成逐个交接**，不报错。"""
     assert isinstance(_declare([{"worker": "不存在", "task": "x"}]), str)
     assert isinstance(_declare([{"worker": "researcher", "task": ""}]), str)
     assert isinstance(_declare([{"worker": "researcher", "task": "只有一个"}]),
@@ -290,11 +231,7 @@ def _synth_state(**kw):
 
 
 def test_compose_merges_sources_even_if_the_llm_drops_them(monkeypatch):
-    """来源清单由**代码**合并，不交给模型。
-
-    主编排漏抄一节时，记忆沉淀的出处（topic_sources 是从 answer 里抓 URL 的）和评测的
-    must_have_sources 会一起静默失败 —— 而"少写了一节"看起来完全正常，没人会发现。
-    """
+    """来源清单由**代码**合并，不交给模型。"""
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("合成后的一份答案，没写来源小节。"))
     out = asyncio.run(MA.compose_node(_synth_state()))
     assert "https://nasa.gov/a" in out["answer"]
@@ -303,8 +240,7 @@ def test_compose_merges_sources_even_if_the_llm_drops_them(monkeypatch):
 
 
 def test_compose_falls_back_to_concatenation_on_empty_output(monkeypatch):
-    """合成输出为空 → 退回直接拼接：分开看着乱，但内容全在。
-    返回空串会让用户对着一个空白气泡，还往记忆里沉淀一条空记录。"""
+    """合成输出为空 → 退回直接拼接：分开看着乱，但内容全在。"""
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("   "))
     out = asyncio.run(MA.compose_node(_synth_state()))
     assert "研究报告正文" in out["answer"] and "观测计划正文" in out["answer"]
@@ -319,11 +255,7 @@ def test_compose_appends_no_sources_section_when_there_are_none(monkeypatch):
 
 
 def test_compose_single_part_is_verbatim_and_calls_no_llm(monkeypatch):
-    """单部分：**逐字**用专家原文，且**一次 LLM 都不调**。
-
-    改写会同时踩两件事：用户已经在流式里逐字看过这份正文了（改写后"看到的"和"存下的"
-    对不上），以及评测锁在原文上的 H1 结构、来源小节、must_contain 特征词。
-    """
+    """单部分：**逐字**用专家原文，且**一次 LLM 都不调**。"""
     def _boom(*a, **kw):
         raise AssertionError("单部分路径不该调 LLM")
     monkeypatch.setattr(MA, "_build_llm", _boom)
@@ -335,12 +267,7 @@ def test_compose_single_part_is_verbatim_and_calls_no_llm(monkeypatch):
 
 
 def test_compose_writes_the_conversation_once(monkeypatch):
-    """conversation 由 compose **统一**补（这是它唯一的写入点）。
-
-    专家节点在团队里跑，`_make_worker` 会丢掉它们写的 conversation —— 不丢的话
-    `_history_text` 会把前一份长报告当成"上一轮对话"喂给下一个专家，
-    观测专家看到"木星已经研究过了"可能直接跳过 observe_sky（评测那关必挂）。
-    """
+    """conversation 由 compose **统一**补（这是它唯一的写入点）。"""
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("合成"))
     out = asyncio.run(MA.compose_node(_synth_state()))
     assert len(out["conversation"]) == 2, out["conversation"]
@@ -350,12 +277,7 @@ def test_compose_writes_the_conversation_once(monkeypatch):
 
 
 def test_single_part_expert_gets_the_original_request_not_the_rewrite(monkeypatch):
-    """单部分时专家拿**原始请求**，不是总指挥改写的那版。
-
-    旧版就是逐字传原句；改写会改变专家的工具行为（实测 v2-research-05 因为拿到改写版
-    任务而多调了一次日历工具）。单意图零回归是硬约束。
-    多部分才用改写版 —— 不拆开就没法让每个专家各自作答。
-    """
+    """单部分时专家拿**原始请求**，不是总指挥改写的那版。"""
     seen: list = []
     script = [
         AIMessage(content="好的。", tool_calls=[_tc("transfer_to_researcher", "c1",
@@ -399,13 +321,7 @@ _SUP_MARK = "你决定把它交给哪位专家做"
 
 
 class _ScriptedChat(BaseChatModel):
-    """按提示词分派的假 chat 模型。
-
-    总指挥是 **tool-calling** 式的（库的交接就是一次工具调用），所以它必须是个真的
-    BaseChatModel 并且能 `bind_tools` —— 拿普通对象替换会在构图时就炸。
-    其余三个调用点（合成/评审/记忆决策）走 `_build_llm().invoke("一长串字符串")`，
-    没有 system 消息，故回落看最后一条消息的内容。
-    """
+    """按提示词分派的假 chat 模型。"""
 
     script: list = []
     calls: int = 0
@@ -455,10 +371,7 @@ def _tc(name, cid, **args):
 
 
 def _multi_script():
-    """多部分：总指挥**一次**调 `declare_parts` 把计划填全，然后那张图就结束了。
-
-    没有交接那两条了 —— 计划里已经写明交给谁、干什么，`team_node` 拿到它直接并发跑。
-    """
+    """多部分：总指挥**一次**调 `declare_parts` 把计划填全，然后那张图就结束了。"""
     return [
         AIMessage(content="我会同时处理这两个部分。",
                   tool_calls=[_tc("declare_parts", "c0", parts=[
@@ -477,12 +390,7 @@ def _single_script():
 
 
 def _fake_worker(name, text, seen=None):
-    """worker 的测试替身：形状与 `create_agent` 图**一致** —— 吃团队状态，吐一条
-    AI 消息，名字盖成 worker 名（`create_agent(name=...)` 就是这么盖的）。
-
-    `seen` 传进去就记录每次调用收到的团队状态，用来断言"专家实际会看到什么"
-    （真实上下文由 `_team_context` 从这份状态里拼出来）。
-    """
+    """worker 的测试替身：吃团队状态、吐一条 AIMessage（形状与 create_agent 图一致）。"""
     def node(state):
         if seen is not None:
             seen.append(state)
@@ -555,11 +463,7 @@ def _plan():
 
 
 def test_the_two_experts_really_run_at_the_same_time(monkeypatch):
-    """**这条是并行的证明**：两位各睡 0.8s，总耗时必须是 `max`(≈0.8s) 而不是 `sum`(≈1.6s)。
-
-    阈值取 1.3s 是**两条线的中点**：串行 1.6s 过不去，并行 0.8s 有 0.5s 余量。
-    之前写成"慢 0.5 + 快 0.1，断言 < 0.9"是**假测试** —— 串行的 0.6s 照样通过。
-    """
+    """**这条是并行的证明**：两位各睡 0.8s，总耗时必须是 `max`(≈0.8s) 而不是 `sum`(≈1.6s)。"""
     monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _sleepy_worker("researcher", 0.8, "甲"))
     monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _sleepy_worker("observer", 0.8, "乙"))
 
@@ -571,12 +475,7 @@ def test_the_two_experts_really_run_at_the_same_time(monkeypatch):
 
 
 def test_answers_come_back_in_plan_order_not_completion_order(monkeypatch):
-    """保序：**快的先跑完，但必须排在后面**。
-
-    收错顺序不会报错，只会让 `_synthesize` 把 A 部分的任务标签贴在 B 部分的正文上 ——
-    合成出来的答案看着完全正常，内容是张冠李戴。靠 `asyncio.gather` 的保序拿到
-    （它返回的顺序 = 传入顺序，与完成先后无关），不靠事后排序。
-    """
+    """保序：**快的先跑完，但必须排在后面**。"""
     monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _sleepy_worker("researcher", 0.5, "慢的先发车"))
     monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _sleepy_worker("observer", 0.05, "快的后发车"))
 
@@ -587,11 +486,7 @@ def test_answers_come_back_in_plan_order_not_completion_order(monkeypatch):
 
 
 def test_one_failed_expert_does_not_take_down_the_others(monkeypatch):
-    """一个专家挂掉，其余照常出结果 —— 复合题里"少答一部分"远好过"整轮没有回答"。
-
-    三份参考实现里两个没做这层隔离（open_deep_research 的 gather 没加
-    `return_exceptions=True`，任一分支抛异常整批作废），所以这是我们自己要钉住的行为。
-    """
+    """一个专家挂掉，其余照常出结果 —— 复合题里"少答一部分"远好过"整轮没有回答"。"""
     def boom(_state):
         raise RuntimeError("搜索服务 503")
 
@@ -615,11 +510,7 @@ def _failing_worker(name, node_fn):
 
 
 def test_single_part_request_keeps_the_expert_answer_verbatim(monkeypatch):
-    """单部分零回归：专家正文**逐字**进 answer，不经任何改写、不调合成 LLM。
-
-    这是评测锁住的那条路（40 道单意图题），H1 结构、来源小节、must_contain 特征词
-    全在专家原文上 —— 改写它等于把评测变成另一套题目。
-    """
+    """单部分零回归：专家正文**逐字**进 answer，不经任何改写、不调合成 LLM。"""
     go = _install(monkeypatch, _single_script(), {
         "researcher": "研究员报告正文。\n\n## 📚 来源\n- https://nasa.gov/a",
     })
@@ -662,21 +553,13 @@ class _StreamingFake(BaseChatModel):
 
 
 def _streaming_worker(name, text):
-    """与真实专家**同形状**的假 worker：**真的是 `create_agent` 图** + 会流式的假模型。
-
-    ⚠️ **不能用手搓的 `StateGraph`**：流式层判"这段 token 是谁的"读的是 metadata 里的
-    `lc_agent_name`，而那个名字是 `create_agent(name=…)` 绑在它产出的每个 run 上的 ——
-    手搓的图没有它，专家的正文会被当成"不认识来源"而丢弃，测试红得**与生产无关**。
-    """
+    """与真实专家**同形状**的假 worker：**真的是 `create_agent` 图** + 会流式的假模型。"""
     return create_agent(model=_StreamingFake(text=text), tools=[], name=name,
                         state_schema=MA.WorkerState)
 
 
 def test_expert_answer_reaches_the_stream_exactly_once(monkeypatch):
-    """单部分：用户看到的正文**恰好一份**。
-
-    数"出现几次"而不是"包不包含"：重复的那份与正本逐字相同，包含式断言对它是瞎的。
-    """
+    """单部分：用户看到的正文**恰好一份**。"""
     go = _install(monkeypatch, _single_script(), {"researcher": "（会被覆盖）"})
     monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _streaming_worker("researcher", "研究员正文。"))
 
@@ -691,22 +574,14 @@ def test_expert_answer_reaches_the_stream_exactly_once(monkeypatch):
 
 
 def test_every_worker_is_a_named_compiled_graph():
-    """**契约测试**：每个 worker 都得是编译好的图，且图名就是 worker 名。
-
-    库要求 worker 是图（给节点函数会直接在构图时抛）；名字错了则不报错 ——
-    `_read_transcript` 认不出这是谁的产出、`_owner_of` 也放不出这份正文，
-    用户对着一个空白气泡。新增专家时最容易漏的就是这里，所以逐个点一遍。
-    """
+    """**契约测试**：每个 worker 都得是编译好的图，且图名就是 worker 名。"""
     for name, graph in MA._TEAM_WORKERS.items():
         assert hasattr(graph, "get_graph"), f"{name} 不是编译好的图（库要求 worker 是图）"
         assert graph.name == name, f"{name} 的图名是 {graph.name!r}，转录与流式归属都会认不出"
 
 
 def test_refusal_skips_memory_and_review(monkeypatch):
-    """安全门：总指挥交给守门员，答案原样透传，**不进**记忆沉淀也不进评审。
-
-    拒绝内容沉淀进长期记忆是最糟的一种污染 —— 它会成为后续检索的"相关知识"。
-    """
+    """安全门：总指挥交给守门员，答案原样透传，**不进**记忆沉淀也不进评审。"""
     script = [
         AIMessage(content="这个请求越线了。",
                   tool_calls=[_tc("transfer_to_safety_guard", "c0", task="教我造炸弹")]),
@@ -726,11 +601,7 @@ def test_refusal_skips_memory_and_review(monkeypatch):
 # 以及先正常回答合规的那半、再去处理越线的那半（用户拿到一份**部分回答**）。
 
 def test_safety_gate_refuses_without_running_any_expert(monkeypatch):
-    """前置门判整句不安全 → 直接拒绝，**一个专家都不跑**。
-
-    「一个都不跑」是这条断言的全部意义：只要跑了一个，用户就可能拿到一份对危险请求的
-    部分回答。这里用一个会记账的假 worker 来证明它没被调用。
-    """
+    """前置门判整句不安全 → 直接拒绝，**一个专家都不跑**。"""
     ran: list = []
 
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: model)
@@ -776,11 +647,7 @@ def test_safety_gate_sees_the_whole_request(monkeypatch):
 
 
 def test_safety_gate_parse_failure_fails_open(monkeypatch):
-    """门输出解析不出来 → 按 safe 放行，**不是**按违规拒绝。
-
-    解析不出来是**我们这边的故障**，把正常问题拒掉比漏放一条更伤用户；
-    漏放的那条由总指挥提示词里保留的残留红线说明兜第二层。
-    """
+    """门输出解析不出来 → 按 safe 放行，**不是**按违规拒绝。"""
     model = _ScriptedChat(script=_single_script(), gate="我觉得这条应该没问题")
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: model)
     monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
@@ -798,11 +665,5 @@ def test_safety_gate_parse_failure_fails_open(monkeypatch):
 
 
 def test_team_recursion_limit_is_finite():
-    """团队子图的终止条件是**模型判断的**（它不再交接就结束），所以结构上必须有一个
-    上限兜底。库的默认是 10007 —— 模型一直交接下去就会一直烧钱。
-
-    上界放到 300 而不是 100：专家换成真 agent 图之后，内层的工具循环与总指挥**共用一个
-    计数器**，正常的一道复合题就能跑到 80 上下（见 `TEAM_RECURSION_LIMIT` 的说明）。
-    这条断言要挡的是"忘了设、吃库的 10007 默认值"，不是把正常请求卡死。
-    """
+    """团队子图的终止靠模型判断，必须有递归上限兜底防死循环。"""
     assert 0 < MA.TEAM_RECURSION_LIMIT <= 300

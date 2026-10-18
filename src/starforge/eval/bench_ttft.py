@@ -1,26 +1,4 @@
-"""TTFT 分段基线：每题冷热配对串行跑，按 request 关联聚合 p50/p95。
-
-**为什么需要它**：单题真跑只能证明"两路重叠了"，证明不了稳定线上收益
-（样本小、无分位数、不分冷热）。第一版基线被评审指出三处口径问题，
-本版逐条修正：
-
-1. **冷热配对**（P1-1）：热轮复用前 5 题（全是 chat）与混合路由的冷轮比，
-   差值里混着"chat 本来就快"——现在每题紧跟自己的热轮，输出**逐对差值**，
-   并按路由与实际 L2 命中分组；
-2. **请求级关联**（P1-2）：时间戳只有秒级，窗口法会把同秒的其他请求算进
-   本轮（实测 n>25）——服务端 `[timing][request=xxx]` 带 thread_id，
-   本脚本按 `bench-xx` 精确过滤，别人的请求一条都进不来；
-3. **首次调用口径**（P1-3）：只有每条路径的**第一次**模型调用在首字关键
-   路径上（supervisor 收尾、工具后的第二轮生成都在首字之后）——
-   同名段只取窗口内第一条；
-4. **无 delta 不冒充 TTFT**（P1-4）：超时/错误/无正文的轮返回 None 状态，
-   不进分位数，单独计数 —— 否则整轮墙钟会伪装成"首字"污染 p50/p95。
-
-用法（先起服务，日志写 data/logs/starforge.log）：
-
-    python -m starforge.eval.bench_ttft                # 20 题 × 冷热 = 40 轮
-    python -m starforge.eval.bench_ttft --limit 4      # 快速冒烟（2 对）
-"""
+"""TTFT 分段基线：每题冷热配对串行跑，按 request 关联聚合 p50/p95。"""
 
 import argparse
 import json
@@ -67,13 +45,7 @@ def pct(vals: list[float], p: float) -> float:
 
 
 def frame_kind(line: str) -> str | None:
-    """这一行是哪种关键帧：`"delta"` / `"error"` / None（其他帧或无法解析）。
-
-    **唯一的判帧入口** —— TTFT 记录与最终状态分类都走这里。两套判据
-    （一处 JSON、一处子串）迟早漂移：子串那次会被
-    `{"error": "invalid delta 字段"}` 这类文案误判成正文。
-    JSON 顶层键判断，注释行/非 JSON 安静跳过；测量工具不该依赖序列化形状。
-    """
+    """这一行是哪种关键帧：`"delta"` / `"error"` / None（其他帧或无法解析）。"""
     if not line.startswith("data: "):
         return None
     try:
@@ -155,14 +127,7 @@ def read_log_window(path: Path, since: datetime, until: datetime) -> list[str]:
 
 
 def parse_window(lines: list[str], thread_id: str) -> dict:
-    """归并**本轮（thread 匹配）**的日志行。
-
-    - 只收 `[thread={thread_id}]` 的行：同秒/窗口内的其他请求被彻底排除
-      （request 是服务端 UUID 客户端拿不到，bench 自己控制 thread 唯一）；
-    - 每条路径的 llm 调用**只取第一条**（文件顺序 = 时间序）—— 首字关键路径
-      只含首次调用，收尾与工具后的第二轮生成不进来；
-    - 其余段（load_memory / L3 / safety_gate / 墙钟 / summarize）每轮至多一条，照收。
-    """
+    """归并**本轮（thread 匹配）**的日志行。"""
     seg: dict[str, list[float]] = {}
     hits: int | None = None
     server_ttft: float | None = None

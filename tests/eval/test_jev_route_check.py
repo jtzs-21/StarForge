@@ -1,9 +1,4 @@
-"""JEV 路由评测脚本的离线测试。
-
-同 `test_bench_ttft` 的理由：这把尺子要输出「准确率 / 延迟 / confidence 分布」
-三个数来决定要不要换路由器 —— 判据构造或汇总口径悄悄变了，结论就不可信。
-全部离线（不发网络请求）。
-"""
+"""JEV 路由评测脚本的离线测试。"""
 
 import math
 
@@ -23,8 +18,7 @@ from starforge.eval.jev_route_check import (
 # ── 判据构造 ────────────────────────────────────────────────────────────────
 
 def test_build_criteria_covers_all_route_labels():
-    """criteria 的 key 必须恰好是 7 个路由标签 —— 少一个选项，那类题就没得选，
-    准确率会被系统性拉低还看不出原因（key 用 worker 名是最容易犯的错）。"""
+    """criteria 的 key 必须恰好是 7 个路由标签（用 worker 名会系统性拉低准确率）。"""
     criteria = build_criteria()
     assert set(criteria) == set(ROUTE_LABELS)
     assert len(criteria) == 7

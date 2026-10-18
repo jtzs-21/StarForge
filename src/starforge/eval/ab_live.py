@@ -1,25 +1,4 @@
-"""真实路径 A/B：同一个问题跑**生产图**，比较两版记忆策略的时效泄漏率。
-
-**为什么需要它（而不是用 `memquality`）**：`memquality.write_fixture` 把**固定输入**
-直接喂给压缩层，而生产是**实时生成**的复合回答。实测这个差异是决定性的 ——
-`composite_request.yaml` 拿原代码跑得 0.9917、零泄漏，**根本测不出要修的问题**。
-
-所以本模块跑完整主图（`safety_gate → team → compose → memory_postprocess → 压缩层`），
-只改"压缩层提示词 + 写入侧闸门"这两个变量，其余全部真实。
-
-**判定用 LLM judge，不用 `_EPHEMERAL_RE`**：要修的正是**语义时效**
-（「木星为黎明前升起天体」里一个日期都没有）。拿那条正则当尺子会自我循环 ——
-闸门用它、尺子也用它，测出来的只是"闸门有没有生效"，不是"记忆对不对"。
-字面匹配作为**次要**的确定性信号一并记录。
-
-**已知 judge 偏高**：它对日期过敏，会把「2024年10月14日欧罗巴快船发射」这类
-**历史事实**也判成时效。所以输出里同时给 `literal_leak`，且结论应以**人工复核**
-`flagged` 列表为准 —— 实测新代码臂 judge 报 17 条，逐条手核后全是误报。
-
-用法：
-    uv run python -m starforge.eval.ab_live --mode old --repeat 5
-    uv run python -m starforge.eval.ab_live --mode new --repeat 5
-"""
+"""真实路径 A/B：同一个问题跑**生产图**，比较两版记忆策略的时效泄漏率。"""
 import argparse
 import asyncio
 import json
@@ -76,12 +55,7 @@ def _apply_old_code() -> None:
 
 
 def _wait_memory_threads(timeout: float = 180.0) -> None:
-    """等后台记忆线程跑完**再退出沙箱**。
-
-    `memory_creator_node` 是 fire-and-forget（`threading.Thread(...).start()`），
-    而 `M.COLLECTION` 是**模块级全局变量** —— 线程若在沙箱 teardown 之后才跑，
-    它会读到还原后的**生产集合名**，把这一轮内容写进真实记忆库。
-    """
+    """等后台记忆线程跑完**再退出沙箱**。"""
     deadline = time.time() + timeout
     while time.time() < deadline:
         if not [t for t in threading.enumerate()

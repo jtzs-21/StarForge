@@ -1,8 +1,4 @@
-"""`must_have_sources`：研究类回答必须列出 URL 来源（离线，不调 LLM、不触网）。
-
-判据必须是**真 URL**，不能用 `"来源" in answer` 之类的近似 —— 记忆版回答与观星计划的
-"来源"是「长期记忆」「Skyfield 星历计算」这类不含 URL 的字符串。
-"""
+"""`must_have_sources`：研究类回答必须列出 URL 来源（离线，不调 LLM、不触网）。"""
 
 from starforge.eval.dataset import EvalCase, _parse_case
 from starforge.eval.judge import evaluate_content
@@ -32,12 +28,7 @@ def test_open_by_default():
     assert not any(c.name == "has_sources" for c in v.checks)
 
 def test_fake_sources_do_not_count():
-    """没有 URL 的伪来源不算来源。
-
-    这条正是不能简单用 "http" in answer 或 "来源" in answer 的理由：
-    记忆版回答与观星计划的来源是「长期记忆」「Skyfield 星历计算」这类字符串，
-    它们不含 URL，不该被当成外部依据。
-    """
+    """没有 URL 的伪来源不算来源。"""
     fake = "# 标题\n\n## 📚 来源\n- 长期记忆\n- Skyfield 星历计算（本地计算）\n"
     v = evaluate_content(_case(must_have_sources=True), fake)
     assert v.passed is False, "没有 URL 的伪来源被判成了有来源"

@@ -1,9 +1,4 @@
-"""基线脚本核心逻辑的离线测试。
-
-`bench_ttft` 是关键测量工具：它的分位数、请求归属、首次调用口径一旦悄悄
-改变，历史基线就不可再比较 —— 测量工具自己没有测试，等于没有基线。
-全部离线（不发请求、不读服务日志文件本体，时间窗用临时文件）。
-"""
+"""基线脚本核心逻辑的离线测试。"""
 
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -46,8 +41,7 @@ def test_sse_flags_delta_and_error():
 
 
 def test_sse_flags_parses_json_not_substrings():
-    """JSON 顶层键判断，不做子串匹配 —— 文案里含 "delta" 字样的错误帧
-    不该被误判成正文（子串写法会在这里悄悄错）。"""
+    """按 JSON 顶层键判断，不做子串匹配（防文案含 delta 字样误判）。"""
     assert sse_flags(['data: {"error": "invalid delta 字段"}']) == (False, True)
     assert sse_flags([': heartbeat']) == (False, False)      # SSE 注释行
     assert sse_flags(['data: not-json']) == (False, False)
@@ -56,8 +50,7 @@ def test_sse_flags_parses_json_not_substrings():
 # ── 日志归属与首次调用口径 ──────────────────────────────────────────────────
 
 def test_parse_window_filters_other_requests_and_keeps_only_first_llm_call():
-    """按 thread 过滤别人的请求；同名 llm 段只取**第一条**（首字关键路径口径）。
-    行格式是**双键**（[request=uuid][thread=...]），单键/旧格式不匹配。"""
+    """按 thread 过滤别人的请求；同名 llm 段只取**第一条**（首字关键路径口径）。"""
     R = "aaaaaaaaaaaaaaaa"          # 服务端 request UUID（bench 拿不到，只看 thread）
     lines = [
         f"2026-10-04 21:00:01 [INFO] [timing][request={R}][thread=bench-01] llm supervisor 2.10s",
@@ -118,8 +111,7 @@ def test_read_log_window_bounds_are_inclusive(tmp_path: Path):
 
 
 def test_frame_kind_is_the_single_frame_judgment():
-    """TTFT 记录与状态分类必须共用同一个判据 —— 两套判据（JSON vs 子串）
-    迟早漂移，子串那套已被 `{"error": "invalid delta 字段"}` 证伪。"""
+    """TTFT 记录与状态分类必须共用同一个判据 —— 两套判据（JSON vs 子串）"""
     from starforge.eval.bench_ttft import frame_kind
 
     assert frame_kind('data: {"delta": "你"}') == "delta"

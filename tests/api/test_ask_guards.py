@@ -1,11 +1,4 @@
-"""回答入口的两道闸：**并发轮数上界**与**整轮墙钟上界**。
-
-这两条都只在出问题时才起作用（单用户正常问一句永远撞不到），所以最容易在重构里
-被悄悄删掉而没人发现 —— 这个文件就是让删掉它的人立刻看见红色。
-
-用 ASGITransport 直接打应用，**不跑 lifespan**（它只做启动自检与日志，与本文件无关），
-并且把图与 `stream_answer` 全换成假的：这里测的是**路由层那道闸**，不是编排。
-"""
+"""回答入口的两道闸：**并发轮数上界**与**整轮墙钟上界**。"""
 import asyncio
 import time
 
@@ -19,12 +12,7 @@ from starforge.config import settings
 
 @pytest.fixture(autouse=True)
 def _reset_gate(monkeypatch):
-    """每个用例都把闸门重置。
-
-    它是模块级懒建的单例，一旦某个用例按自己的 `max_concurrent_asks` 建好了，
-    后面的用例会拿到那个旧上界 —— 而 `monkeypatch.setattr(settings, ...)` 是在
-    建闸之后才生效的。不重置的话测试之间会互相串。
-    """
+    """每个用例都把闸门重置。"""
     monkeypatch.setattr(ask_mod, "_ask_gate", None)
     yield
     ask_mod._ask_gate = None
@@ -32,11 +20,7 @@ def _reset_gate(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _stub_graph(monkeypatch):
-    """流式端点会先取**进程级图单例**（`_get_multiagent`）再交给 `stream_answer`。
-
-    不打桩的话每个用例都会真建一次图（连 Redis、跑 `create_supervisor`，实测 10s+），
-    而本文件测的是**路由层那道闸**，不该碰编排层的基础设施。
-    """
+    """流式端点会先取**进程级图单例**（`_get_multiagent`）再交给 `stream_answer`。"""
     sentinel = object()
 
     async def _fake_get():
@@ -68,14 +52,7 @@ class _Overlap:
 
 
 def _fake_stream(overlap=None, *, step=0.0, n=2, first_delay=0.0, hang_after=None):
-    """造一个假的 `stream_answer`（异步生成器，形状与真的一致）。
-
-    两种"卡住"的样子都要能造，因为它们考的是闸门的不同性质：
-
-    - `first_delay`：**一个事件都没吐就卡住** —— 闸门必须能穿过这段，而不是等下一个
-      事件到达才检查（按事件轮询的实现在这里会直接挂死）。
-    - `hang_after=k`：**吐了 k 块之后卡住** —— 用来验证中止时已经流出去的那部分还在。
-    """
+    """造一个假的 `stream_answer`（异步生成器，形状与真的一致）。"""
 
     async def _gen(request, thread_id="web-1", graph=None):
         if overlap is not None:
@@ -100,17 +77,7 @@ def _fake_stream(overlap=None, *, step=0.0, n=2, first_delay=0.0, hang_after=Non
 
 
 def test_stream_passes_the_cached_graph_instead_of_rebuilding(monkeypatch, _stub_graph):
-    """**回归闸**：流式端点必须复用进程级图单例，不能让它自己建图。
-
-    原先这里不给 `graph`，`stream_answer` 内部就走 `graph or await build_multiagent()`
-    —— 于是**每一条流式消息都重建整张图**（含 `create_supervisor` 内部的
-    `create_react_agent`，实测约 0.25s/次，且每条消息打印一条 LangGraph v1 弃用警告）。
-    更糟的是 `_build_graph()` 会**重新赋值模块级 `_team_graph`** —— 重建即等于把正在
-    飞行中的那一轮的总指挥换掉。
-
-    官方明确 `compile()` 是**每个图实例一次**的操作、编译产物跨请求可复用
-    （"Never recompile the same graph repeatedly in a loop or request handler"）。
-    """
+    """**回归闸**：流式端点必须复用进程级图单例，不能让它自己建图。"""
     seen = {}
 
     async def _fake_stream(request, thread_id="web-1", graph=None):
@@ -133,11 +100,7 @@ def test_stream_passes_the_cached_graph_instead_of_rebuilding(monkeypatch, _stub
 
 
 def test_stream_deadline_aborts_a_hung_turn(monkeypatch):
-    """**卡住的一轮必须被中止**，而且中止后还要能吐一条事件给前端收尾。
-
-    这条盯的是一个具体的不确定点：`asyncio.timeout` 是靠取消任务实现的，而取消
-    落在 `yield` 挂起点上时，**后面还能不能再 yield** 需要实测 —— 不能靠推理。
-    """
+    """**卡住的一轮必须被中止**，而且中止后还要能吐一条事件给前端收尾。"""
     monkeypatch.setattr(settings, "answer_deadline_seconds", 0.2)
     # 10 秒没有任何事件 = 模型卡死
     monkeypatch.setattr(ask_mod, "stream_answer", _fake_stream(first_delay=10.0))
@@ -156,12 +119,7 @@ def test_stream_deadline_aborts_a_hung_turn(monkeypatch):
 
 
 def test_stream_deadline_keeps_what_already_streamed(monkeypatch):
-    """半份答案要留着 —— 流出去的正文收不回来，而半份研究比空屏有用。
-
-    **必须断言两条**：只查"块0 还在"的话，闸门根本没接上（或压根没超时）时也通过 ——
-    那样的断言测不出任何东西。要同时确认"它确实被中止了"，才说明留下的是**被中止那轮**
-    已经流出去的那部分。
-    """
+    """半份答案要留着 —— 流出去的正文收不回来，而半份研究比空屏有用。"""
     monkeypatch.setattr(settings, "answer_deadline_seconds", 0.3)
     # 先吐两块，再卡死：模拟"答到一半模型没了"
     monkeypatch.setattr(
@@ -237,12 +195,7 @@ def test_gate_caps_concurrent_asks(monkeypatch):
 
 
 def test_gate_allows_up_to_the_limit(monkeypatch):
-    """上界为 2 时两个要能真并行。
-
-    **这条是上一条的证伪对照**：只断言"峰值 == 1"的话，一个被写成串行的实现
-    （或者根本没接上、只是我假 stream 自己排队）也会通过。两条一起才说明闸门
-    是**按上界**在挡，而不是永远只放一个进去。
-    """
+    """上界为 2 时两个要能真并行。"""
     assert _peak_with_gate(monkeypatch, 2) == 2
 
 
@@ -297,19 +250,7 @@ def test_stream_response_is_not_cacheable(monkeypatch):
 
 
 def test_heartbeat_wrapper_closes_upstream_while_a_wait_is_in_flight():
-    """**挂在心跳帧上被关闭**时，收尾必须先收掉在飞的那次 `__anext__` 再关上游。
-
-    这条测试的**状态**是关键，写错状态就等于没测：
-
-    - 挂在**事件帧**上被关闭 → 那次 `__anext__` 已经返回、`pending` 是 None，
-      收尾顺序无从体现（第一版就写成了这样，把顺序改反它照样绿）。
-    - 挂在**心跳帧**上被关闭 → `pending` 正挂在飞，此时直接 `aclose()` 上游会抛
-      "asynchronous generator is already running"，**必须**先 cancel + await。
-
-    所以这里显式断言拿到的是心跳帧 —— 先证明自己在正确的状态里，再验收尾。
-
-    关掉上游这件事本身也有语义：取消要传进 graph.astream，本轮才真的停下。
-    """
+    """**挂在心跳帧上被关闭**时，收尾必须先收掉在飞的那次 `__anext__` 再关上游。"""
     closed = []
 
     async def _src():

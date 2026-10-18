@@ -1,14 +1,4 @@
-"""StarForge 测评 CLI 入口。
-
-- 默认真实调用 agent（跑 LLM + 搜索），逐题采路由 + 工具轨迹，输出 JSON 存档 + 控制台表格。
-- --mock：离线跑（不触网不碰 LLM），秒级验证判定引擎/数据集正确性。
-
-用法（项目根目录）：
-    .venv/Scripts/python.exe -m starforge.eval.run [--seed] [--clean-redis]
-    .venv/Scripts/python.exe -m starforge.eval.run --mock          # 离线验证框架
-    .venv/Scripts/python.exe -m starforge.eval.run --ids observe-01,data-01
-    .venv/Scripts/python.exe -m starforge.eval.run --limit 5
-"""
+"""StarForge 测评 CLI 入口。"""
 
 import argparse
 import json

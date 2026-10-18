@@ -16,14 +16,7 @@ def extract_text_from_html(html: str) -> str:
 
 
 def fetch_text(url: str, timeout: float | None = None) -> str:
-    """抓取网页正文。timeout 默认取 settings.fetch_timeout（可配，默认 10s）——收紧单 URL 等待，
-    避免慢源/拒连源（403/timeout）拖垮整轮问答或测评。失败由上层 except 快速返回。
-
-    **连接阶段单独限时**（`settings.fetch_connect_timeout`，默认 3s）：实测慢的失败
-    全在连接阶段（SSL 握手超时各 ~11s，即被读取上限卡满），而成功抓取的中位仅 3.6s。
-    分开设之后，连不上的地址 3 秒就放弃，而慢但能读到的页面仍保留完整的读取预算 ——
-    一刀切降整体超时会把后者一起打死。
-    """
+    """抓取网页正文；timeout 默认 settings.fetch_timeout，连接阶段另受 fetch_connect_timeout 限时。"""
     read = timeout if timeout is not None else settings.fetch_timeout
     connect = min(settings.fetch_connect_timeout, read)
     resp = httpx.get(
@@ -43,29 +36,12 @@ _QUOTA_MARKERS = ("payment required", "insufficient credits", "out of credits")
 
 
 def is_quota_error(exc: Exception | str) -> bool:
-    """这个服务端抓取失败是"没额度"（而不是"这个 URL 抓不到"）吗。
-
-    区分这两者是因为处置完全不同：URL 抓不到就该把真实原因告诉模型，让它决定换 URL
-    还是放弃；没额度则是**整条服务端路径暂时不可用**，对每一个 URL 都会同样失败，
-    该做的是把它整个跳过一段时间（见 `web_tools._mark_cloud_dead`）。
-    """
+    """这个服务端抓取失败是"没额度"（而不是"这个 URL 抓不到"）吗。"""
     return any(m in str(exc).lower() for m in _QUOTA_MARKERS)
 
 
 def fetch_via_cloud(url: str) -> str:
-    """用 Firecrawl 的**服务端**抓取拿正文（本地抓不动时的兜底）。
-
-    为什么需要这一层：本地 `httpx` 的请求是**从这台机器出去**的，某些站点在这个网络
-    环境下根本连不上 —— 实测 `*.wikipedia.org` 被抓 6 次、**成功 0 次**、耗时 67 秒
-    （占全部抓取时间的 28%），清一色 SSL 握手超时。那不是"这个站点抓不了"，而是
-    "从我们这里抓不了"：服务端抓取走的是**另一条网络路径**。
-
-    这也是主流 agent 项目的标准形态（OpenClaw 的 web_fetch：Readability 失败就回退到
-    配好的 provider，捆绑的正是 Firecrawl）。我们本来就在给 Firecrawl 付搜索的钱
-    （见 `search.py` 的 FallbackProvider），只是之前没把它当抓取用。
-
-    失败抛异常，由上层决定是否记入失败备忘。
-    """
+    """用 Firecrawl 的**服务端**抓取拿正文（本地抓不动时的兜底）。"""
     from firecrawl import Firecrawl
 
     if not settings.firecrawl_api_key:

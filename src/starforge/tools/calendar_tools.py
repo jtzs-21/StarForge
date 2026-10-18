@@ -1,7 +1,4 @@
-"""历法工具（LangChain @tool 定义）：当日阳历/农历、节气、值日星宿。
-
-数据获取与字段裁剪在 almanac.py，这里是 agent 可调用的工具层。
-"""
+"""历法工具（LangChain @tool 定义）：当日阳历/农历、节气、值日星宿。"""
 
 from datetime import date
 

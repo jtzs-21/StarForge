@@ -1,12 +1,4 @@
-"""JEV 接线的三条契约（全部离线：不发 HTTP、不调真 LLM）。
-
-1. **顶替判定**（`jev_fast_reply` 纯函数）：五路回落缺一不可 —— 无 hint / 要拆 /
-   低信 / 未知 worker / 非首跳，任一不满足就必须回总指挥原路径；
-2. **传输层永不抛**（`classify`）：key 未配、HTTP 失败 → None —— 分诊是可选加速，
-   把异常放出去会把安全门×记忆的并行窗口带崩；
-3. **窗口第三路**（`_jev_probe`）：标签 → worker 映射、即便 classify 违约抛出
-   也只回落空 hint。
-"""
+"""JEV 接线的三条契约（全部离线：不发 HTTP、不调真 LLM）。"""
 
 import asyncio
 
@@ -41,8 +33,7 @@ def test_fast_reply_high_conf_first_hop_builds_transfer():
 
 
 def test_fast_reply_low_conf_falls_back():
-    """0.85 是覆盖率曲线定的（三档全部 100% 直答、0.85 才让复合残留归零）——
-    钉住防手滑回拍脑袋值。"""
+    """钉住 0.85 曲线定档值，防手滑改回拍脑袋值。"""
     assert MA.JEV_MIN_CONF == 0.85
     assert MA.jev_fast_reply(_state(_hint(confidence=0.84)), _FIRST_HOP) is None
     assert MA.jev_fast_reply(_state(_hint(confidence=0.85)), _FIRST_HOP) is not None
@@ -55,19 +46,14 @@ def test_fast_reply_compound_falls_back():
 
 
 def test_fast_reply_compound_gray_zone_falls_back():
-    """灰区 0.2 < p ≤ 0.5 回落（评审第 2 条：漏拆代价不对称）。
-
-    边界：0.2 恰好允许（强单意图证据），0.21 就回落 —— 已知 4 道漏判里
-    noul=0.31/0.35/0.35 的三道被这条拦下。
-    """
+    """灰区 0.2 < p ≤ 0.5 回落（评审第 2 条：漏拆代价不对称）。"""
     assert MA.jev_fast_reply(_state(_hint(compound_p=0.2)), _FIRST_HOP) is not None
     assert MA.jev_fast_reply(_state(_hint(compound_p=0.21)), _FIRST_HOP) is None
     assert MA.jev_fast_reply(_state(_hint(compound_p=0.35)), _FIRST_HOP) is None
 
 
 def test_fast_reply_requires_explicit_safe_verdict():
-    """只认前置门的明确 safe：解析失败按 safe 放行的是 unknown —— 那条路上
-    没有 supervisor 红线复核兜底，不许直答（评审第 3 条）。"""
+    """只认前置门明确给的 safe；unknown/空值一律不许直答。"""
     assert MA.jev_fast_reply(_state(_hint(), verdict="unknown"), _FIRST_HOP) is None
     assert MA.jev_fast_reply(_state(_hint(), verdict=""), _FIRST_HOP) is None
     assert MA.jev_fast_reply(_state(_hint(), verdict="safe"), _FIRST_HOP) is not None
@@ -219,9 +205,7 @@ def test_classify_off_mode_skips_request(monkeypatch):
 # ── 跨轮状态重置（checkpoint 按 thread 持久化，eval 每题独立会话测不出） ────
 
 def test_begin_turn_resets_jev_fields():
-    """`begin_turn` 是每轮唯一的重置点。JEV 失败那轮 `_jev_probe` 返回 {}（无
-    route_hint 键 → 按键合并不覆盖），上一轮的 hint 若不清会拿去顶替本轮请求
-    （本轮门照常给 safe，双门看着全满足）。"""
+    """begin_turn 必须清 route_hint/safety_verdict（不清会拿上一轮 hint 顶替本轮）。"""""
     state = MA.AgentState(request="第二个问题", route_hint=_hint(),
                            safety_verdict="safe")
     out = MA.begin_turn_node(state)

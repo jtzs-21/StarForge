@@ -1,19 +1,4 @@
-"""生产与评测**共用**的文本小工具。
-
-**为什么单独成一个模块**：下面这几段逻辑同时被「生产侧」（`starforge.orchestration.multiagent`
-各决策节点、`starforge.sources.memory` 写记忆）与「评测侧」（`starforge.eval.*` 打分）
-依赖。放在任意一侧都逼对方跨层 import；而两边各写一份（2026-09-12 盘点时的实况：
-`extract_json` 有 3 处、字符 bigram 有 2 对）会**静默分叉** ——
-最要命的一处是评分器与被测对象用的不是同一套相似度，
-指标就不再测它声称测的东西，而且**不会红**。
-
-`harvest_sources` 是 2026-09-12 从 `starforge.extraction` 搬进来的：那个模块
-（自建提炼）已随换回 mem0 一并删除，但来源抽取与提炼无关，两处消费方
-（`multiagent._write_items` 写主题来源、`eval/judge.py` 判回答有无出处）都还在。
-
-`prefilter_for_memory` 走的是同一条路：自建提炼器没了，但它那道**规则前置闸**治的是
-另一个仍在的问题（时效内容混进长期记忆），且与"用不用 mem0 提炼"无关。
-"""
+"""生产与评测共用的文本小工具（JSON 提取、bigram 相似度、记忆过滤、来源抽取）。"""
 
 import json
 import re
@@ -38,26 +23,7 @@ MIN_KEEP_CHARS = 5
 
 
 def prefilter_for_memory(content: str) -> tuple[str, int]:
-    """过滤掉时效/工具叙述内容，返回 `(剩余正文, 删掉的陈述数)`。
-
-    一步删一个**陈述**（句 / 行）：命中时效数据或工具执行叙述就整句删掉。
-    另去掉 Markdown 脚手架（含来源小节的标题行）与项目符号 —— 那些只是排版，
-    **不计入 `dropped`**。来源小节里的 URL 条目也不在这里删（`harvest_sources`
-    单独抽走 URL，mem0 侧的 `_EXTRACT_INSTRUCTIONS` 第 6 条要求条目不写来源）。
-
-    **为什么把"删了几条陈述"返回出来**：调用方据此判断"这一块是不是本来就一次性的"
-    （见 `memory.save_research`）。只看**剩余长度**判不出来 —— `- 事实一\\n- 事实二`
-    去掉项目符号只剩十几个字，但它是完全正常的正文，按长度拦就是误杀。
-
-    **为什么粒度是「句」而不是「行」，也不是「整段」**：
-    - 整段丢弃会误杀 —— `observe_guide` 那条 fixture 的 `durable_points`
-      （伽利略卫星 / 双筒望远镜 / 红光手电）就长在观测指南**里面**；
-    - 行粒度也不够细 —— 压缩 agent 常把整份摘要输出成**一行长文本**，此时行内只要有
-      一个时效词（"今晚"/"22:47"/"视直径"），整行连 durable 一起没了。实测后果是
-      `save_research` 一条都写不出 → 那一轮的长期记忆**全部丢失**，
-      比"漏一条时效"严重得多。句子才是一条独立成立的陈述，也才是"明天再看还对不对"
-      这个判据真正的作用对象。
-    """
+    """删掉含时间词或工具叙述的句子，返回 (剩余正文, 删掉几句)。"""
     kept: list[str] = []
     dropped = 0
     for raw in content.splitlines():
@@ -78,16 +44,7 @@ def prefilter_for_memory(content: str) -> tuple[str, int]:
 
 
 def harvest_sources(content: str) -> list[str]:
-    """从「## 📚 来源」小节抓 URL。没有该小节时退化为全文抓。
-
-    确定性、无 LLM。修的是"metadata.sources 永远是 []"——实测 142 条记忆里 130 条
-    的 sources 为空，因为 memory_save 工具从不传这个参数。
-
-    注意它抓的是**整段回答**的 URL 列表：回答里绝大多数行标的都是「搜索结果」
-    「APOD」这种名字，事实→URL 的对应关系本来就不可还原。所以来源是**主题级**的
-    （存在 SQLite `topic_sources` 表），不是每条记忆各挂一份——历史上逐条挂，
-    实测 81.6% 的挂载是重复的。
-    """
+    """从「## 📚 来源」小节抓 URL（没有该小节时退化为全文抓），最多 10 条。"""
     lines = content.splitlines()
     start = next((i for i, l in enumerate(lines) if _SOURCE_HEAD_RE.match(l)), None)
     if start is not None:
@@ -110,18 +67,7 @@ def harvest_sources(content: str) -> list[str]:
 
 
 def extract_json(text: str) -> dict | None:
-    """从模型输出里提取 JSON 对象。处理 markdown 围栏、尾部杂文、字符串内字面换行。
-
-    推理模型常输出"长思考 + 末尾一段 JSON"，且 reason 理由里可能用真实换行而非 \\n
-    转义、JSON 后面还可能跟"谢谢"之类的杂文。这三种情况都会让朴素实现
-    （整串解析 + 从末尾 { 盲目截到文本尾）失败。修复：
-    1) json.loads(strict=False) 容忍字符串内的字面换行/制表符（LLM 高频犯错点）；
-    2) 不再截到文本末尾，而是括号配对出完整的 {...} 块逐个解析（按出现顺序，
-       通常是外层正式 JSON），既容忍 JSON 后跟杂文，也避免 reason 里的孤立 {
-       被截取成残缺片段。
-
-    解析不出来返回 None —— **调用方必须处理**，别直接下标取值。
-    """
+    """从模型输出里提取 JSON 对象（容忍围栏、尾部杂文、字符串内换行）；失败返回 None。"""
     if not text:
         return None
     text = text.strip().replace("```json", "```")
@@ -170,10 +116,6 @@ def bigrams(s: str) -> set[str]:
 
 
 def bigram_overlap(needle: str, hay: str) -> float:
-    """needle 的 bigram 有多大比例出现在 hay 里（包含度，不是 Jaccard）。
-
-    用包含度而非 Jaccard：hay 通常比 needle 长得多，
-    Jaccard 会被 hay 里的大量无关 bigram 稀释到极低。
-    """
+    """needle 的 bigram 有多大比例出现在 hay 里（包含度，不是 Jaccard）。"""
     a, b = bigrams(needle), bigrams(hay)
     return len(a & b) / len(a) if a else 0.0

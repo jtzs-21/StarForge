@@ -1,12 +1,4 @@
-"""`must_have_sources` 必须豁免 memory_high（离线）。
-
-**回归测试**：加了"研究类回答必须列来源"之后，`v2-research-10` 被判失败，
-理由"未列出任何来源 URL" —— 但那题本轮 memory_high=True（命中 4 条记忆），
-走的是**禁用搜索工具的记忆版 agent**，它的提示词明确要求"来源一律标注'长期记忆'或省略"。
-**按定义不可能有 URL。** 把一条正常路径判成失败。
-
-**这条豁免本身仍然必要**：它守的是"记忆版按定义没有 URL"这个事实，与门控无关。
-"""
+"""`must_have_sources` 必须豁免 memory_high（离线）。"""
 
 from starforge.eval.dataset import EvalCase
 from starforge.eval.judge import evaluate_content
@@ -26,11 +18,7 @@ def test_memory_high_exempts_source_assertion():
     assert chk.passed and "豁免" in chk.detail
 
 def test_non_memory_high_still_requires_sources():
-    """非记忆版（有搜索工具）仍然必须列来源 —— 豁免不能变成"这条断言没用"。
-
-    "忘了传 memory_high 时默认从严"这条语义由 `test_eval_sources.py::
-    test_sources_missing_fails` 覆盖（它不传该参数），不在这里重复钉一遍。
-    """
+    """非记忆版（有搜索工具）仍然必须列来源 —— 豁免不能变成"这条断言没用"。"""
     v = evaluate_content(_case(), NO_SOURCES, memory_high=False)
     assert v.passed is False
     assert any("来源" in r for r in v.reasons)

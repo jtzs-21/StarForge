@@ -1,10 +1,4 @@
-"""评审只出建议，不打回研究员（research/teach/person 三条路由）。
-
-重跑会带来两个问题：研究员每轮重新联网，用户等待成倍增长；stream_mode="messages"
-流的是每次 LLM 调用的 token，被否决那一轮的正文已发出且收不回，前端会把多轮回答
-串进同一气泡。reviewer 只写 review_pass/review_comment 后直连 memory_postprocess，
-本测试锁定该行为，防止重跑循环被无意中改回来。
-"""
+"""评审只出建议，不打回研究员（research/teach/person 三条路由）。"""
 import asyncio
 from typing import TypedDict
 
@@ -56,9 +50,7 @@ def test_reviewer_outputs_pass_only(monkeypatch):
         f"reviewer 只应产出 review_pass/review_comment，实际 {set(out)}"
 
 def test_review_comment_not_baked_into_answer():
-    """评审意见必须与 answer 分离：记忆沉淀（memory_postprocess）与 eval judge 都从
-    answer 取内容，拼进去它就会作为"研究结论"进长期记忆、并被计入评分。
-    """
+    """评审意见必须与 answer 分离（沉淀与 judge 都从 answer 取内容）。"""
     seen = {}
 
     def memory_postprocess(state):
@@ -111,8 +103,7 @@ def _build_review_graph(checkpointer, passed: bool):
 
 
 async def _async_saver():
-    """生产同款 checkpointer。同步 InMemorySaver 会掩盖真实 bug：用同步 get_state()
-    读 AsyncRedisSaver 会抛 InvalidStateError 并被静默吞掉，评语在生产环境丢失。"""
+    """生产同款 checkpointer。同步 InMemorySaver 会掩盖真实 bug：用同步 get_state()"""
     from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
     from starforge.config import settings
@@ -123,10 +114,7 @@ async def _async_saver():
 
 
 def test_trailing_delta_only_when_review_failed():
-    """端到端（生产同款 AsyncRedisSaver）：未通过→附加建议；通过→尾巴干净。全部用例
-    必须同在一个事件循环内 —— AsyncRedisSaver 的连接绑定首次使用的 loop，跨
-    asyncio.run 复用会报 'Event loop is closed'。
-    """
+    """端到端：评审未通过→附加建议；通过→尾巴干净。"""
     from starforge.orchestration.multiagent import stream_answer
 
     async def run_case(cp, passed: bool, tag: str) -> str:
@@ -166,10 +154,7 @@ def test_trailing_delta_only_when_review_failed():
 
 
 def test_reroute_does_not_loop_back_to_researcher():
-    """接线层面的核心断言：研究员在一次请求内只被调用一次。用假图复刻真实接线
-    （researcher → reviewer → memory_postprocess），若仍有「打回」路径，researcher
-    会被调用多次。
-    """
+    """研究员在一次请求内只被调用一次（防 reroute 循环）。"""
     calls = {"researcher": 0}
 
     def researcher(state):
@@ -226,11 +211,7 @@ def test_teach_and_person_go_through_reviewer():
 
 
 async def _assert_team_edges():
-    """团队子图接线断言：总指挥在里面交接，主图只剩 team → compose 两个节点。
-
-    这套接线错了不会在离线单测里露头（单测直接调节点函数），只会在真跑一轮时表现为
-    总指挥压根派不出去（用户拿到一个空 answer）。
-    """
+    """团队子图接线断言：总指挥在里面交接，主图只剩 team → compose 两个节点。"""
     from langgraph.checkpoint.memory import InMemorySaver
 
     from starforge.orchestration.multiagent import _TEAM_WORKERS, build_multiagent
@@ -261,12 +242,7 @@ def test_team_subgraph_is_wired_and_experts_are_workers():
 
 
 def test_compose_path_map_covers_every_route_it_can_return():
-    """条件边的 path_map 必须**列全**路由函数的每一种返回值。
-
-    漏一个不是"走默认分支"（LangGraph 没有默认分支），而是**构图时就 KeyError**：
-    `memory_postprocess` 曾漏过一次，症状是记忆高置信命中的请求直接崩在图构造上 ——
-    而单测只直接调路由函数，看不见这张表。这里把路由函数的真实返回值喂回图里对照。
-    """
+    """条件边的 path_map 必须**列全**路由函数的每一种返回值。"""
     from langgraph.checkpoint.memory import InMemorySaver
 
     from starforge.orchestration.multiagent import (
@@ -294,9 +270,7 @@ def test_review_criteria_by_route():
 
 
 def test_ask_endpoint_appends_review_only_when_failed(monkeypatch):
-    """/api/ask（非流式端点）也必须只在未通过时附评语。直接调真实端点函数；漏传
-    review_pass 时默认 False，会让「通过」那轮的评语也被拼上 —— 流式端点对，这里错。
-    """
+    """非流式端点 /api/ask 也只在评审未通过时附评语。"""
     from starforge.routers import ask as ask_mod
     from starforge.schemas.ask import AskRequest
 

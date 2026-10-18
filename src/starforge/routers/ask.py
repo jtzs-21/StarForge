@@ -34,14 +34,7 @@ async def _get_multiagent():
 
 
 def _gate() -> asyncio.Semaphore:
-    """进程级并发闸：同时在跑的回答轮数上界（见 config 的 `max_concurrent_asks`）。
-
-    超出的请求在这里排队等待，**不是被拒**。单用户下永远撞不到；它的意义是被脚本
-    扫或多人同时用时有个封顶 —— 没有它的话每个进来的请求都会立刻去打模型和搜索。
-
-    懒建而不是模块级常量：`asyncio.Semaphore` 要绑在运行中的事件循环上，而本模块
-    在 import 期还没有循环（图本身也是同样的理由才懒加载的）。
-    """
+    """进程级并发闸：同时在跑的回答轮数上界（见 config 的 `max_concurrent_asks`）。"""
     global _ask_gate
     if _ask_gate is None:
         _ask_gate = asyncio.Semaphore(settings.max_concurrent_asks)
@@ -49,12 +42,7 @@ def _gate() -> asyncio.Semaphore:
 
 
 def _sse(obj: dict) -> bytes:
-    """把一条事件编码成 SSE 线格式。
-
-    **用 FastAPI 内建的 `format_sse_event`**（0.135+）而不是手写字符串拼接：
-    它负责 `data:` 前缀、多行拆分与结尾空行这些规范细节。
-    产出与前端解析（`api.ts` 的 `line.slice(5)` + `JSON.parse`）逐字兼容。
-    """
+    """把一条事件编码成 SSE 线格式。"""
     return format_sse_event(data_str=json.dumps(obj, ensure_ascii=False))
 
 
@@ -64,17 +52,7 @@ _SSE_HEARTBEAT_SECONDS = 15.0
 
 
 async def _with_heartbeat(agen, every: float):
-    """在事件之间的空档里补发心跳，让 SSE 连接不至于被判空闲而掐断。
-
-    为什么需要：两次事件之间可能静默很久 —— 模型在思考、并行分支在等，还有（加了整轮
-    墙钟上界之后）一轮卡死的回答最长会静默到超时为止。中间若有 nginx/网关，空闲连接
-    会被**掐断**，用户看到的是"回答突然没了"，而且**拿不到我们那条超时提示**。
-
-    写法上有个坑：**超时时不能去取消 `__anext__()`**。取消会把 CancelledError 抛进
-    生成器体内，直接把 `stream_answer` 打死 —— 它还等着被继续消费。所以这里用
-    `asyncio.wait` 等**同一个已经建好的 task**：超时就发个心跳，然后接着等它，
-    一个字都不打断上游。
-    """
+    """在事件之间的空档里补发心跳，让 SSE 连接不至于被判空闲而掐断。"""
     it = agen.__aiter__()
     pending = None
     try:
@@ -136,11 +114,7 @@ async def ask(req: AskRequest):
 
 @router.post("/stream")
 async def ask_stream(req: AskRequest, request: Request):
-    """SSE 流式：按 thread_id 挂上下文，逐字推送 agent 回答。
-
-    两种中止：客户端断开（on_disconnect=cancel）、单轮超过 `answer_deadline_seconds`。
-    后者补一条 error 事件收尾，已流出的正文保留 —— 两者都见 gen() 里的说明。
-    """
+    """SSE 流式：按 thread_id 挂上下文，逐字推送 agent 回答。"""
     async def gen():
         graph = await _get_multiagent()
         evs = _with_heartbeat(
@@ -182,13 +156,6 @@ async def delete_session(thread_id: str):
 
 @router.post("/threads/exists")
 async def threads_exist(req: ThreadsExistRequest):
-    """批量问"这些会话在后端还有上下文吗"。
-
-    会话列表只存在浏览器 localStorage，而检查点会因 TTL 到期（默认 30 天没用过）
-    整批消失 —— 那时前端界面上历史看着都在、agent 却失忆。前端拿这份结果标出
-    "上下文已过期"，免得用户白问一句才发现。
-
-    单个 id 查不出来时按"存在"返回（宁可少提示，也不要误报过期）。
-    """
+    """批量问"这些会话在后端还有上下文吗"。"""
     return {"exists": {t: await thread_exists(t) for t in req.thread_ids}}
 

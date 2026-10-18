@@ -1,21 +1,4 @@
-"""JEV 前置分诊的传输层：一次调用问两个定型问题，**永不抛异常**（失败返回 None）。
-
-调用方是「安全门 × 记忆 × JEV」并行窗口的第三路 —— 它是可选加速，挂了必须
-静默回落总指挥原路径（= 现状），绝不能把门和记忆两路带崩。因此本模块的契约：
-
-- **classify 永不抛**：key 未配、超时、HTTP/解析失败 → 一律返回 None 并记日志；
-- **criteria 由调用方传入**：判据（`_TEAM_EXPERTS`）在 multiagent 里，反向 import
-  会成环 —— 这层只管 HTTP 与解析，业务映射归调用方。
-
-双问题打包在同一次请求里（state 只吃一次、输出免费，成本与单问几乎相同）：
-
-- `route`（choice 7 选 1）：单部分时给哪位专家 —— 返回的是**路由标签**
-  （research/teach/…），由调用方转 worker 名；
-- `is_compound`（noul）：这句要不要拆 —— >0.5 走原总指挥的 declare_parts。
-
-依据见 `eval/jev_route_check.py` 的三轮评测（route 95.3% / compound v2 91.2% /
-复合题在 route 下 conf 高所以两问缺一不可）。
-"""
+"""JEV 前置分诊的传输层：一次调用问两个定型问题，**永不抛异常**（失败返回 None）。"""
 
 import logging
 import os
@@ -36,11 +19,7 @@ _invalid_mode_warned = False
 
 
 def fastpath_mode() -> str:
-    """读三态开关；非法值按 shadow 处理（值只在这里解释一次）。
-
-    顶替会跳过 supervisor 红线复核 —— fail 开关解析失败时落到「最强能力」是
-    反向的：写了 `=of` 想关的人不该被静默顶替。告警只打一次（每轮会读多次）。
-    """
+    """读三态开关；非法值按 shadow 处理（值只在这里解释一次）。"""
     global _invalid_mode_warned
     mode = (os.environ.get(MODE_ENV) or "on").strip().lower()
     if mode in ("off", "shadow", "on"):
@@ -61,12 +40,7 @@ _COMPOUND_INSTRUCTIONS = (
 
 @dataclass(frozen=True)
 class JevHint:
-    """一次分诊的结果。`choice` 是路由标签（不是 worker 名），转换归调用方。
-
-    `compound_p` 是 noul 的**原始概率**（is_compound 是它的 >0.5 二值化）。
-    直答判定要看原始值：复合题漏判代价不对称（评审第 2 条），单意图直答必须
-    要求**强**单意图证据（p ≤ 0.2），0.2~0.5 是灰区 —— 灰区回落。
-    """
+    """一次分诊的结果。`choice` 是路由标签（不是 worker 名），转换归调用方。"""
 
     choice: str
     confidence: float

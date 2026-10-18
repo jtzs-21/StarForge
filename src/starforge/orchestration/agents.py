@@ -1,8 +1,4 @@
-"""专家 Agent 定义：create_agent 创建 + agent 构建函数。
-
-本文件只负责"每个专家 Agent 怎么构建"（模型/工具/中间件/提示词），
-工具定义在 tools/*_tools.py，图编排在 multiagent.py。
-"""
+"""专家 Agent 定义：create_agent 创建 + agent 构建函数。"""
 
 import httpx
 from langchain.agents import create_agent
@@ -21,35 +17,7 @@ from starforge.tools.web_tools import fetch_web_page, search_web
 
 
 def _build_llm(thinking: bool = True) -> ChatDeepSeek:
-    """构建 LLM。`thinking=False` 关掉思考模式。
-
-    关掉的方式是 `extra_body={"thinking": {"type": "disabled"}}` —— 这个字段名与结构体
-    形状是**实测探出来的**（`thinking=False` 会被 API 拒 422 并回显 "expected struct
-    ThinkingOptions"，`chat_template_kwargs` / `enable_thinking` / `thinking_budget` 那些
-    常见写法一律无效）。
-
-    **谁该关思考**（2026-09-20 实测后定的，不是照默认值）：
-
-    - **总指挥**（见 multiagent._build_team_graph）必须关，且与技术无关：它是**唯一**
-      会把多轮 assistant 消息连起来喂回去的调用点，而 thinking 模式要求历史里每一条
-      assistant 消息都是模型自己产出的 —— 库的"交接回执"和 worker 产出都是拼出来的，
-      必然不满足，直接 400。
-    - **单轮直调的那几处**（compose / reviewer / safety_gate / memory_postprocess /
-      summarize）也该关，理由是**实测的耗时**：这些调用要么只吐一份小输出（评审的
-      JSON 判定）、要么是把已有内容重写一遍（合成），而思考模式会先在推理 token 上
-      烧掉几十秒。同一道复合题 A/B：`compose` 43.1s → **7.4s**、`reviewer` 13.6s →
-      **1.0s**，整轮 110.3s → **54.6s**（省掉整整一半）。这些点以前开着思考**只是
-      沿用了默认值** —— 关总指挥的真实理由（躲 400）根本不适用于它们，从没量过值不值。
-    - **闲聊助手**也关（multiagent `_build_workers`）：它产出的是寒暄式的一句话，
-      思考没有可贡献的地方。
-    - **两个记忆 agent**（`build_memory_creator` / `build_memory_updater`）也关：
-      它们只做"压缩 / 合并"这一件事，而且跑在**后台线程**里（答案早返回了），
-      思考只会白烧 token。
-    - **五个研究型专家保持开着**（researcher / science_teacher / celebrity / observer /
-      data_researcher），`safety_guard` 也保持开着（拒绝是合规相关的输出）。它们产出的是
-      用户真正读的正文，思考对质量的贡献没有量过 —— 要动得先有一组质量对照。
-      **代价是团队那 50 秒**（见 `docs/changes/2026-09-20-多部分并行.md` 的"未做"一节）。
-    """
+    """构建 LLM。`thinking=False` 关掉思考模式。"""
     extra = {} if thinking else {"extra_body": {"thinking": {"type": "disabled"}}}
     return ChatDeepSeek(
         model=settings.deepseek_model,
@@ -162,12 +130,7 @@ def researcher_prompt(enable_search: bool) -> str:
 
 
 def build_researcher(*, middleware, state_schema=None, name=None):
-    """构建研究员 agent。
-
-    工具**始终给全**：记忆回答版由上下文中间件在运行时把工具裁成空
-    （见 `multiagent._team_context`），而不是建两个 agent 二选一 ——
-    提示词同理，两者必须一起换，所以只能由同一个地方决定。
-    """
+    """构建研究员 agent。"""
     return create_agent(
         model=_build_llm(),
         tools=[search_web, fetch_web_page, get_date_info],
@@ -227,22 +190,7 @@ def build_data_researcher(*, middleware, state_schema=None, name=None):
 
 
 def build_memory_creator():
-    """记忆创建专家：**把长回答压缩成精炼摘要**，再调 `memory_save` 落库。
-
-    **2026-09-12 从 `43da9e7^` 原样取回**，同时恢复 `tools/memory_tools.py`。
-
-    它为什么必须存在（这是恢复它的理由）：它是**压缩层**。换回 mem0 之后，
-    长回答由 `save_research` 直接 `split_text` 切块喂给 `add(infer=True)`，
-    mem0 的提示词写着 "When in doubt, extract"，于是实测**一个问题沉淀了 44 条**，
-    里面混着 Markdown 标题（`## 🔍 主要发现`）和来源 URL 行。
-    原版之所以没这个问题，就是因为长回答先在这里被压成一小段摘要，
-    `save_research` 拿到的是短文本、切不出多块。
-
-    `43da9e7` 删它时的理由是"creator 压缩 + mem0 再抽一层，两层都不可控"——
-    那个批评针对的是**当时把落库决策交给 mem0**（它会翻成英文、把时效当知识存）。
-    现在落库那层已经由 `save_research` 的 `_EXTRACT_INSTRUCTIONS` 约束住了
-    （中文/时效/不泛化），所以这里只留"压缩"这一个职责。
-    """
+    """记忆创建专家：**把长回答压缩成精炼摘要**，再调 `memory_save` 落库。"""
     model = _build_llm(thinking=False)
     return create_agent(
         model=model,
@@ -260,11 +208,7 @@ def build_memory_creator():
 
 
 def build_memory_updater():
-    """记忆更新专家：把旧记忆与新内容**合并**成一个更完整的版本再落库。
-
-    同样从 `43da9e7^` 取回。合并而非替换 —— 与 mem0 的 ADD-only 模型一致
-    （`multiagent._memory_updater_worker` 不再删除旧条目）。
-    """
+    """记忆更新专家：把旧记忆与新内容**合并**成一个更完整的版本再落库。"""
     model = _build_llm(thinking=False)
     return create_agent(
         model=model,

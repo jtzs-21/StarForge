@@ -1,17 +1,4 @@
-"""记忆质量度量 —— 衡量"一次回答沉淀出了什么记忆"。
-
-**为什么需要**：改记忆提取之前必须先有基线。没有度量时只能凭"我觉得这样更合理"
-下手——2026-09-10 就是这么栽的：给 mem0 加了一句"别存时效数据"的约束，结果提取
-变空、触发兜底存了整段原文，比不改更糟。那次失败的不是提示词，是**没有数字**。
-
-**度量对象**是写入路径的产出：给定固定输入 → 跑真实写入 → 读回沙箱里的记忆条目
-→ 按"留住了什么 / 混进了什么"打分。
-
-**权重在 v1 冻结**。看着结果调权重，等于把度量变成自我实现的预言。要改就新开版本号。
-
-**沙箱安全**：所有实验跑在独立的 Milvus 集合（`memq_` 前缀）上，退出即 drop。
-`sandbox()` 里的前缀闸保证——任何情况下都不可能 drop 到生产库 `starforge_memory`。
-"""
+"""记忆质量度量 —— 衡量"一次回答沉淀出了什么记忆"。"""
 import json
 import logging
 import re
@@ -87,21 +74,7 @@ def _safe_name(s: str) -> str:
 
 @contextmanager
 def sandbox(name: str, keep: bool = False):
-    """把 starforge.sources.memory 临时指向沙箱集合，退出时还原并 drop。
-
-    **进和出都必须 `M.reset_memory()`**（2026-09-12 换回 mem0 后新增）：
-    mem0 的 `Memory` 实例在**构造时**就把 `collection_name` 固定下来了，
-    只改 `M.COLLECTION` 这个模块级变量**对它无效** —— 不重置的话，沙箱里
-    每一次写入都会落到**生产集合**上。
-    （直连 Milvus 的时代没这个问题：那时集合名是每次调用现读现传的，
-    所以旧注释写着"只需改 COLLECTION 即可"。换回 mem0 后那句话不再成立。）
-
-    这个失败模式是**最危险的一种**：它不报错，只是把 fixture 写进真实记忆库，
-    而 fixture 的主题（黑洞事件视界、卡尔·萨根…）恰恰是真人会问的话题。
-    下面的 `assert M.COLLECTION != PROD_COLLECTION` 拦不住它（那个变量确实变了）。
-
-    安全闸：只 drop 名字带 `memq_` 前缀的集合——即使逻辑出错也不会碰到生产库。
-    """
+    """把 starforge.sources.memory 临时指向沙箱集合，退出时还原并 drop。"""
     import starforge.sources.memory as M
 
     if not name.startswith(SANDBOX_PREFIX):
@@ -137,17 +110,7 @@ def _flush_cache() -> None:
 
 
 def write_fixture(fixture: MemFixture, uid: str, mock: bool = False) -> list[str]:
-    """跑真实写入，返回沙箱里读回的记忆正文。
-
-    接缝选 `multiagent._memory_creator_worker`（生产里"沉淀一次回答"的真实入口，
-    `memory_creator_node` 只是把它丢进后台线程）。选它而不是 `save_research`，
-    是为了让改造前后同口径——它内部的实现换过三轮（creator agent 压缩 + mem0 抽取
-    → extract_memories 自建提炼 + Milvus 直连 → **mem0 `add(infer=True)`，2026-09-12**），
-    但入口没变，数字才可比。
-
-    mock：跳过 LLM，直接把原文当记忆写入。它必然过不了 compression_ok——
-    正好用来验证打分代码抓得住"不提炼、原样存"这条降级路径。
-    """
+    """跑真实写入，返回沙箱里读回的记忆正文。"""
     import starforge.orchestration.multiagent as MA
     from starforge.sources.memory import list_research, save_research
 
@@ -190,16 +153,7 @@ def _cjk_ratio(s: str) -> float:
 
 
 def language_drift(fixture: MemFixture, stored: list[str]) -> bool:
-    """中文素材被存成了非中文。
-
-    这是诊断项，**不参与打分**（权重 v1 已冻结）。单列出来的理由：它一旦发生，
-    durable_recall 会跟着塌——中文判分点对不上英文正文——但根因是语言漂移而非
-    "知识丢了"，不区分开会让人误判成提取不全。
-
-    实测（2026-09-11）：mem0 的 infer=True 把整段中文传记存成了英文句子，
-    正是其官方文档记录的"约 30% 中文记忆被翻译成英文"。中文用户用中文提问、
-    检索的却是英文记忆，语义匹配必然偏弱。
-    """
+    """中文素材被存成了非中文。"""
     if _cjk_ratio(fixture.input) < 0.3 or not stored:
         return False
     return _cjk_ratio(" ".join(stored)) < 0.3
@@ -254,11 +208,7 @@ def _judge(rubric: str, material: str, stored: list[str]) -> dict | None:
 
 
 def score(fixture: MemFixture, stored: list[str], use_judge: bool = True) -> dict:
-    """给一次运行打分。返回 0-1 的总分 + 逐项明细。
-
-    确定性前置闸：出现工具叙述或编造、或一条都没存 → 直接判 0，不再调 judge。
-    理由：这种输出已经明确是坏的，再花 token 精判是浪费；且让失败保持刺眼。
-    """
+    """给一次运行打分。返回 0-1 的总分 + 逐项明细。"""
     detail: dict = {"n_stored": len(stored), "stored": stored,
                     "language_drift": language_drift(fixture, stored)}
 

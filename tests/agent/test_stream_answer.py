@@ -1,9 +1,4 @@
-"""SSE 流式的过滤规则（全部离线，用假图喂事件，不调 LLM）。
-
-`stream_mode="messages"` 流的是 **token 级增量**（平均 1.7 字/块），所以"按块"的过滤作用
-在词一级上：逐块套 `_is_process_text` 会删掉正文中间的常用词，**且没有任何提示**
-（"大红斑正在缩小" → "大红斑缩小"）。
-"""
+"""SSE 流式的过滤规则（全部离线，用假图喂事件，不调 LLM）。"""
 import asyncio
 
 from starforge.orchestration.multiagent import _is_parallel_branch, _owner_of, stream_answer
@@ -46,10 +41,7 @@ def _main(content, node):
     return ((), "messages", (_Msg(content=content), {"langgraph_node": node}))
 
 def _progress(name, path=("researcher:run-1",), content=None):
-    """一条**进度自定义事件** —— 由中间件 `emit_progress` 发出，与路径形状无关。
-
-    `content=None` 表示"工具开始"（tool_start），给了内容表示"工具结束"（tool_result）。
-    """
+    """一条**进度自定义事件** —— 由中间件 `emit_progress` 发出，与路径形状无关。"""
     if content is None:
         return (path, "custom", {"progress": "tool_start", "name": name})
     return (path, "custom", {"progress": "tool_result", "name": name, "content": content})
@@ -64,9 +56,7 @@ def _text(events):
     return "".join(ev["delta"] for ev in events if ev.get("delta"))
 
 def test_midanswer_common_words_are_not_dropped():
-    """正文中间的 "正在"/"现在" 这类词不能被删 —— token 级过滤删掉的是词，
-    用户看到的是残缺句子却没有任何错误提示，比报错难发现得多。
-    """
+    """正文中间的「正在」这类词不能被删（删了用户看到残句且无提示）。"""
     events = asyncio.run(_collect([
         _sub("木星"), _sub("大红斑"), _sub("正在"), _sub("缩小"), _sub("。"),
     ]))
@@ -84,9 +74,7 @@ def test_leading_process_text_is_dropped():
     assert "我来搜索" not in _text(events), f"过程话没被挡掉: {_text(events)!r}"
 
 def test_only_first_chunk_is_filtered():
-    """过滤只作用于每条路径的第一个块 —— 代价是跨多个块的过程话（"我来" + "搜索"）
-    可能漏出去，这是**有意选择**：漏一句过程话比删掉正文里的词轻得多。
-    """
+    """过滤只作用于每条路径的第一个块 —— 代价是跨多个块的过程话（"我来" + "搜索"）"""
     events = asyncio.run(_collect([
         _sub("木星"),   # 第一块不是过程话 → 之后一律放行
         _sub("正在"),
@@ -111,12 +99,7 @@ def test_memory_subagent_is_always_excluded():
     assert _text(events) == "正文"
 
 def test_main_graph_process_nodes_are_excluded():
-    """主图上除 compose 外的节点输出都不进正文。
-
-    summarize / reviewer / memory_postprocess / profile_updater 都是过程节点：
-    它们的话（对话摘要、评审 JSON、记忆决策）混进正文会让用户看到一份夹着内部
-    判断的答案。**闲聊不再是主图节点** —— 它现在是团队里的一个 worker。
-    """
+    """主图上除 compose 外的节点输出都不进正文。"""
     events = asyncio.run(_collect([
         _main("这是压缩后的对话摘要", "summarize"),
         _main('{"pass":true,"comment":""}', "reviewer"),
@@ -131,20 +114,14 @@ def test_initial_status_is_always_emitted():
     assert events and events[0].get("status"), f"没有初态事件: {events}"
 
 def test_tool_start_emits_status_not_content():
-    """工具**开始**推一条进度提示，正文不受影响。
-
-    进度现在是中间件显式发的自定义事件，**不再从 `tool_call_chunks` 反推** ——
-    反推那套要按命名空间判归属，而并行分支的命名空间里没有专家名（`('team','1')`），
-    整条会被丢掉（实测用户对着 98.5 秒空白）。显式事件与路径形状无关。
-    """
+    """工具**开始**推一条进度提示，正文不受影响。"""
     events = asyncio.run(_collect([_progress("search_web"), _sub("正文")]))
     assert any("搜索" in (ev.get("status") or "") for ev in events), f"没有搜索进度提示: {events}"
     assert _text(events) == "正文"
 
 
 def test_one_tool_call_yields_exactly_one_status():
-    """一次工具调用只推一条进度 —— 去重现在是**中间件的天然属性**（每次调用发一次），
-    不再需要流式层自己拿 `工具名:id` 去记集合。"""
+    """一次工具调用只推一条进度。"""
     events = asyncio.run(_collect([_progress("search_web")]))
     assert sum(1 for ev in events if "搜索" in (ev.get("status") or "")) == 1, f"{events}"
 
@@ -177,20 +154,13 @@ def _expert(content, node="researcher"):
             (_Msg(content=content), {"langgraph_node": "model", "lc_agent_name": node}))
 
 def _expert_echo(content):
-    """专家的产出回填成 `ToolMessage`（`node == 'tools'`）—— **和上面是同一份正文**。
-
-    不滤掉的话，同一段正文会流两遍（一遍流式、一遍整块）。
-    """
+    """专家的产出回填成 `ToolMessage`（`node == 'tools'`）—— **和上面是同一份正文**。"""
     return (("team:run-1",), "messages",
             (_Msg(content=content, type="tool"),
              {"langgraph_node": "tools", "lc_agent_name": "supervisor"}))
 
 def _think(text, node="researcher"):
-    """一条**专家的思考增量**。
-
-    `content` 必须为空 —— 真实的纯思考块就是这样，塞了 content 就测不到那道
-    "空内容就跳过"的闸门，而思考帧正是死在那道闸门里。
-    """
+    """一条**专家的思考增量**。"""
     return (("team:run-1", "tools:run-3"), "messages",
             (_Msg(content="", additional_kwargs={"reasoning_content": text}),
              {"langgraph_node": "model", "lc_agent_name": node}))
@@ -200,11 +170,7 @@ def _compose(content):
 
 
 def test_multi_part_hides_expert_bodies():
-    """多部分请求：各专家的半成品正文一律不流，用户只看到末尾合成的**一份**答案。
-
-    判据是总指挥自己调的 `declare_parts`，不是数专家个数 —— 中间正文必须在流出去
-    **之前**就决定压不压，等末尾统计已经收不回了。
-    """
+    """多部分请求：各专家的半成品正文一律不流，用户只看到末尾合成的**一份**答案。"""
     events = asyncio.run(_collect([
         _declared(2),
         _expert("这是研究员的半成品正文"),
@@ -215,8 +181,7 @@ def test_multi_part_hides_expert_bodies():
 
 
 def test_multi_part_announces_part_count():
-    """声明部分数时推一条汇总进度 —— 中间正文被压，这条是唯一能让用户知道
-    "这次要跑几个部分"的信号。"""
+    """多部分请求推一条汇总进度（中间正文被压，用户全靠这条知道进度）。"""
     events = asyncio.run(_collect([_declared(2), _expert("半成品"), _compose("合成")]))
     assert any("2 个部分" in (ev.get("status") or "") for ev in events), f"{events}"
 
@@ -233,11 +198,7 @@ def test_multi_part_keeps_tool_progress_during_the_run():
 
 
 def test_supervisor_own_messages_never_reach_the_user():
-    """总指挥的话一律不放行 —— 最终答案由 compose 组装，它写的那份是要丢掉的那份。
-
-    放行的后果是**两份答案**：先是总指挥自己写的一版，再是 compose 合成的另一版，
-    用户看到同一件事被说了两遍。
-    """
+    """总指挥的话一律不放行 —— 最终答案由 compose 组装，它写的那份是要丢掉的那份。"""
     events = asyncio.run(_collect([
         _sup_node("研究木星大红斑的进展。"),          # 交接前的任务说明
         _expert("研究员报告正文"),
@@ -270,11 +231,7 @@ def test_declared_one_part_still_streams_expert_body():
 
 
 def test_summarize_before_declare_does_not_lock_in_single_part():
-    """supervisor 之前还有出 LLM 的主图节点（summarize 轮满 10 才跑）。
-
-    若在声明到达前就把"1 个"钉死并缓存，后面真来的多部分请求就不再压制 ——
-    症状只是"中间正文多流了一段"，极难联想到是这里。
-    """
+    """supervisor 之前还有出 LLM 的主图节点（summarize 轮满 10 才跑）。"""
     events = asyncio.run(_collect([
         _main("这是压缩后的对话摘要", "summarize"),
         _declared(2),
@@ -291,8 +248,7 @@ def _tool_event(name, content, node="researcher"):
     return _progress(name, path=(f"{node}:run-1",), content=content)
 
 def test_tool_result_frame_reports_success():
-    """工具跑完要报结果 —— 只报"正在搜"、把结果整条丢弃的话，
-    搜索失败在界面上完全不可见。"""
+    """工具跑完要报结果（只报进行中会让搜索失败不可见）。"""
     events = asyncio.run(_collect([
         _tool_event("search_web", "- 标题一: https://a\n摘要\n- 标题二: https://b\n摘要"),
     ]))
@@ -347,9 +303,7 @@ _USAGE = dict(input_tokens=1000, output_tokens=120,
               input_token_details={"cache_read": 710})
 
 def test_usage_frame_is_emitted_from_an_empty_chunk():
-    """用量挂在**内容为空**的块上，必须先于"内容为空就跳过"处理，否则底部状态条
-    永远是 0 —— 数据其实一直流过来了。
-    """
+    """用量挂在内容为空的块上也要发帧（必须先于跳过处理）。"""
     events = asyncio.run(_collect([_sub("正"), _usage_event(**_USAGE), _sub("文")]))
     usages = [ev["usage"] for ev in events if ev.get("usage")]
     assert usages, f"用量帧没发出: {events}"
@@ -400,9 +354,7 @@ def test_usage_absent_is_silent():
     assert not [ev for ev in events if ev.get("usage")]
 
 def test_tool_time_is_not_counted_as_model_time():
-    """第二轮模型耗时不能把中间的**工具耗时**算进去 —— 不重置计时起点的话，一次 30 秒的
-    联网会被记成模型的生成耗时，状态条上显示一个不可能的高 tok/s。
-    """
+    """第二轮模型耗时不能把工具耗时算进去（要重置计时起点）。"""
     class _GraphWithSlowTool:
         async def astream(self, *a, **kw):
             yield _sub("第一轮模型输出")
@@ -453,11 +405,7 @@ def _run(graph):
     return out
 
 def test_parallel_tools_report_one_span_not_a_sum():
-    """并行的一批工具只报**一段**墙钟时间。
-
-    每个工具单独计时再让前端相加，三个并行 250ms 的搜索会被记成 750ms；只记第一个又让
-    其余全是 0。取"这一批从派发到最后一个返回"，并行自然只算一次 —— 也正是用户等的那段。
-    """
+    """并行的一批工具只报**一段**墙钟时间。"""
     events = _run(_GraphWithParallelTools())
     spans = [ev["tool_time"] for ev in events if "tool_time" in ev]
     assert len(spans) == 1, f"一批工具报了 {len(spans)} 段时间，应当只有一段: {spans}"
@@ -491,12 +439,7 @@ def test_no_tool_time_when_no_tool_ran():
 # 命名空间的链长跟着变。归类只看"团队里的哪个节点"，换实现方式时才知道该不该动这里。
 
 def test_owner_is_read_from_metadata_not_from_the_namespace():
-    """**主判据**：归属读 metadata 的 `lc_agent_name`。
-
-    这是 subagents pattern 逼出来的 —— 专家是被总指挥**当工具**调起来的，命名空间链
-    实测是 `('team:x', 'tools:<tool_call_id>')`，**里面根本没有专家名**；照旧版取第二段
-    会得到 `'tools'`，所有专家正文都被静默丢掉（用户对着空白等，且不报错）。
-    """
+    """**主判据**：归属读 metadata 的 `lc_agent_name`。"""
     assert _owner_of(("team:run-1", "tools:run-2"),
                      {"lc_agent_name": "researcher"}) == "researcher"
     # 再深几层也一样 —— metadata 与嵌套层级无关
@@ -514,13 +457,7 @@ def test_expert_body_survives_a_deep_worker_path():
     assert _text(events) == "专家正文", f"专家正文被过滤掉了: {_text(events)!r}"
 
 def test_expert_output_echo_does_not_stream_twice():
-    """**回归闸**：专家的产出会以**两条**消息走过流。
-
-    一条是它自己模型逐字吐的（`AIMessageChunk`，放行），另一条是它的正文作为
-    `ToolMessage` 回填进总指挥历史的（`node == 'tools'`，`lc_agent_name == 'supervisor'`）。
-    **两条内容一模一样**，不滤掉第二条就会让正文流两遍 —— 而用户看到的是自己的答案
-    被完整重复了一次。
-    """
+    """**回归闸**：专家的产出会以**两条**消息走过流。"""
     events = asyncio.run(_collect([
         _expert("研究员报告正文"),
         _expert_echo("研究员报告正文"),
@@ -543,15 +480,7 @@ def test_supervisor_body_stays_hidden():
 # 实测复合题里专家跑了 90 秒、调了十几次工具，用户**连一句"正在搜索"都看不到**。
 
 def test_parallel_branch_is_recognized_by_shape_not_by_name():
-    """并行分支与串行分支**只能按命名空间形状分**，两者都带的是专家名。
-
-    实测的两条路：
-
-    | 路径 | 第二段 |
-    |---|---|
-    | 串行（专家被当**工具**调） | `tools` |
-    | 并行（`asyncio.gather` **直接**调） | 任务序号 `'1'` / `'2'` |
-    """
+    """并行分支与串行分支**只能按命名空间形状分**，两者都带的是专家名。"""
     assert _is_parallel_branch(("team:abc", "1")) is True
     assert _is_parallel_branch(("team:abc", "2")) is True
     # 串行那条路不能被误判成并行 —— 误判会把专家的正文压掉，用户看到空白
@@ -574,12 +503,7 @@ def test_parallel_branch_progress_reaches_the_user():
 
 
 def test_parallel_branch_body_is_suppressed():
-    """并行分支的**正文**要压掉：那条路只可能是多部分，用户等的是合成本。
-
-    这也是多部分唯一可靠的判据 —— `declare_parts` 那句回执进不了流（它是工具返回的
-    `Command.update` 里的消息，消息流不发 Command 的 update），所以按 `declared_parts`
-    判永远判不出来。
-    """
+    """并行分支的**正文**要压掉：那条路只可能是多部分，用户等的是合成本。"""
     events = asyncio.run(_collect([
         (("team:run-1", "1"), "messages", (_Msg(content="专家半成品正文"), {})),
     ]))
@@ -600,11 +524,7 @@ def test_thinking_frame_streams_before_answer():
 
 
 def test_chunk_with_thinking_and_content_yields_both():
-    """同一 chunk 两样都有：必须是**两次 yield**（先思考后正文）。
-
-    合成 `{"thinking":..., "delta":...}` 双键帧的话，前端 store 是 if/else-if 链、
-    只认第一个匹配的分支，delta 会整帧丢失 —— 用户看到思考却等不到答案。
-    """
+    """同一 chunk 两样都有：必须是**两次 yield**（先思考后正文）。"""
     ev = (("team:run-1", "tools:run-3"), "messages",
           (_Msg(content="最终答案", additional_kwargs={"reasoning_content": "草稿"}),
            {"langgraph_node": "model", "lc_agent_name": "researcher"}))
@@ -614,10 +534,7 @@ def test_chunk_with_thinking_and_content_yields_both():
 
 
 def test_multi_part_still_streams_thinking():
-    """多部分只压**正文**，思考帧照常放行 —— 与 status / 工具行同一条规则。
-
-    这段正好是用户最长时间看不到任何内容的时候，思考是唯一能证明"还在干活"的信号。
-    """
+    """多部分只压**正文**，思考帧照常放行 —— 与 status / 工具行同一条规则。"""
     events = asyncio.run(_collect([
         _declared(2),
         _think("中间这个专家的推理"),
@@ -629,12 +546,7 @@ def test_multi_part_still_streams_thinking():
 
 
 def test_thinking_does_not_consume_process_text_check():
-    """思考不许写脏 `_lead_done`。
-
-    `_is_process_text` 的词表（我来/正在/让我…）是给**正文首块**用的，思考里大量
-    命中 —— 让思考走那道判定，不但会把整段思考当过程话吞掉，还会把该路径标成
-    "已查过"，真正的正文首块从此失去检查，过程话就漏进答案了。
-    """
+    """思考不许写脏 `_lead_done`。"""
     events = asyncio.run(_collect([
         _think("我来分析一下这个问题"),
         _sub("我来搜索一下"),

@@ -1,19 +1,10 @@
-"""记忆隔离开关 `_MEMORY_PERSIST` / `set_memory_persistence` 的测试。
-
-这是"测评答案不沉淀进长期记忆库"的关键：关闭时 _memory_creator_worker /
-_memory_updater_worker / profile_updater_node 必须直接跳过，不写任何东西。若改坏
-（比如忘了开关判断），测评又会把答案写进 Milvus → 下次命中记忆 → 不联网 → 失真。
-
-> ⚠️ **桩必须打在真正的调用点上，并且要断言"被调用了几次"** —— 桩一旦没打中，测试
-> 就不再是"测试通过"，而是**真的跑 LLM agent 往生产集合写入**，下面两个 agent
-> **必须**被打桩就是为这个。
-"""
+"""记忆隔离开关 `_MEMORY_PERSIST` / `set_memory_persistence` 的测试。"""
 
 import starforge.orchestration.multiagent as ma
 import starforge.sources.memory as M
 
 class _FakeAgent:
-    """假记忆 agent：记下被调用几次、收到什么提示词。**不跑 LLM、不写库。**"""
+    """假记忆 agent：记下被调用几次、收到什么提示词（不跑 LLM、不写库）。"""
 
     def __init__(self):
         self.calls: list[str] = []
@@ -68,12 +59,7 @@ def test_creator_worker_forwards_harvested_sources(monkeypatch):
     assert seen.get("topic") == "银河"
 
 def test_updater_never_deletes_old_memories(monkeypatch):
-    """更新记忆**不删任何东西** —— 交给 mem0 自己去重，别加回先删后写。
-
-    `memory_save` 工具本体只有 `save_research(topic, content)`，updater agent 说"覆盖
-    存入"，机制上只是再用同一个 topic 落一次。"更新"由 mem0 自己的两层实现（Phase 1
-    取已有记忆喂给提炼 LLM + 写入前 md5 去重）；`delete_research` 不在更新路径上。
-    """
+    """更新记忆**不删任何东西** —— 交给 mem0 自己去重，别加回先删后写。"""
     _, updater = _stub_agents(monkeypatch)
     calls = {"deleted": 0}
     # 两条删除路径全盯住：领域函数 + store 的删除原语
@@ -92,11 +78,7 @@ def test_updater_never_deletes_old_memories(monkeypatch):
     assert "旧内容" in updater.calls[0], "没把旧记忆传给 agent"
 
 def test_memory_save_reports_zero_without_raising(monkeypatch):
-    """`save_research` 返回 0 条是**正常结果**，不是失败。
-
-    "0 条"的判断与日志在 `memory_save` 工具里（只有它拿得到返回值，上层隔着一次
-    agent 调用看不到）。这里锁住它不抛异常 —— 工具抛异常会让整个 agent 轨迹失败。
-    """
+    """`save_research` 返回 0 条是**正常结果**，不是失败。"""
     import starforge.tools.memory_tools as T
 
     monkeypatch.setattr(T, "save_research", lambda *a, **k: 0)
@@ -144,11 +126,7 @@ def test_delete_profile_removes_exactly_that_key(monkeypatch, tmp_path):
 
 
 def test_delete_missing_profile_returns_zero(monkeypatch, tmp_path):
-    """删一个不存在的 key 返回 0、不抛 —— "本来就没有"是正常结果不是失败。
-
-    注意这与 `delete_profile` **不就地 catch** 并不矛盾：SQL 出错会照常抛给
-    router 填进 error 字段；返回 0 只表示"没有这一行"。
-    """
+    """删一个不存在的 key 返回 0、不抛 —— "本来就没有"是正常结果不是失败。"""
     _to_temp_profile_db(monkeypatch, tmp_path)
     M.save_profile("家乡", "武汉")
     assert M.delete_profile("从没存在过") == 0
@@ -156,12 +134,7 @@ def test_delete_missing_profile_returns_zero(monkeypatch, tmp_path):
 
 
 def test_deleted_profile_can_be_saved_again(monkeypatch, tmp_path):
-    """删完之后用户再提一次，会被重新记回来 —— 这是**已知且接受**的行为。
-
-    已定决策：不做墓碑。能让画像复活的唯一现实路径就是用户自己重提（助手侧不会
-    导致复活：画像删了就不在 prompt 里，它不会再复述）。这条测试把该决策钉住，
-    免得将来有人"顺手"加墓碑，却不知道当初为什么不要。
-    """
+    """删完之后用户再提一次，会被重新记回来 —— 这是**已知且接受**的行为。"""
     _to_temp_profile_db(monkeypatch, tmp_path)
     M.save_profile("家乡", "武汉")
     assert M.delete_profile("家乡") == 1

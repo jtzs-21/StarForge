@@ -1,7 +1,4 @@
-"""NASA 数据工具（LangChain @tool 定义）：每日天文图 + 近地天体。
-
-数据获取在 nasa.py，这里是 agent 可调用的工具层。
-"""
+"""NASA 数据工具（LangChain @tool 定义）：每日天文图 + 近地天体。"""
 
 from langchain_core.tools import tool
 

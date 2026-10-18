@@ -38,11 +38,7 @@ class MemoryProfileResponse(BaseModel):
 
 
 class MemoryProfileDeleteResponse(BaseModel):
-    """按 key 删除用户画像的结果。
-
-    字段是 `key` 而不是 `topic` —— 不复用 `MemoryDeleteResponse`：那是主题维度，
-    混用会让 response_model 与实际载荷对不上。
-    """
+    """按 key 删除用户画像的结果。"""
 
     key: str
     deleted: int
@@ -50,7 +46,7 @@ class MemoryProfileDeleteResponse(BaseModel):
 
 
 class MemoryListResponse(BaseModel):
-    """列出数据库所有数据"""
+    """列出数据库所有数据。"""
     memories: list[dict]
     total: int
     error: str | None = None
@@ -65,14 +61,7 @@ class MemoryTopicsResponse(BaseModel):
 
 
 class MemoryTopicDetailResponse(BaseModel):
-    """指定主题的记忆明细 + 该主题的来源。
-
-    来源是**主题级**的一份（不再是每条记忆各挂一份，那会产生 81.6% 的重复）。
-
-    三个字段都**必须有默认值**：下面 except 分支用
-    `MemoryTopicDetailResponse(topic=..., memories=[], total=0, error=...)` 构造降级响应，
-    写成必填会让本该优雅返回空列表的路径抛 ValidationError 变成 500。
-    """
+    """指定主题的记忆明细 + 该主题的来源。"""
 
     topic: str
     memories: list[dict]

@@ -1,6 +1,4 @@
-"""记忆链路已定位的缺陷：全部离线，用假对象替掉 LLM / Milvus / Redis；
-每条测试都对应一个"用户能观察到"的后果。
-"""
+"""记忆链路已定位缺陷的回归测试（全部离线，假对象替掉 LLM / Milvus / Redis）。"""
 
 import asyncio
 import starforge.orchestration.multiagent as MA
@@ -19,10 +17,7 @@ class _FakeLLM:
         return self.invoke(_prompt)
 
 def test_memory_postprocess_returns_topic(monkeypatch):
-    """LLM 已经在 JSON 里给了 topic，节点却只返回 save_type/profiles —— 白算：
-    memory_creator 拿不到主题，只能让下游 LLM 现编一个，同一话题每次生成不同 topic，
-    按主题失效缓存/删除都会漏。
-    """
+    """LLM 给的 topic 必须透传（丢了下游会现编主题，缓存失效/删除都漏）。"""
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM(
         '{"save_type":"new","topic":"木星大红斑","profiles":[]}'))
     state = MA.AgentState(request="木星大红斑是什么", answer="它是一个反气旋风暴")
@@ -40,11 +35,7 @@ def test_agent_state_has_topic_field():
 # 下面锁的是**兜底行为本身**：解析不出来时该怎么办，是每个节点的语义决定，不是解析器的。
 
 def test_team_falls_back_to_chat_when_nothing_was_handed_off():
-    """总指挥一个专家都没派 → next 回落 chat，而不是让图上取不到节点名。
-
-    它的职责从"输出一个 JSON 路由"变成了"调交接工具"，但**兜底方向必须一样**：
-    认不出任何交接时给一个合法路由，别让整轮问答中断。
-    """
+    """总指挥一个专家都没派 → next 回落 chat，而不是让图上取不到节点名。"""
     from langchain_core.messages import AIMessage
 
     # 还原不出任何交接回执 → 空轨迹（team_node 见到空轨迹就回落 chat）
@@ -54,19 +45,13 @@ def test_team_falls_back_to_chat_when_nothing_was_handed_off():
 
 
 def test_every_worker_maps_to_a_known_route():
-    """worker 名 → 路由标签必须一一对应且取值合法。
-
-    漏一个 worker：那一路的评测路由断言读到空串；多一个路由标签：说明映射表与
-    实际挂上去的 worker 分了叉。
-    """
+    """worker 名 → 路由标签必须一一对应且取值合法。"""
     assert set(MA._TEAM_WORKERS) == set(MA._WORKER_ROUTE)
     assert set(MA._WORKER_ROUTE.values()) == {
         "research", "teach", "person", "observe", "data", "chat", "refuse"}
 
 def test_memory_postprocess_skips_on_unparseable(monkeypatch):
-    """记忆决策解析不出来 → skip —— 保守方向不能反过来：写错（把寒暄/时效内容存进长期
-    记忆）比漏写难发现得多，漏写至少能在日志里看见（`[memory] 决策不沉淀` 那条日志的用处）。
-    """
+    """解析不出记忆决策时 skip（保守方向不能反过来）。"""
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _FakeLLM("我不确定该不该存。"))
     out = asyncio.run(MA.memory_postprocess_node(MA.AgentState(request="今晚天气怎么样")))
     assert out["save_type"] == "skip", f"未兜底: {out}"
@@ -101,9 +86,7 @@ def _search_patch(monkeypatch, fake):
     return M
 
 def test_search_uses_top_k_not_limit(monkeypatch):
-    """必须用 `top_k=` 而不是 `limit=` —— 后者会被 kwargs 静默吞掉；
-    filters 必须带 user_id，否则跨身份串记忆。
-    """
+    """检索必须用 top_k=（limit= 会被 kwargs 静默吞掉）。"""
     fake = _FakeMem()
     M = _search_patch(monkeypatch, fake)
     M.search_research("木星大红斑", limit=5, user_id="u1")
@@ -117,9 +100,7 @@ def test_search_uses_top_k_not_limit(monkeypatch):
     assert call.get("explain") is True, "explain=True 才拿得到 score_details.semantic_score"
 
 def test_search_retries_before_giving_up(monkeypatch):
-    """检索必须重试 3 次才降级为空 —— 网络抖动（连 embedding / 向量库偶发失败）时直接
-    放弃，会让本来能答的问答退化成"没有记忆"（进而去联网）；重试是廉价的。
-    """
+    """检索重试 3 次才降级为空（防网络抖动误判无记忆）。"""
     fake = _FakeMem(raises=RuntimeError("抖动"))
     M = _search_patch(monkeypatch, fake)
     monkeypatch.setattr(M.time, "sleep", lambda _s: None)   # 别真等 4 秒
@@ -127,20 +108,13 @@ def test_search_retries_before_giving_up(monkeypatch):
     assert len(fake.calls) == 3, f"应当重试 3 次，实际 {len(fake.calls)} 次"
 
 def test_search_degrades_to_empty_when_mem0_raises(monkeypatch):
-    """检索层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。
-
-    检索不到记忆会走联网兜底，空结果安全；抛异常会让整次问答失败 —— 记忆只是增强。
-    """
+    """检索层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。"""
     fake = _FakeMem(raises=RuntimeError("Milvus 挂了"))
     M = _search_patch(monkeypatch, fake)
     assert M.search_research("木星大红斑", user_id="u1") == []
 
 def test_search_drops_hits_below_min_score(monkeypatch):
-    """低于 min_score 的命中必须丢掉 —— 它是"记忆已覆盖→不联网"那道闸的输入。
-
-    阈值松掉的后果不是"多召回一点"，而是**弱相关记忆被当成已覆盖，agent 从此不联网、
-    一直答旧数据**；score 在 COSINE 度量下就是原始余弦（`milvus.py:195-198`），沿用 0.75 即可。
-    """
+    """低于 min_score 的命中必须丢掉 —— 它是"记忆已覆盖→不联网"那道闸的输入。"""
     fake = _FakeMem(results=[
         {"id": "a", "memory": "相关的", "score": 0.9, "metadata": {"topic": "木星"},
          "score_details": {"semantic_score": 0.9}},
@@ -155,11 +129,7 @@ def test_search_drops_hits_below_min_score(monkeypatch):
 # ── 缺陷 5：检索缓存键不含 user_id ─────────────────────────────────────────
 
 def test_search_cache_key_includes_user_id(monkeypatch):
-    """缓存键必须含 user_id —— 同一个 query 在不同身份下结果不同，不该共用缓存。
-
-    这条**必须把 `_get_memory` 也换掉**：不换的话 `search_research` 会去构造真的
-    mem0、连真的 Milvus，然后在异常降级里"通过" —— 靠失败路径变绿的测试其实什么都没测。
-    """
+    """缓存键必须含 user_id —— 同一个 query 在不同身份下结果不同，不该共用缓存。"""
     import starforge.sources.memory as M
     keys = []
 
@@ -174,9 +144,7 @@ def test_search_cache_key_includes_user_id(monkeypatch):
 # ── 缺陷 6：delete_research 把 topic 直接拼进 Milvus filter ────────────────
 
 def test_delete_research_escapes_quotes(monkeypatch):
-    """`filter=f'metadata["topic"] == "{topic}"'` —— topic 里的双引号会截断表达式；
-    构造得当还能让 filter 匹配到别的主题，删错数据。
-    """
+    """删除的 filter 表达式要转义 topic 里的双引号。"""
     import starforge.sources.memory as M
     seen = {}
 

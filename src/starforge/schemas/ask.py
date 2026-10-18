@@ -13,10 +13,6 @@ class AskResponse(BaseModel):
 
 
 class ThreadsExistRequest(BaseModel):
-    """批量问"这些会话在后端还有上下文吗"。
-
-    用例：会话列表只存在浏览器 localStorage，而检查点会因 TTL 到期整批消失 ——
-    那时前端界面上历史看着都在、agent 却失忆。前端拿这份结果标出"上下文已过期"。
-    """
+    """批量问"这些会话在后端还有上下文吗"。"""
 
     thread_ids: list[str] = Field(..., max_length=100, description="要查询的会话 id 列表")

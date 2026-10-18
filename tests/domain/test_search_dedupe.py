@@ -1,10 +1,4 @@
-"""搜索的并发去重（离线：桩掉 provider 与缓存，不联网）。
-
-LangGraph 的 ToolNode 把同一条 AIMessage 里的多个工具调用**并行**执行，而模型实测
-会在一批里连发好几个相同的 query（同一条 query 4 次，每次不同 call_id）。它们同时
-走到 `semantic_get`，此时第一个还没写回缓存，于是**全部 miss、全部打真实网络** ——
-语义缓存对并发重复完全无效，直接烧搜索配额。
-"""
+"""搜索的并发去重（离线：桩掉 provider 与缓存，不联网）。"""
 import re
 import threading
 import time
@@ -57,10 +51,7 @@ def _run_concurrently(fn, n):
     return out
 
 def test_same_query_in_one_batch_searches_once(counted):
-    """一批里连发的相同 query，只真正搜一次。
-
-    没有去重时这里是 4（并发全 miss）—— 正是实测到的浪费。
-    """
+    """一批里连发的相同 query，只真正搜一次。"""
     outs = _run_concurrently(lambda: W.search_web.invoke({"query": "木星大红斑 观测"}), 4)
     assert len(counted) == 1, f"同一 query 实际搜了 {len(counted)} 次: {counted}"
     # 归一化出口包裹的随机 nonce 再比：nonce 每次都不同（防页面伪造闭合标签），

@@ -1,18 +1,4 @@
-"""安全门×记忆加载的并行契约（离线：桩 LLM 与记忆，不联网）。
-
-`safety_gate_node` 把记忆加载（同步 Redis/Milvus，to_thread）与安全门判定
-（异步 LLM）放在同一个并行结构里 —— 分段基线实测两者串行合计 5.2~7.2s，
-与历史 TTFT 快照同量级，并行后应只剩 max。
-
-这里钉三件事：
-1. **真并发**：两路用 `threading.Event` 互等 —— 各自开跑后必须等到对方也开跑
-   才能继续。串行实现（无论先后顺序）会在 1s 内等不到对方而断言失败。
-   刻意**不用墙钟阈值**（如"0.25+0.25 必须 < 0.4"）：繁忙 CI、杀毒软件扫描、
-   低性能机器上真并行也会超时，那种断言只会偶发变红、还不证明重叠。
-2. **合并结果与 safe 路由语义**：记忆 dict 与门 dict 合并返回；safe 判定不写
-   next —— 路由照旧走 team。
-3. **快速失败**：记忆立即抛错时整个节点尽快抛（不等 LLM 判定跑完）。
-"""
+"""安全门×记忆加载的并行契约（离线：桩 LLM 与记忆，不联网）。"""
 
 import asyncio
 import threading
@@ -73,12 +59,7 @@ def test_gate_verdict_still_feeds_the_route(monkeypatch):
 
 
 def test_memory_failure_fails_fast_without_waiting_for_the_llm(monkeypatch):
-    """记忆立即失败 → 节点**尽快**抛错，不陪 LLM 判定等满几秒。
-
-    这是快速失败（FIRST_EXCEPTION + 取消另一路）的契约：旧的
-    `gather(return_exceptions=True)` 会等两路全完成才返回，慢的那路
-    （LLM）把错误报告拖到它的超时之后。
-    """
+    """记忆立即失败 → 节点**尽快**抛错，不陪 LLM 判定等满几秒。"""
 
     class SlowLLM:
         async def ainvoke(self, _prompt):
@@ -106,11 +87,7 @@ def test_memory_failure_fails_fast_without_waiting_for_the_llm(monkeypatch):
 
 
 def test_outer_cancellation_cancels_the_running_children(monkeypatch):
-    """**外层被取消**（用户按停止 / 客户端断开 / 图 deadline）时子任务不许变孤儿。
-
-    节点内 `await asyncio.wait()` 自己被取消时，正常路径的 `pending.cancel()`
-    根本走不到 —— 没有 except 里的兜底取消，安全门的 LLM 调用会继续白跑完。
-    """
+    """**外层被取消**（用户按停止 / 客户端断开 / 图 deadline）时子任务不许变孤儿。"""
     gate_saw_cancel = threading.Event()
 
     class SleepyLLM:

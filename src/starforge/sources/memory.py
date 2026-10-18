@@ -1,19 +1,4 @@
-"""
-长期记忆模块 —— mem0 负责写入与检索，直连 Milvus 负责管理查询。
-
-L0 原始对话 → LangGraph conversation 字段（短期）
-L1 原子事实 → mem0 `add(infer=True)` 内部 LLM 提取
-L2 场景块   → Milvus 向量库（长期、跨会话），中文 analyzer + BM25 + 稠密向量
-L3 用户画像 → SQLite user_profile 表（家乡/兴趣/偏好）
-
-写入（`save_research`）与检索（`search_research`）走 mem0；列表 / 主题 / 计数 /
-按主题删走 `store.py`。
-
-与 mem0 对接的两个约定：
-- 它从 `metadata["data"]` 读正文。绕过 mem0 写入时必须补这个键，否则那条记忆
-  对 mem0 不可见；
-- `Memory.add()` 没接线 `use_input_language`，输出语言只能靠 `add(prompt=...)` 约束。
-"""
+"""长期记忆模块 —— mem0 负责写入与检索，直连 Milvus 负责管理查询。"""
 
 import json
 import logging
@@ -52,16 +37,7 @@ _ensure_lock = threading.Lock()
 
 
 def _ensure_collection(client) -> None:
-    """由我们建表，保证 `text` 字段带中文 analyzer（线程安全）。
-
-    mem0 自己建的表只给 `enable_analyzer=True`、不给 `analyzer_params`，中文几乎
-    不切词、BM25 恒为 0；而 `analyzer_params` 建完之后不允许修改，只能 drop 重建
-    —— 所以顺序上必须先建表、再构造 mem0。
-
-    `_ensured` 缓存已建过的集合名，避免每次写入都多一次 has_collection 往返。
-    有测试守：test_get_memory_ensures_collection_before_constructing（顺序）、
-    test_collection_created_with_chinese_analyzer（分词器）。
-    """
+    """由我们建表，保证 `text` 字段带中文 analyzer（线程安全）。"""
     if COLLECTION in _ensured:
         return
     with _ensure_lock:
@@ -113,11 +89,7 @@ def _get_memory() -> Memory:
 
 
 def reset_memory() -> None:
-    """丢弃缓存的 Memory 实例，下次调用按当前 `COLLECTION` 重建。
-
-    改 `COLLECTION` 之后必须调它 —— `Memory` 在构造时就把 `collection_name` 固定了。
-    同时清 `_ensured`，否则同名集合再次进入时会跳过建表。
-    """
+    """丢弃缓存的 Memory 实例，下次调用按当前 `COLLECTION` 重建。"""
     global _mem
     with _mem_lock, _ensure_lock:
         _mem = None
@@ -148,21 +120,7 @@ _EXTRACT_INSTRUCTIONS = f"""请遵守以下规则（与上面的抽取要求冲�
 
 def save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
                   infer: bool = True, user_id: str = USER_ID) -> int:
-    """存研究结论（L2 场景块），返回实际写入条数。
-
-    `infer=True`（默认）：mem0 用自己的 LLM 从 `content` 提炼条目，规则见
-    `_EXTRACT_INSTRUCTIONS`；`infer=False`：逐字存原文，测评的 mock 分支用它。
-    长文本先 `split_text` 切分，每块单独提炼。
-
-    三道保险：重试 3 次、提炼为空则用 `infer=False` 补存原文、写入后 flush。
-    返回的是 mem0 真正写入的条数，不是"打算写"的 —— 调用方要打实数。
-
-    **写入前先过一道行级时效闸**（`prefilter_for_memory`）。位置在这里而不是调用方，
-    是因为本函数是**唯一**写向量库的入口 —— 生产路径（`memory_save` 工具）、评测路径、
-    种子路径全汇聚于此，改一处全覆盖。mem0 官方也明确它自己不做服务端过滤
-    （"all filtering happens in your application code before `m.add()`"），
-    且写入前过滤比检索后过滤省约 90% 的 embedding token。
-    """
+    """存研究结论（L2 场景块），返回实际写入条数。"""
     texts = content if isinstance(content, list) else split_text(content)
     mem = _get_memory()
     written = 0
@@ -223,11 +181,7 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
 
 
 def split_text(text: str, chunk_size: int = 500, chunk_overlap: int = 100) -> list[str]:
-    """把长文本切成适合向量化的块（标准 RAG 切分）。
-
-    整篇压成一个向量会"语义模糊"（什么都像、什么都不突出）；切成小块后每块有
-    自己的向量，检索精度更高。
-    """
+    """把长文本切成适合向量化的块（标准 RAG 切分）。"""
     from langchain_text_splitters import RecursiveCharacterTextSplitter
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=chunk_size,
@@ -259,18 +213,7 @@ def search_research(
     min_score: float = 0.75,
     user_id: str = USER_ID,
 ) -> list[dict]:
-    """按语义相似度返回相关记忆。
-
-    返回 [{"entity": {"topic", "text", "sources", "semantic_score"}, "score"}, ...]。
-    `score` 与 `semantic_score` 是同一个值（纯语义分），调用方看哪个都对。
-
-    后处理三道：
-    1. `semantic_score < min_score` 丢弃；
-    2. 超过 `DECAY_DAYS` 的分数按 `(1 - DECAY_RATE) ** (超出天数)` 衰减；
-    3. 超过 `DECAY_DAYS` 的默认不返回（`include_old=True` 时返回，用于用户显式问历史）。
-
-    缓存键带 `user_id` —— 同句话在不同身份下结果不同，共键会互相命中对方的记忆。
-    """
+    """按语义相似度返回相关记忆。"""
     key = f"mem:{user_id}:{query}:{limit}:{include_old}:{min_score}"
     cached = cache_get(key)
     if cached is not None:
@@ -323,20 +266,12 @@ def search_research(
 
 
 def memory_count() -> int:
-    """返回 Milvus 记忆库当前记录数（实际可见实体数）。
-
-    用 query 计数而非 row_count：row_count 含删除残留（逻辑删除后未
-    compaction 的实体），会滞后于真实可见数。
-    """
+    """返回 Milvus 记忆库当前记录数（实际可见实体数）。"""
     return store.count(store.get_client(), COLLECTION)
 
 
 def _esc(v: str) -> str:
-    """转义 Milvus 字符串字面量里的反斜杠与双引号。
-
-    值来自 LLM（topic）或用户（user_id），不转义会让表达式被撑破 —— 例如
-    `正常主题" or metadata["topic"] == "别的东西"` 会生成两个 OR 分支。
-    """
+    """转义 Milvus 字符串字面量里的反斜杠与双引号。"""
     return (v or "").replace("\\", "\\\\").replace('"', '\\"')
 
 
@@ -346,11 +281,7 @@ def _topic_filter(topic: str) -> str:
 
 
 def delete_research(topic: str) -> int:
-    """删除指定主题的记忆与它的来源，返回删除条数。
-
-    来源行要跟着删 —— 否则主题被删掉后，那份来源会留在表里成为孤儿，
-    而下次有同名主题写进来时会凭空"继承"上一世的出处。
-    """
+    """删除指定主题的记忆与它的来源，返回删除条数。"""
     delete_topic_sources(topic)
     client = store.get_client()
     if not client.has_collection(COLLECTION):
@@ -399,19 +330,7 @@ def load_profiles(user_id: str = USER_ID) -> list[dict]:
 
 
 def delete_profile(key: str, user_id: str = USER_ID) -> int:
-    """删掉一条用户画像，返回删除行数（0 = 这个 key 本来就不在）。
-
-    复合主键就是 `(user_id, key)`，按 key 删天然精确 —— 不会误删同名 key 的别人。
-
-    **不就地 catch**（与 `save_profile`/`load_profiles` 一致，也与
-    `delete_topic_sources` 相反）：后者被 `delete_research` 嵌套调用，吞掉异常是为了
-    不让整个主题删除半途而废；这里由端点直接调用，吞掉会把"删除失败"降级成
-    `deleted=0`，与"本来就没有这条"在响应里长得一模一样，前端也就无从报错。
-    异常冒到 router 层填进 `error` 字段才有意义。
-
-    **不做墓碑**：删完之后用户再提到同一事实会被 LLM 重新提取回来，这是已知且
-    接受的行为 —— 唯一的复活路径就是用户自己重提，而那本来就该重新记录。
-    """
+    """删掉一条用户画像，返回删除行数（0 = 这个 key 本来就不在）。"""
     conn = _get_profile_db()
     cur = conn.execute(
         "DELETE FROM user_profile WHERE user_id = ? AND key = ?", (user_id, key)
@@ -439,12 +358,7 @@ def _get_topic_db() -> sqlite3.Connection:
 
 
 def save_topic_sources(topic: str, sources: list[str], scope: str | None = None) -> None:
-    """写入主题来源。
-
-    **空列表直接返回、不写**：一次没有 URL 的回答不构成"这个主题没有来源"的证据，
-    清掉反而丢掉上一轮攒下的出处。代价是新记忆与这份来源的对应变松 —— 由
-    `list_by_topic` 的 `sources_stale` 如实标出。
-    """
+    """写入主题来源。"""
     if not sources:
         return
     conn = _get_topic_db()
@@ -459,10 +373,7 @@ def save_topic_sources(topic: str, sources: list[str], scope: str | None = None)
 
 
 def load_topic_sources(topic: str, scope: str | None = None) -> tuple[list[str], float]:
-    """读主题来源，返回 `(sources, updated_at)`，没有则 `([], 0.0)`。
-
-    任何异常都返回空：它只是展示信息，读失败不该让主题详情页打不开。
-    """
+    """读主题来源，返回 `(sources, updated_at)`，没有则 `([], 0.0)`。"""
     try:
         conn = _get_topic_db()
         row = conn.execute(
@@ -498,10 +409,7 @@ def delete_topic_sources(topic: str, scope: str | None = None) -> int:
 
 
 def purge_scope_sources(scope: str) -> int:
-    """删掉某作用域下的**全部**来源行。评测沙箱 teardown 调用。
-
-    不按 topic 逐个删：沙箱跑完时并不知道自己写过哪些主题。
-    """
+    """删掉某作用域下的**全部**来源行。评测沙箱 teardown 调用。"""
     try:
         conn = _get_topic_db()
         cur = conn.execute("DELETE FROM topic_sources WHERE scope = ?", (scope,))
@@ -515,10 +423,7 @@ def purge_scope_sources(scope: str) -> int:
 
 
 def list_research(limit: int = 50) -> list[dict]:
-    """列出记忆库全部记忆。
-
-    正文读 `text` 字段（Milvus 实体字段），不读 `metadata.data`。
-    """
+    """列出记忆库全部记忆。"""
     rows = store.query_rows(store.get_client(), COLLECTION, limit=limit)
     return [_row_view(r) for r in rows]
 
@@ -536,10 +441,7 @@ def _row_view(r: dict) -> dict:
 
 
 def list_topics() -> list[dict]:
-    """列出记忆库所有主题及条数（供前端下拉框）。
-
-    返回：[{"topic": "木星大红斑", "count": 10}, ...]，按条数降序。
-    """
+    """列出记忆库所有主题及条数（供前端下拉框）。"""
     rows = store.query_rows(store.get_client(), COLLECTION, limit=16384)
     counts: dict[str, int] = {}
     for r in rows:
@@ -560,10 +462,7 @@ def _iso_to_epoch(s: str) -> float:
 
 
 def _legacy_sources(rows: list[dict]) -> list[str]:
-    """历史数据回退：旧记忆把来源写在每条自己的 `metadata.sources` 里。
-
-    取 `created_at` **最新那一行**，不取并集 —— 并集会把不同世代的来源混成一坨。
-    """
+    """历史数据回退：旧记忆把来源写在每条自己的 `metadata.sources` 里。"""
     best: list[str] = []
     best_at = ""
     for r in rows:
@@ -578,11 +477,7 @@ def _legacy_sources(rows: list[dict]) -> list[str]:
 
 
 def list_by_topic(topic: str, limit: int = 100) -> dict:
-    """指定主题下的记忆条目 + 该主题的来源一份。
-
-    返回 `{"memories", "sources", "sources_updated_at", "sources_stale"}`。
-    条目上不带 sources（来源已上移到主题级）。
-    """
+    """指定主题下的记忆条目 + 该主题的来源一份。"""
     rows = store.query_rows(store.get_client(), COLLECTION,
                             expr=_topic_filter(topic), limit=limit)
 

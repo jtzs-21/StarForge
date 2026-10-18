@@ -1,15 +1,4 @@
-"""embedding 的进程内缓存（全部离线，用假客户端）。
-
-一次 `load_memory_node` 会对**同一段提问文本调用 4 次** embedding（qa_get /
-search_research / semantic_get 各一条路径 + 重试），每次都是一次网络往返；缓存把它们
-压到 1 次。但缓存只覆盖 `cache._embed`，而 `search_research` 走 mem0，**mem0 自带的
-embedding client 完全没有缓存** —— 同一句话连嵌 5 次就是 5 次网络往返。所以
-`memory._get_memory()` 把 mem0 的 `embedding_model.embed` / `embed_batch` 也指到
-`cache._embed`（见 `tests/test_mem0_compat.py`）。**两处改动互为前提，别只回退一处。**
-
-缓存的前提是"embedding 是确定性的"（同文本必然同向量）；哪天不成立，它就从优化变成
-bug，所以要用测试把它钉住。
-"""
+"""embedding 的进程内缓存（全部离线，用假客户端）。"""
 
 import pytest
 import starforge.core.cache as C
@@ -46,9 +35,7 @@ def test_different_text_misses_cache(fake_client):
     assert fake_client == ["木星大红斑", "土星环"]
 
 def test_returned_list_is_a_copy(fake_client):
-    """调用方拿到的是副本 —— 缓存存 tuple、_embed 每次返回新 list，不然调用方一个
-    `vec[0] = 999` 就会改掉后续所有同文本查询的结果。
-    """
+    """调用方拿到的是副本（防调用方改坏缓存）。"""
     first = C._embed("木星大红斑")
     first[0] = 999.0
     second = C._embed("木星大红斑")
@@ -60,11 +47,7 @@ def test_empty_text_is_cacheable(fake_client):
     assert fake_client == [""]
 
 def test_qa_get_does_not_embed_when_cache_is_empty(monkeypatch):
-    """**缓存里一条都没有时，`qa_get` 不该付 embedding。**
-
-    `qa:` 前缀下 0 个键，`qa_get` 却仍然先把提问嵌入、再拿去和"0 条"比对 —— 缓存本来
-    就是"命中才省钱"，没有候选连嵌入都不该做。修法：先 scan 出候选，
-    `if not entries: return None` 再嵌入。"""
+    """缓存空时 qa_get 不该付 embedding。"""
     calls = []
 
     class FakeRedis:
@@ -80,11 +63,7 @@ def test_qa_get_does_not_embed_when_cache_is_empty(monkeypatch):
     assert calls == [], "缓存为空却仍然嵌入了 —— 那次网络往返纯属浪费"
 
 def test_semantic_get_does_not_embed_when_cache_is_empty(monkeypatch):
-    """同 `qa_get`：`semantic:` 下一条都没有时，不该付 embedding。
-
-    `semantic_get(request)` 在 `load_memory_node` 里**每轮无条件执行**（在 L1/L2
-    分支之外），而 `semantic:` 只在 `search_web` 成功后写入、TTL 1 小时 ——
-    所以"空缓存"是常态而非边界。"""
+    """同 `qa_get`：`semantic:` 下一条都没有时，不该付 embedding。"""
     calls = []
 
     class FakeRedis:
@@ -138,8 +117,7 @@ def test_semantic_stats_hit_and_best_score(monkeypatch):
 
 
 def test_semantic_stats_miss_keeps_best_below_threshold(monkeypatch):
-    """未命中：**best 仍要记真实分数** —— 这正是遥测要回答的
-    "差一点过阈"场景。原实现在阈值内才更新 best_sim，未过阈的分数会丢。"""
+    """未命中时 best 仍记真实分数（遥测要回答「差多少」）。"""
     _fake_semantic_redis(monkeypatch, {
         "semantic:a": C.json.dumps({"emb": [1.0, 0.0], "result": "太阳资料"}),
         "semantic:b": C.json.dumps({"emb": [0.0, 1.0], "result": "无关资料"}),
@@ -165,8 +143,7 @@ def test_semantic_stats_empty_candidates_no_embed(monkeypatch):
 
 
 def test_semantic_stats_reports_nearest_query(monkeypatch):
-    """最近候选的**原始查询词**要能取出来 —— 分数只能证明相似度不足，
-    两边的词摆在一起才可能把根因看死（旧条目无 query 字段记 "?" 兼容）。"""
+    """遥测要能取最近候选的原始查询词（旧条目无 query 字段记 "?"）。"""
     _fake_semantic_redis(monkeypatch, {
         "semantic:a": C.json.dumps({"emb": [1.0, 0.0], "result": "资料",
                                     "query": "火星直径是多少公里"}),

@@ -1,12 +1,4 @@
-"""抓取的耗时护栏（全部离线，不触网）。
-
-实测依据（2026-09-20 全量评测 9 题、49 次 `fetch_web_page`）：
-- 33 次成功：中位 3.6s、p90 6.8s、最慢 27.9s
-- 14 次失败里，**慢的全在连接阶段** —— 7 次 SSL 握手超时各 ~11s（被读取上限卡满）
-- 同一地址被反复抓：`en.wikipedia.org/wiki/K2-18b` 连抓两次、两次都超时
-
-所以两条护栏：连接阶段单独限时（不动读取预算）、失败过的地址短期内不重试。
-"""
+"""抓取的耗时护栏（全部离线，不触网）。"""
 
 import time
 
@@ -37,11 +29,7 @@ class _Recorder:
 
 @pytest.fixture(autouse=True)
 def _clean_state(monkeypatch):
-    """本地失败备忘录是模块级状态，用例之间必须互不影响。
-
-    同时默认把**服务端兜底**打断（返回空/抛错）—— 需要它的用例自己覆盖。
-    否则单测会真去打 Firecrawl，烧配额又慢。
-    """
+    """本地失败备忘录是模块级状态，用例之间必须互不影响。"""
     web_tools._local_dead_hosts.clear()
 
     def _no_cloud(url):
@@ -55,11 +43,7 @@ def _clean_state(monkeypatch):
 # ── 连接阶段单独限时 ──────────────────────────────────────────────────────
 
 def test_connect_timeout_is_much_shorter_than_read(monkeypatch):
-    """连接超时必须明显短于读取超时 —— 这是省下那 7 次 SSL 白等的关键。
-
-    一刀切把整体超时降到 5s 会把"慢但能成功"的页面一起打死（实测有 2 次成功耗时 >8s），
-    所以两段必须分开设。
-    """
+    """连接超时必须明显短于读取超时 —— 这是省下那 7 次 SSL 白等的关键。"""
     rec = _Recorder()
     monkeypatch.setattr(fetch_mod.httpx, "get", rec)
     with pytest.raises(Exception):
@@ -85,11 +69,7 @@ def test_explicit_timeout_still_bounds_both(monkeypatch):
 # ── 服务端兜底：本地连不上时改走另一条网络路径 ────────────────────────────
 
 def test_local_failure_falls_back_to_cloud(monkeypatch):
-    """本地抓不动 → 走服务端，并把正文交出去。
-
-    这是这层的**全部意义**：本地请求从这台机器出去，有些站点在这个网络下够不着
-    （实测 `*.wikipedia.org` 6 次全失败）。服务端是另一条路径。
-    """
+    """本地抓不动 → 走服务端，并把正文交出去。"""
     monkeypatch.setattr(fetch_mod.httpx, "get", _Recorder())      # 本地必失败
     monkeypatch.setattr(web_tools, "fetch_via_cloud", lambda url: "服务端抓到的正文")
     out = web_tools.fetch_web_page.invoke({"url": "https://en.wikipedia.org/wiki/K2-18b"})
@@ -118,11 +98,7 @@ def test_local_success_never_calls_cloud(monkeypatch):
 
 
 def test_dead_host_skips_local_on_next_call(monkeypatch):
-    """本地连不上的主机，**下一次直接走服务端**，不再白等那几秒。
-
-    语义是"改路由"不是"放弃"：老实现是把主机拉黑、直接报失败；现在照样要拿到正文，
-    只是换一条路。
-    """
+    """本地连不上的主机，**下一次直接走服务端**，不再白等那几秒。"""
     rec = _Recorder()
     monkeypatch.setattr(fetch_mod.httpx, "get", rec)
     monkeypatch.setattr(web_tools, "fetch_via_cloud", lambda url: "服务端正文")
@@ -136,11 +112,7 @@ def test_dead_host_skips_local_on_next_call(monkeypatch):
 
 
 def test_http_error_does_not_mark_host_dead(monkeypatch):
-    """**连上了但那个地址不行**（403/404）→ 不算主机不可达，下次仍试本地。
-
-    主机是通的，别的页面照样能抓。把它记成"本地不可达"会让整个域名的后续抓取
-    都绕道去花钱的服务端。
-    """
+    """**连上了但那个地址不行**（403/404）→ 不算主机不可达，下次仍试本地。"""
     def _403(url, **kw):
         raise httpx.HTTPStatusError("403 Forbidden", request=None, response=None)
 

@@ -1,10 +1,4 @@
-"""Milvus 直连存储层 —— 定义集合 schema（中文 analyzer + BM25 + 稠密向量），
-并提供管理类查询（列表 / 主题 / 计数 / 删除）。
-
-记忆的写入与检索由 mem0 负责（见 `memory.py`），两者读写同一个集合。
-
-以下调用细节在 Milvus 2.6.21 / pymilvus 2.5.18 上实测过，与文档不符之处见各函数注释。
-"""
+"""Milvus 直连存储层：集合 schema（中文 analyzer + BM25 + 稠密向量）+ 管理查询；写入与检索由 mem0 负责。"""
 import logging
 import threading
 
@@ -39,17 +33,7 @@ def get_client() -> MilvusClient:
 
 
 def create_collection(client: MilvusClient, name: str = COLLECTION_DEFAULT) -> None:
-    """按「中文 BM25 + 稠密向量」建集合；已存在则不动。
-
-    **必须一次建对**：`analyzer_params` 建完之后**无法修改**，想换分词器只能重建
-    集合、重灌数据。几个实测校正（文档里是错的或没写）：
-    - analyzer 类型是 `{"type": "chinese"}`；写 `jieba` 会报 unknown analyzer type
-      （jieba 是 tokenizer 名，不是 analyzer 名）
-    - 稀疏索引的 `metric_type` 必须是 `"BM25"`（`"IP"` 只在手工喂稀疏向量时才对）
-    - `MilvusClient.create_collection` **没有** `functions=`，BM25 Function 只能经
-      schema 的 `add_function` 挂上去
-    - `sparse` 由 BM25 函数自动填充，**不要**手动插
-    """
+    """按「中文 BM25 + 稠密向量」建集合；已存在则不动。"""
     if client.has_collection(name):
         return
 
@@ -79,14 +63,7 @@ def create_collection(client: MilvusClient, name: str = COLLECTION_DEFAULT) -> N
 
 def verify_analyzer(client: MilvusClient, name: str = COLLECTION_DEFAULT,
                     sample: str = "木星大红斑是木星上最大的反气旋风暴") -> list[str]:
-    """返回集合 text 字段的实际分词结果，用于建表/迁移后确认中文分词真的生效。
-
-    这是迁移的**前置闸**：分词结果是一整句（而非"木星/大/红斑/…"）说明
-    analyzer 没配上，此时应当中止而不是继续灌数据。
-
-    注意 `run_analyzer` 返回的是 `AnalyzeResult` 对象（不是 list，也不能直接迭代），
-    真正的 token 列表在 `.tokens` 上。
-    """
+    """返回集合 text 字段的实际分词结果，用于建表/迁移后确认中文分词真的生效。"""
     return list(client.run_analyzer(sample, collection_name=name, field_name="text").tokens)
 
 

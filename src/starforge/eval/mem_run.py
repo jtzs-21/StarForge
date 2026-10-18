@@ -1,14 +1,4 @@
-"""记忆质量度量 CLI。
-
-用法（项目根目录）：
-    python -m starforge.eval.mem_run                    # 真实跑（调 LLM + judge），每条 3 次
-    python -m starforge.eval.mem_run --repeat 1         # 快速看一次
-    python -m starforge.eval.mem_run --mock             # 离线：不调 LLM，验证打分框架
-    python -m starforge.eval.mem_run --out data/eval-runs/baseline
-    python -m starforge.eval.mem_run --compare data/eval-runs/baseline/summary.json
-
-跑在独立沙箱集合（memq_ 前缀）上，结束即 drop，不碰生产记忆库。
-"""
+"""记忆质量度量 CLI。"""
 import argparse
 import json
 import logging

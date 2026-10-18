@@ -1,7 +1,4 @@
-"""观星计算（离线：Skyfield 本地星历 + 桩掉日落查询，不联网）。
-
-输出是**看起来合理但可能错**的数字，用户会照着它出门看星星，所以月照比例与可见时长两条都钉死。
-"""
+"""观星计算（离线：Skyfield 本地星历 + 桩掉日落查询，不联网）。"""
 from datetime import datetime, timezone
 
 import pytest
@@ -36,18 +33,14 @@ def frozen(monkeypatch):
 # ── 月照比例：用真实值，不是相位角 ─────────────────────────────────────────
 
 def test_full_moon_reports_full_and_bright(frozen):
-    """满月必须报「满月」+ 月照接近 100%。回归的 bug：用 moon_phase().degrees/360 当比例，
-    真实月照 1.000 会被算成 0.503，标签成「弦月（月光中等）」、显示「月照 50%」。
-    """
+    """满月必须报「满月」+ 月照接近 100%（防相位角当比例的回归）。"""
     assert _frac(2026, 2, 2) > 0.97, "这天不是满月，测试前提失效了"
     out = plan_observation("木星", "北京")
     assert "满月" in out and "强烈" in out, f"满月的月光提示不对:\n{out}"
     assert "月照 100%" in out, f"月照比例不对（应为 100%）:\n{out}"
 
 def test_near_new_moon_is_not_labelled_bright(frozen):
-    """接近新月的日子**绝不能**报"月光强烈"——那是本月最暗的观测夜。回归的 bug：月照
-    0.034 的那天被标成「满月前后（月光强烈，暗天体难以观测）」。
-    """
+    """接近新月绝不能报「月光强烈」（那是最暗的观测夜）。"""
     assert _frac(2026, 1, 17) < 0.1, "这天不是新月，测试前提失效了"
     import starforge.sources.astronomy as A
     from datetime import timezone as tz
@@ -84,9 +77,7 @@ def _rows(alts):
     return [(i, a, 180.0) for i, a in enumerate(alts)]
 
 def test_visible_run_stops_when_target_sets():
-    """目标中途落下时，可见区间必须止于落下那一刻。回归的 bug：用
-    hours_ahead - visible_since（到窗口结束），凌晨升起 5 点落下的目标被报成"可见约 10 小时"。
-    """
+    """目标中途落下时，可见区间止于落下那一刻。"""
     rows = _rows([-5, 2, 8, 3, -1, -4, 1])
     assert _visible_run(rows, 1) == (1, 3)
 
@@ -109,10 +100,7 @@ def test_visible_run_ignores_altitude_zero():
 
 @pytest.mark.parametrize("target, hours", [("木星", 9), ("土星", 1)])
 def test_plan_reports_contiguous_visible_hours_not_window_end(frozen, target, hours):
-    """可见时长报"连续可见"的小时数，不是"到窗口结束"。固定时刻下实测：从北京看，
-    木星可见 0~9 小时（第 10 小时落到地平线下），土星只可见 0~1 小时；旧算法用
-    hours_ahead - visible_since = 12 - 0 会把两者都报成"约 12 小时"，两种算法的结论因此可区分。
-    """
+    """可见时长报「连续可见」小时数，不是「到窗口结束」（防旧算法把木星土星都报 12 小时）。"""
     out = plan_observation(target, "北京", hours_ahead=12)
     assert f"可见时长：约 {hours} 小时" in out, f"{target} 的可见时长不对:\n{out}"
     assert "之后落下" in out, f"{target} 中途落下却没说明会落下:\n{out}"

@@ -1,8 +1,4 @@
-"""safety 中间件的 URL 安全检查：协议白名单 + SSRF（内网/本机）防护。
-
-StarForge 靠它拦 fetch_web_page 的违规 URL —— 白名单或内网判断一旦改松，危险 URL
-就进来了（SSRF 风险）。
-"""
+"""safety 中间件的 URL 安全检查：协议白名单 + SSRF（内网/本机）防护。"""
 
 from starforge.middleware.safety import _check_url, _is_internal_host
 

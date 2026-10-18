@@ -1,7 +1,4 @@
-"""观星工具（LangChain @tool 定义）：观测计划生成。
-
-计算逻辑在 astronomy.py，这里是 agent 可调用的工具层。
-"""
+"""观星工具（LangChain @tool 定义）：观测计划生成。"""
 
 from langchain_core.tools import tool
 

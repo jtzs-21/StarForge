@@ -1,6 +1,4 @@
-"""测评报告：EvalReport 聚合 + rich 控制台表格 + 逐 check 明细 + 可选写 .md。
-
-"""
+"""测评报告：EvalReport 聚合 + rich 控制台表格 + 逐 check 明细 + 可选写 .md。"""
 
 import logging
 from dataclasses import dataclass, field
@@ -132,7 +130,7 @@ def render_report(results: list[dict], out_md: Path | None = None) -> None:
 
 
 def render_detail(results: list[dict]) -> None:
-    """逐 case 逐 check 打印明细"""
+    """逐 case 逐 check 打印明细。"""
     for c in results:
         icon = "[green]✓[/green]" if c["status"] == "PASS" else ("[yellow]![/yellow]" if c["status"] == "INVALID" else "[red]✗[/red]")
         console.print(f"  {icon} {c['case']['id']} [dim]({c['case']['question']})[/dim]")

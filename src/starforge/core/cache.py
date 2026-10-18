@@ -1,8 +1,4 @@
-"""Redis 缓存模块 —— 外部调用点的可选加速层。
-
-- **可选依赖**：Redis 不可用时所有缓存函数静默降级（返回 miss），业务照常，不抛异常。
-- **短 TTL**：写频繁场景下不因每次写入而全失效，只保留"短时间内重复查询"的价值。
-"""
+"""Redis 缓存模块 —— 外部调用点的可选加速层。"""
 
 import hashlib
 import json
@@ -22,11 +18,7 @@ _SEMANTIC_CACHE = True
 
 
 def set_semantic_cache(enabled: bool) -> None:
-    """开关语义缓存（L1 qa:* + L3 semantic:*，读写都关）。
-
-    测评等需要题目相互独立的场景传 False。生产环境保持开启——
-    同一个用户 1 小时内问相关问题时复用搜索结果是想要的。
-    """
+    """开关语义缓存（L1 qa:* + L3 semantic:*，读写都关）。"""
     global _SEMANTIC_CACHE
     _SEMANTIC_CACHE = enabled
 
@@ -77,11 +69,7 @@ def cache_set(key: str, value, ttl: int) -> None:
 
 
 def _key_hash(s: str) -> str:
-    """生成稳定的缓存 key 哈希。
-
-    不能用内置 hash()：它带随机盐（PYTHONHASHSEED），重启后同一字符串哈希不同
-    → 跨进程写入的缓存 key 对不上、永远 miss。
-    """
+    """生成稳定的缓存 key 哈希。"""
     return hashlib.md5(s.encode("utf-8")).hexdigest()
 
 
@@ -109,25 +97,13 @@ def _get_embed_client() -> OpenAI:
 
 @lru_cache(maxsize=512)
 def _embed_cached(query: str) -> tuple[float, ...]:
-    """带进程内记忆化的 embedding。
-
-    **为什么值得**：一轮 `load_memory_node` 会对同一段提问嵌 4 次（qa_get /
-    search_research / semantic_get 各一条路径，还有重试），每次都是一次网络往返
-    （实测单次 0.5~1.7s），而这 4 次的结果必然完全相同。
-
-    embedding 是确定性的（无采样、无温度）→ 同文本必同向量，记忆化安全。
-    `lru_cache` 自带线程安全；512 条足够覆盖单次会话的全部查询。
-    返回 tuple 而非 list：否则调用方改一下，就污染了缓存里那个共享对象。
-    """
+    """带进程内记忆化的 embedding。"""
     resp = _get_embed_client().embeddings.create(model=settings.embedding_model, input=query)
     return tuple(resp.data[0].embedding)
 
 
 def _embed(query: str) -> list[float]:
-    """调阿里 DashScope 生成 query 的 embedding 向量（与记忆系统同一模型）。
-
-    带进程内缓存；返回新 list，调用方可安全持有/传递。
-    """
+    """调阿里 DashScope 生成 query 的 embedding 向量（与记忆系统同一模型）。"""
     return list(_embed_cached(query))
 
 
@@ -139,17 +115,7 @@ def _cosine(a: list[float], b: list[float]) -> float:
 
 
 def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, dict]:
-    """语义缓存检索（带命中遥测）。返回 (结果或 None, 统计)。
-
-    统计字段：`candidates`（候选条数）、`best`（最高余弦，无论过没过阈；
-    无候选/embed 失败为 None）、`threshold`、`hit`、`embed_fail`。
-    **为什么要 stats**：L3 复活命中率异常低（20 热轮仅 3 命中），而日志只能
-    看到 L1/L2 —— 没有候选、相似度差一点、还是代码逻辑错，三种情况完全
-    分不开，"键不匹配"就只能停在假设。
-
-    行为与 `semantic_get` 严格一致：命中判据同为**余弦 > threshold**（严格
-    大于），先扫候选再决定要不要嵌入（没候选不付 embedding 的网络往返）。
-    """
+    """语义缓存检索（带命中遥测）。返回 (结果或 None, 统计)。"""
     if not _SEMANTIC_CACHE:
         return None, {"candidates": 0, "best": None, "threshold": threshold,
                       "hit": False, "embed_fail": False}
@@ -189,21 +155,12 @@ def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, 
 
 
 def semantic_get(query: str, threshold: float = 0.7):
-    """语义缓存检索：返回与 query 最相似（余弦 > threshold）的缓存结果。
-
-    薄包装 `semantic_get_stats`（只要结果的调用方用它，如 `search_web`）。
-    线性扫描所有语义缓存条目（数据量小，几十条内可接受）。Redis 不可用时返回 None。
-    """
+    """语义缓存检索：返回与 query 最相似（余弦 > threshold）的缓存结果。"""
     return semantic_get_stats(query, threshold)[0]
 
 
 def semantic_set(query: str, result: str, ttl: int) -> None:
-    """写入一条语义缓存：query 的 embedding + 结果 + **原始查询词**。
-    Redis 不可用或失败时静默忽略。
-
-    `query` 单独留一份（不只存 embedding）：遥测要在 miss 时展示最近候选
-    用的是哪个词，才能把"为什么没匹配上"归因到具体差异（见 semantic_get_stats）。
-    """
+    """写入一条语义缓存：query 的 embedding + 结果 + **原始查询词**。"""
     if not _SEMANTIC_CACHE:
         return
     r = _get_redis()
@@ -227,11 +184,7 @@ QA_TTL = 86400 * 7
 
 
 def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old_topic: str = "", topics: list | None = None) -> None:
-    """写一条问答缓存：query 的 embedding + 记忆片段 + 最相关旧记忆 + 覆盖的主题。
-
-    topics：这条缓存依赖的主题列表（用于 save_research 后按主题精确失效，
-    避免更新一个主题误伤所有其他问题的缓存）。
-    """
+    """写一条问答缓存：query 的 embedding + 记忆片段 + 最相关旧记忆 + 覆盖的主题。"""
     if not _SEMANTIC_CACHE:
         return
     r = _get_redis()
@@ -255,11 +208,7 @@ def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old
 
 
 def invalidate_qa_for_topic(topic: str) -> None:
-    """按主题失效问答缓存：删掉所有依赖该主题的 qa 缓存条目。
-
-    save_research 写入 Milvus 后调用，保证更新后不再命中旧记忆缓存。
-    只删含该 topic 的条目，其他主题的缓存保留（tag-based 精确失效）。
-    """
+    """按主题失效问答缓存：删掉所有依赖该主题的 qa 缓存条目。"""
     if not topic:
         return
     r = _get_redis()
@@ -278,14 +227,7 @@ def invalidate_qa_for_topic(topic: str) -> None:
 
 
 def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
-    """问答缓存检索：返回与 query 最相似（余弦 >= threshold）的条目 dict，miss 返回 None。
-
-    返回 {"memory_text", "old_memory", "old_topic"}。
-
-    **先扫候选，再看要不要嵌入**（2026-09-13 性能修复）：原写法先 `_embed(query)`
-    再 scan，于是缓存为空时也要先付一次 embedding（实测 0.6~5.5 秒，占掉一轮问候
-    首字 ~8s 的大半）。缓存本就是"命中才省钱"，没有候选时连嵌入都不该做。
-    """
+    """问答缓存检索：返回与 query 最相似（余弦 >= threshold）的条目 dict，miss 返回 None。"""
     if not _SEMANTIC_CACHE:
         return None
     r = _get_redis()

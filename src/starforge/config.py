@@ -44,10 +44,7 @@ class Settings(BaseSettings):
     checkpoint_keep_last: int = 2
 
     def validate_web(self) -> list[str]:
-        """Web 启动前的配置自检：核心必填缺失直接报错；可选能力缺失返回 warning 文案。
-
-        只在启动 Web（uvicorn）时调用——测评 mock / CLI import 不触发，避免误伤。
-        """
+        """Web 启动前的配置自检：核心必填缺失直接报错；可选能力缺失返回 warning 文案。"""
         if not self.deepseek_api_key:
             raise RuntimeError(
                 "缺少 DEEPSEEK_API_KEY：请在 .env 配置 DeepSeek 密钥后启动（.env.example 有模板）。"

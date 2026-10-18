@@ -1,12 +1,4 @@
-"""用量日志要能读到**流式与非流式两种**用量形状（离线，用假消息）。
-
-`usage_log` 一开始只读 `response_metadata["token_usage"]` —— 那是**非流式**
-（`ainvoke`）才有的字段。用户实际走的是**流式**（`graph.astream`），流式的用量只在
-`usage_metadata` 里。后果是：本机直调 agent 时日志正常，一上服务器（走 stream_answer）
-就**永远是空的**，而"用量可观测"恰恰是为了看真实流量。
-
-用假消息钉住两种形状：少读一种，这个日志就会在真实路径上失效。
-"""
+"""用量日志要能读到**流式与非流式两种**用量形状（离线，用假消息）。"""
 
 from starforge.middleware.logger import usage_line
 
@@ -57,8 +49,7 @@ def test_silent_when_usage_absent():
 # ── 请求归属：双键与消毒（第三轮评审 P1：thread_id 客户端可控） ─────────────
 
 def test_safe_thread_strips_log_injection():
-    """thread_id 是客户端可控的 —— 换行/`]` 必须消毒，否则能伪造日志行、
-    破坏 `[thread=...]` 解析。"""
+    """消毒客户端可控的 thread_id（防换行/`]` 伪造日志行）。"""
     from starforge.middleware.logger import safe_thread
 
     evil = "abc]\n2026-10-05 00:00:00 [INFO] 伪造行"

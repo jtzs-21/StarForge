@@ -1,10 +1,4 @@
-"""FastAPI 全局异常处理器 — 统一错误响应格式。
-
-覆盖三类异常：
-- StarletteHTTPException：HTTP 错误（404/405 等）
-- RequestValidationError：请求参数校验失败（422）
-- Exception：兜底所有未捕获异常（记录日志，不向前端泄露细节）
-"""
+"""FastAPI 全局异常处理器 — 统一错误响应格式。"""
 
 import logging
 

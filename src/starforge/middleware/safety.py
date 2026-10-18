@@ -1,13 +1,4 @@
-"""安全中间件 — 工具调用前置检查 + 操作审计。
-
-基于 LangChain AgentMiddleware 的 wrap_tool_call 钩子（同步/异步各一份）。检查通过
-才执行工具，违规直接返回拦截的 ToolMessage（不让工具真正运行），并记录审计日志。
-审计日志（audit log）是安全监控的"留痕"——记录"agent 在什么时候、执行了什么工具操作、结果如何"，供事后追溯和审查
-
-默认检查规则：
-- fetch_web_page：URL 协议白名单（http/https）+ SSRF 防护（拦内网/本机地址）
-- search_web：敏感词钩子（BLOCKED_KEYWORDS 为空列表时关闭，可扩展）
-"""
+"""安全中间件 — 工具调用前置检查 + 操作审计。"""
 
 import ipaddress
 import logging
@@ -70,23 +61,12 @@ def _check_url(url: str) -> str | None:
 
 
 def blocked_message(reason: str, tool_call_id: str) -> ToolMessage:
-    """构造"被拦截"的 ToolMessage。
-
-    **不要给它设 name 字段**：name 为 None 即视为"这个工具没真正跑过"。
-    被拦下的调用显然没有取到任何数据，设了 name 就会被下游当成一次生效的
-    工具调用。这条契约有单测钉住，见 tests/test_safety.py。
-    """
+    """构造"被拦截"的 ToolMessage。"""
     return ToolMessage(content=f"[安全拦截] {reason}", tool_call_id=tool_call_id)
 
 
 class _SafetyMiddleware(AgentMiddleware):
-    """工具调用前置检查（拦截违规）+ 操作审计。
-
-    **同步与异步两个钩子都实现**，共用下面 `_pre` / `_audit` 两份逻辑。这不是可有可无
-    的对称：同一个专家会被**两条路径**调到 —— 串行的总指挥那条路走库的 `call_agent`
-    （同步 `agent.invoke`），并行的多部分那条路走 `ainvoke`。只实现同步钩子的话，
-    异步那条路会直接抛 `awrap_tool_call is not available`，而**检查根本没跑**。
-    """
+    """工具调用前置检查（拦截违规）+ 操作审计。"""
 
     def _pre(self, request: ToolCallRequest) -> tuple[str, str | None]:
         """前置检查。返回 `(工具名, 拦截原因或 None)`。"""

@@ -22,6 +22,10 @@ _mem_backup.json
 # impeccable 设计工具产物（本地中间态，不入库）
 .impeccable/
 
+# 本地 AI 工具状态（个人权限/会话记忆，不入库）
+.claude/settings.local.json
+.workbuddy/
+
 # 前端（web/ 的 Vue 工程）：依赖与构建产物都不入库。
 # dist/ 由 `npm run build` 生成，部署时现build；package-lock.json 要提交（锁版本）。
 web/node_modules/

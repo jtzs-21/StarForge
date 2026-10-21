@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379"
     judge_api_key: str = ""
     judge_base_url: str = "https://api.xiaomimimo.com/v1"
-    judge_model: str = "mimo-v2.5"
+    judge_model: str = "mimo-v2.6-flash"
     user_id: str = "starforge"
     api_token: str = ""
     cors_origins: str = "*"

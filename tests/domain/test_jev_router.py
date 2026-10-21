@@ -62,7 +62,7 @@ def test_endpoint_defaults_to_typesafe(monkeypatch):
     for key in ("JEV_API_URL", "JEV_MODEL", "JEV_TIMEOUT"):
         monkeypatch.delenv(key, raising=False)
     url, model, timeout = jev_router.endpoint()
-    assert "typesafe.ai" in url and model == "jev-1.13.0" and timeout == 1.5
+    assert "typesafe.ai" in url and model == jev_router.DEFAULT_MODEL and timeout == 1.5
 
 
 def test_endpoint_reads_env(monkeypatch):
@@ -76,7 +76,8 @@ def test_endpoint_reads_env(monkeypatch):
 def test_typesafe_without_key_skips(monkeypatch):
     """连 typesafe 却没配 key：直接弃权，不发无意义的请求。"""
     monkeypatch.setenv("JEV_API_URL", "https://api.typesafe.ai/v1/systemone")
-    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    for name in jev_router.KEY_ENVS:
+        monkeypatch.delenv(name, raising=False)
     seen: dict = {}
     _client(monkeypatch, resp=_Resp(_OK), seen=seen)
     assert asyncio.run(jev_router.classify("今晚看木星", _CRITERIA)) is None
@@ -87,7 +88,8 @@ def test_compatible_endpoint_needs_no_key(monkeypatch):
     """兼容端点（Simple Jev 公共 demo）不需要 Authorization，也要能出结果。"""
     monkeypatch.setenv("JEV_API_URL", "https://example.test/v1/classifier")
     monkeypatch.setenv("JEV_MODEL", "demo-classifier")
-    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    for name in jev_router.KEY_ENVS:
+        monkeypatch.delenv(name, raising=False)
     seen: dict = {}
     _client(monkeypatch, resp=_Resp(_OK), seen=seen)
 
@@ -126,3 +128,27 @@ def test_empty_choice_returns_none(monkeypatch):
     payload = {"answers": {"route": {"choice": ""}, "is_compound": {"noul": 0}}}
     _client(monkeypatch, resp=_Resp(payload))
     assert asyncio.run(jev_router.classify("今晚看木星", _CRITERIA)) is None
+
+
+def test_jev_api_key_wins_over_legacy_name(monkeypatch):
+    """JEV_API_KEY 优先于历史名 TYPESAFE_API_KEY：现在装的可能是别家的 key。"""
+    monkeypatch.setenv("JEV_API_KEY", "new-key")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "old-key")
+    assert jev_router.api_key() == "new-key"
+
+
+def test_legacy_key_still_works(monkeypatch):
+    """没有新变量名时回落到历史名，老部署不用改配置。"""
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
+    monkeypatch.setenv("TYPESAFE_API_KEY", "old-key")
+    assert jev_router.api_key() == "old-key"
+
+
+def test_key_reaches_authorization_header(monkeypatch):
+    """key 必须真的进 Authorization 头 —— 走代理端点时这是唯一鉴权方式。"""
+    monkeypatch.setenv("JEV_API_URL", "https://openrouter.ai/api/alpha/decisions")
+    monkeypatch.setenv("JEV_API_KEY", "sk-or-test")
+    seen: dict = {}
+    _client(monkeypatch, resp=_Resp(_OK), seen=seen)
+    assert asyncio.run(jev_router.classify("今晚看木星", _CRITERIA)) is not None
+    assert seen["headers"]["Authorization"] == "Bearer sk-or-test"

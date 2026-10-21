@@ -3,15 +3,17 @@
 import logging
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 
 logger = logging.getLogger(__name__)
 
 API_URL = "https://api.typesafe.ai/v1/systemone"
-DEFAULT_MODEL = "jev-1.13.0"
-KEY_ENV = "TYPESAFE_API_KEY"
+DEFAULT_MODEL = "jev-1.14"
+# 密钥优先读 JEV_API_KEY；TYPESAFE_API_KEY 是历史名，保留回落。走代理端点时两者都可能装
+# 的是别家的 key（如 OpenRouter），所以名字不再假定来源。
+KEY_ENVS = ("JEV_API_KEY", "TYPESAFE_API_KEY")
 MODE_ENV = "JEV_FASTPATH_MODE"
 DEFAULT_TIMEOUT = 1.5
 
@@ -51,6 +53,8 @@ class JevHint:
     is_compound: bool
     compound_p: float
     model: str
+    # jev-1.14 起返回全标签分布，用来解释「为什么置信度只有 0.7」；老版本没有这个字段。
+    probabilities: dict[str, float] = field(default_factory=dict)
 
 
 def endpoint() -> tuple[str, str, float]:
@@ -60,6 +64,15 @@ def endpoint() -> tuple[str, str, float]:
         os.environ.get(MODEL_ENV, "").strip() or DEFAULT_MODEL,
         float(os.environ.get(TIMEOUT_ENV) or DEFAULT_TIMEOUT),
     )
+
+
+def api_key() -> str:
+    """分诊密钥：JEV_API_KEY 优先，回落历史名 TYPESAFE_API_KEY。"""
+    for name in KEY_ENVS:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
 
 
 async def classify(
@@ -77,7 +90,7 @@ async def classify(
     api_url, default_model, default_timeout = endpoint()
     model = model or default_model
     timeout = default_timeout if timeout is None else timeout
-    key = os.environ.get(KEY_ENV, "").strip()
+    key = api_key()
     if not key and "typesafe" in api_url:
         return None
     payload = {
@@ -111,14 +124,18 @@ async def classify(
                 is_compound=compound_p > 0.5,
                 compound_p=compound_p,
                 model=str(body.get("model") or model),
+                probabilities={str(k): float(v)
+                               for k, v in (route.get("probabilities") or {}).items()},
             )
     except Exception as exc:
         logger.warning("[jev] 分诊失败（回落总指挥）%s: %s",
                        type(exc).__name__, exc)
         return None
-    logger.debug("[jev] %s conf=%.2f compound=%s · %.0fms",
+    logger.debug("[jev] %s conf=%.2f compound=%s · %.0fms · %s",
                  hint.choice, hint.confidence, hint.is_compound,
-                 (time.monotonic() - t0) * 1000)
+                 (time.monotonic() - t0) * 1000,
+                 " ".join(f"{k}={v:.2f}" for k, v in
+                          sorted(hint.probabilities.items(), key=lambda kv: -kv[1])))
     if not hint.choice:
         return None
     return hint

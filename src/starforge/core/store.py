@@ -46,6 +46,8 @@ def create_collection(client: MilvusClient, name: str = COLLECTION_DEFAULT) -> N
     )
     schema.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR)
     schema.add_field("metadata", DataType.JSON)
+    # 配置BM25内置函数，存入的text会被milvus底层自动分词，然后经过BM25计算每个词的权重然后存入sparse
+    # 用字典存储{12:0.1, 25:0.2}，上面定义了中文分词，milvus底层会调用类似“jieba”这样的词表字典，会把每个词转换成对应的id，所以12表示词对应的id，0.1表示经过BM25计算的词的权重
     schema.add_function(Function(
         name="bm25", function_type=FunctionType.BM25,
         input_field_names=["text"], output_field_names=["sparse"],

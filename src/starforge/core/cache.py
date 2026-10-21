@@ -215,6 +215,7 @@ def invalidate_qa_for_topic(topic: str) -> None:
     if r is None:
         return
     try:
+        # scan_iter基于游标的迭代器，每次只取一小批，避免一次性拉取所有 key 导致阻塞
         for k in r.scan_iter(f"{QA_PREFIX}*", count=_SCAN_COUNT):
             try:
                 d = json.loads(r.get(k))

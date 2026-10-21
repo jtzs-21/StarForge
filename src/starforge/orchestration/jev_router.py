@@ -11,9 +11,13 @@ logger = logging.getLogger(__name__)
 
 API_URL = "https://api.typesafe.ai/v1/systemone"
 DEFAULT_MODEL = "jev-1.13.0"
+KEY_ENV = "TYPESAFE_API_KEY"
+MODE_ENV = "JEV_FASTPATH_MODE"
 DEFAULT_TIMEOUT = 1.5
 
-MODE_ENV = "JEV_FASTPATH_MODE"
+URL_ENV = "JEV_API_URL"
+MODEL_ENV = "JEV_MODEL"
+TIMEOUT_ENV = "JEV_TIMEOUT"
 
 _invalid_mode_warned = False
 
@@ -49,18 +53,32 @@ class JevHint:
     model: str
 
 
+def endpoint() -> tuple[str, str, float]:
+    """(地址, 模型, 超时)：默认连 typesafe，可用环境变量换成兼容端点。"""
+    return (
+        os.environ.get(URL_ENV, "").strip() or API_URL,
+        os.environ.get(MODEL_ENV, "").strip() or DEFAULT_MODEL,
+        float(os.environ.get(TIMEOUT_ENV) or DEFAULT_TIMEOUT),
+    )
+
+
 async def classify(
     request: str,
     criteria: dict[str, str],
     *,
-    model: str = DEFAULT_MODEL,
-    timeout: float = DEFAULT_TIMEOUT,
+    model: str | None = None,
+    timeout: float | None = None,
 ) -> JevHint | None:
     """问一次 JEV（route + is_compound）。**永不抛**：任何失败 → None（回落）。"""
     if fastpath_mode() == "off":
         return None
-    key = os.environ.get("TYPESAFE_API_KEY", "").strip()
-    if not key or not request or not criteria:
+    if not request or not criteria:
+        return None
+    api_url, default_model, default_timeout = endpoint()
+    model = model or default_model
+    timeout = default_timeout if timeout is None else timeout
+    key = os.environ.get(KEY_ENV, "").strip()
+    if not key and "typesafe" in api_url:
         return None
     payload = {
         "state": request,
@@ -79,12 +97,9 @@ async def classify(
     }
     t0 = time.monotonic()
     try:
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout)) as client:
-            resp = await client.post(
-                API_URL,
-                headers={"Authorization": f"Bearer {key}"},
-                json=payload,
-            )
+            resp = await client.post(api_url, headers=headers, json=payload)
             resp.raise_for_status()
             body = resp.json() or {}
             answers = body.get("answers") or {}

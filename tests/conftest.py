@@ -20,6 +20,9 @@ for _var in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2"):
 # e2e 都会真发 HTTP —— 慢、依赖外网、烧配额，还会让顶替首调打乱假模型的脚本时序。
 # 单测要验证 JEV 行为时在自己文件里 monkeypatch 覆盖（见 test_jev_fastpath）。
 os.environ["TYPESAFE_API_KEY"] = ""
+# 端点也钉回 typesafe：.env 里若配了兼容端点（免 key 的 Simple Jev），清 key 就挡不住了。
+os.environ["JEV_API_URL"] = ""
+os.environ["JEV_MODEL"] = ""
 # 快路径开关钉在 on：否则 .env 里日后写的 off/shadow 会静默改变全链路测试
 # 走的路径（要测 shadow/off 的用例在自己文件里 monkeypatch 覆盖）。
 os.environ["JEV_FASTPATH_MODE"] = "on"

@@ -1,0 +1,16 @@
+{
+  "_note": "太阳系天体：canonical 是 de421 里的段名，aliases 是用户可能说出的写法（已归一化）。",
+  "bodies": [
+    {"canonical": "sun", "zh": "太阳", "aliases": ["太阳", "日", "sun"]},
+    {"canonical": "moon", "zh": "月球", "aliases": ["月球", "月亮", "月", "moon"]},
+    {"canonical": "mercury barycenter", "zh": "水星", "aliases": ["水星", "mercury"]},
+    {"canonical": "venus barycenter", "zh": "金星", "aliases": ["金星", "启明星", "长庚星", "太白", "venus"]},
+    {"canonical": "earth", "zh": "地球", "aliases": ["地球", "earth"]},
+    {"canonical": "mars barycenter", "zh": "火星", "aliases": ["火星", "荧惑", "mars"]},
+    {"canonical": "jupiter barycenter", "zh": "木星", "aliases": ["木星", "岁星", "jupiter"]},
+    {"canonical": "saturn barycenter", "zh": "土星", "aliases": ["土星", "镇星", "saturn"]},
+    {"canonical": "uranus barycenter", "zh": "天王星", "aliases": ["天王星", "uranus"]},
+    {"canonical": "neptune barycenter", "zh": "海王星", "aliases": ["海王星", "neptune"]},
+    {"canonical": "pluto barycenter", "zh": "冥王星", "aliases": ["冥王星", "pluto"]}
+  ]
+}

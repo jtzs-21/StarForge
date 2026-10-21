@@ -184,11 +184,72 @@ def _plan_satellite(tgt: Target, location: str | tuple, hours_ahead: int) -> str
     )
 
 
+def _magnitude_hint(vmag: float) -> str:
+    """星等 → 用什么看；暗到一定程度直接说看不到。"""
+    if vmag <= 6.5:
+        return "肉眼可见"
+    if vmag <= 9.5:
+        return "需要双筒或小望远镜"
+    if vmag <= 12.0:
+        return "需要较大口径望远镜"
+    return "目前暗到业余设备基本看不到"
+
+
+def _plan_smallbody(tgt: Target, location: str | tuple, hours_ahead: int) -> str:
+    """小行星与彗星：向历表服务要一串位置，再自己算地平坐标。"""
+    from starforge.sources.sky_smallbody import SmallBodyUnavailable, query
+
+    lat, lon = _resolve_location(location)
+    head = f"观测地点：{location}（{lat:.2f}, {lon:.2f}）\n观测目标：{tgt.label}（{tgt.detail} · {tgt.canonical}）\n"
+    step_hours = 2 if hours_ahead >= 6 else 1
+    count = int(hours_ahead // step_hours) + 1
+    now_dt = datetime.now(dt_timezone.utc)
+    start = now_dt.replace(minute=0, second=0, microsecond=0)
+    try:
+        rows = query(tgt.canonical, tgt.body_type or "Asteroid", start, count, f"{step_hours}h")
+    except SmallBodyUnavailable as exc:
+        raise ValueError(f"{tgt.label}的历表暂时取不到，稍后再试") from exc
+
+    observer = _earth + wgs84.latlon(lat, lon)
+    samples = []
+    for row in rows:
+        body = Star(ra_hours=row["ra_hours"], dec_degrees=row["dec_degrees"])
+        alt, az, _ = observer.at(_ts.from_datetime(row["time"])).observe(body).apparent().altaz()
+        samples.append({**row, "alt": alt.degrees, "az": az.degrees})
+
+    sunset_utc, tz_offset = _fetch_sunset(lat, lon)
+    visible = [s for s in samples if s["alt"] > 0 and (sunset_utc is None or s["time"] >= sunset_utc)]
+    if not visible:
+        return head + f"未来 {hours_ahead} 小时内不在地平线以上（或天还没黑），暂时看不到。\n"
+
+    best = max(visible, key=lambda s: s["alt"])
+    local = best["time"] + timedelta(seconds=tz_offset)
+    hours_out = (best["time"] - now_dt).total_seconds() / 3600
+    still_rising = best is visible[-1] and best is samples[-1]
+    if hours_out < 0.5:
+        when = f"最佳观测时间：现在（正是最佳时机）（当地时间约 {local:%m-%d %H:%M}）"
+    elif still_rising:
+        when = f"观测窗口：{hours_out:.0f} 小时内仍在升高，真正最佳时刻可能在窗口之外（当地时间约 {local:%m-%d %H:%M}）"
+    else:
+        when = f"最佳观测时间：约 {hours_out:.0f} 小时后（当地时间约 {local:%m-%d %H:%M}）"
+    return (
+        f"{head}"
+        f"{when}\n"
+        f"高度角：{best['alt']:.0f}°（越高越清晰）\n"
+        f"方向：朝{_az_text(best['az'])}（方位角 {best['az']:.0f}°）\n"
+        f"星等：{best['vmag']:.1f} 等（{_magnitude_hint(best['vmag'])}）\n"
+        f"距离：{best['distance_au']:.2f} 天文单位\n"
+        f"说明：位置取自 IMCCE 历表（含摄动），按采样时刻逐点计算；移动天体每小时都在走，出发前再看一眼。\n"
+    )
+
+
 def plan_observation(target: str, location: str | tuple = "北京", hours_ahead: int = 12) -> str:
     """生成观测计划：任意天体 + 任意地点（城市名/经纬度）。"""
     tgt = resolve(target)
     if tgt.kind == "satellite":
         return _plan_satellite(tgt, location, hours_ahead)
+    if tgt.kind == "smallbody":
+        return _plan_smallbody(tgt, location, hours_ahead)
     body = _resolve_body(tgt)
     label = f"{tgt.label}（{tgt.detail}）" if tgt.detail else tgt.label
     lat, lon = _resolve_location(location)

@@ -1,0 +1,15 @@
+{
+  "_note": "小行星与彗星：zh 是显示名，name/type 是 IMCCE Miriade 的查询参数，aliases 已归一化。",
+  "bodies": [
+    {"zh": "谷神星", "name": "Ceres", "type": "Asteroid", "aliases": ["ceres", "1ceres"]},
+    {"zh": "灶神星", "name": "Vesta", "type": "Asteroid", "aliases": ["vesta", "4vesta"]},
+    {"zh": "智神星", "name": "Pallas", "type": "Asteroid", "aliases": ["pallas", "2pallas"]},
+    {"zh": "婚神星", "name": "Juno", "type": "Asteroid", "aliases": ["juno", "3juno"]},
+    {"zh": "爱神星", "name": "Eros", "type": "Asteroid", "aliases": ["eros", "433eros"]},
+    {"zh": "灵神星", "name": "Psyche", "type": "Asteroid", "aliases": ["psyche", "16psyche"]},
+    {"zh": "哈雷彗星", "name": "1P/Halley", "type": "Comet", "aliases": ["halley", "1p/halley"]},
+    {"zh": "恩克彗星", "name": "2P/Encke", "type": "Comet", "aliases": ["encke", "2p/encke"]},
+    {"zh": "斯威夫特-塔特尔彗星", "name": "109P/Swift-Tuttle", "type": "Comet",
+     "aliases": ["swift-tuttle", "109p/swift-tuttle"]}
+  ]
+}

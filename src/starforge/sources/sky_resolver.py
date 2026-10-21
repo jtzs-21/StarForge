@@ -41,6 +41,7 @@ class Target:
     vmag: float | None = None
     hip: int | None = None
     source: str = "catalog"
+    body_type: str | None = None
 
 
 def _make(entry: dict, query: str, source: str) -> Target:
@@ -50,6 +51,9 @@ def _make(entry: dict, query: str, source: str) -> Target:
         parts = [p for p in (entry.get("iau"), f"HIP {entry['hip']}" if entry.get("hip") else None) if p]
         detail = " · ".join(parts)
         canonical = entry.get("iau") or f"HIP {entry['hip']}"
+    elif entry["kind"] == "smallbody":
+        detail = "小行星" if entry["body_type"] == "Asteroid" else "彗星"
+        canonical = entry["name"]
     elif entry["kind"] == "dso":
         detail = entry.get("desig") or ""
         if entry.get("alt"):
@@ -71,6 +75,7 @@ def _make(entry: dict, query: str, source: str) -> Target:
         vmag=entry.get("vmag"),
         hip=entry.get("hip"),
         source=source,
+        body_type=entry.get("body_type"),
     )
 
 

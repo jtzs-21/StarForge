@@ -38,6 +38,7 @@ class SkyCatalog:
             dso_by_id[entry["id"]] = record
             self._add(record, entry.get("aliases") or [])
         self._add_extra_aliases(root / "aliases.json", dso_by_id)
+        self._add_smallbodies(root / "smallbodies.json")
 
         self.keys = sorted(self._index)
         self.fuzzy_keys = [k for k in self.keys if len(k) >= 3]
@@ -45,6 +46,16 @@ class SkyCatalog:
         for key, entries in self._index.items():
             for entry in entries:
                 self.aliases_by_entry.setdefault(id(entry), []).append(key)
+
+    def _add_smallbodies(self, path: Path) -> None:
+        """小行星与彗星：只存查询参数，位置在观测时向历表服务要。"""
+        if not path.exists():
+            return
+        for body in json.loads(path.read_text(encoding="utf-8"))["bodies"]:
+            entry = {"kind": "smallbody", "zh": body["zh"], "name": body["name"],
+                     "body_type": body["type"]}
+            names = [body["zh"], *body.get("aliases", [])]
+            self._add(entry, [normalize(n) for n in names])
 
     def _add_extra_aliases(self, path: Path, dso_by_id: dict[str, dict]) -> None:
         """把通俗叫法表挂到已加载的条目上。"""
@@ -95,6 +106,8 @@ def label_of(entry: dict) -> str:
         return entry["zh"]
     if entry["kind"] == "dso":
         return f"{entry['id']} {entry['zh']}" if entry.get("zh") else entry["id"]
+    if entry["kind"] == "smallbody":
+        return entry["zh"]
     return entry.get("zh") or entry.get("iau") or f"HIP {entry['hip']}"
 
 

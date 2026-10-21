@@ -1,10 +1,9 @@
-"""观星观测计划 — Skyfield 算天体坐标 + Open-Meteo Astronomy API 算日落/时区。"""
+"""观星观测计划 — Skyfield 算天体坐标 + 本地星历算日落/时区。"""
 
+import json
 import logging
 from datetime import timedelta, datetime, timezone as dt_timezone
 from pathlib import Path
-
-import json
 
 from skyfield import almanac
 from skyfield.api import load, wgs84
@@ -25,8 +24,6 @@ _earth = _eph["earth"]
 _DIRS = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
 
 _SAT_MIN_ALT = 10.0
-
-_NO_SUNSET_NOTE = "注意：日落时间查询失败，本次没有过滤白天时段，出发前请自行确认天黑时间。\n"
 
 _MOON_PHASES = [
     (0.03, "新月（几乎无月光，观星最佳）"),
@@ -111,20 +108,18 @@ def _resolve_place(location: str | tuple) -> tuple[float, float, str | None]:
         return float(lat), float(lon), None
 
     name = " ".join(str(location).split())
-    key = _city_zh().get(name) or _city_key(name)
-    entry = _cities().get(key) if key else None
-    if entry is None:
-        raise ValueError(
-            f"不认识地点「{location}」。内置 {len(_cities())} 个城市（北京/上海/东京…），"
-            f"也可以直接给经纬度，例如 (39.9, 116.4)"
-        )
-    return entry["lat"], entry["lon"], entry["tz"]
-
-
-def _resolve_location(location: str | tuple) -> tuple[float, float]:
-    """地点 → (纬度, 经度)。"""
-    lat, lon, _ = _resolve_place(location)
-    return lat, lon
+    # 「北京市」这类带行政后缀的写法也认：先按原名查，查不到再剥一个「市」
+    for candidate in (name, name[:-1] if name.endswith("市") else None):
+        if not candidate:
+            continue
+        key = _city_zh().get(candidate) or _city_key(candidate)
+        entry = _cities().get(key) if key else None
+        if entry is not None:
+            return entry["lat"], entry["lon"], entry["tz"]
+    raise ValueError(
+        f"不认识地点「{location}」。内置 {len(_cities())} 个城市（北京/上海/东京…），"
+        f"也可以直接给经纬度，例如 (39.9, 116.4)"
+    )
 
 
 def _utc_offset(tz_name: str | None, lon: float, when: datetime) -> int:
@@ -140,7 +135,7 @@ def _utc_offset(tz_name: str | None, lon: float, when: datetime) -> int:
 
 
 def _sun_times(lat: float, lon: float, tz_name: str | None = None) -> tuple[datetime | None, int]:
-    """本地星历算下一次日落：返回 (日落 UTC, 时区偏移秒)。"""
+    """本地星历算下一次日落：返回 (日落 UTC, 时区偏移秒)，只用于文案与本地时间换算。"""
     now = datetime.now(dt_timezone.utc)
     offset = _utc_offset(tz_name, lon, now)
     try:
@@ -163,6 +158,11 @@ def _sun_altitude(observer, t) -> float:
     return observer.at(t).observe(_eph["sun"]).apparent().altaz()[0].degrees
 
 
+def _is_dark(observer, t) -> bool:
+    """这一刻太阳是否在地平线下。按时刻逐点判断，才能跨过日出/日落。"""
+    return _sun_altitude(observer, t) < 0
+
+
 def _plan_satellite(tgt: Target, location: str | tuple, hours_ahead: int) -> str:
     """人造卫星：按过境窗口输出，不走整点采样。"""
     from starforge.sources.sky_satellite import SatelliteUnavailable, build, scan
@@ -178,7 +178,7 @@ def _plan_satellite(tgt: Target, location: str | tuple, hours_ahead: int) -> str
     observer = _earth + wgs84.latlon(lat, lon)
     passes = scan(satellite, lat, lon, _ts.from_datetime(now_dt), hours_ahead, _SAT_MIN_ALT, 30.0)
     _, tz_offset = _sun_times(lat, lon, tz)
-    dark = [p for p in passes if _sun_altitude(observer, p["peak_time"]) < 0]
+    dark = [p for p in passes if _is_dark(observer, p["peak_time"])]
 
     if not dark:
         return head + f"未来 {hours_ahead} 小时内没有天黑后的过境（高度角需 ≥ {_SAT_MIN_ALT:.0f}°）。\n"
@@ -233,11 +233,13 @@ def _plan_smallbody(tgt: Target, location: str | tuple, hours_ahead: int) -> str
     samples = []
     for row in rows:
         body = Star(ra_hours=row["ra_hours"], dec_degrees=row["dec_degrees"])
-        alt, az, _ = observer.at(_ts.from_datetime(row["time"])).observe(body).apparent().altaz()
-        samples.append({**row, "alt": alt.degrees, "az": az.degrees})
+        t = _ts.from_datetime(row["time"])
+        alt, az, _ = observer.at(t).observe(body).apparent().altaz()
+        samples.append({**row, "alt": alt.degrees, "az": az.degrees,
+                        "dark": _is_dark(observer, t)})
 
-    sunset_utc, tz_offset = _sun_times(lat, lon, tz)
-    visible = [s for s in samples if s["alt"] > 0 and (sunset_utc is None or s["time"] >= sunset_utc)]
+    _, tz_offset = _sun_times(lat, lon, tz)
+    visible = [s for s in samples if s["alt"] > 0 and s["dark"]]
     if not visible:
         return head + f"未来 {hours_ahead} 小时内不在地平线以上（或天还没黑），暂时看不到。\n"
 
@@ -259,7 +261,6 @@ def _plan_smallbody(tgt: Target, location: str | tuple, hours_ahead: int) -> str
         f"星等：{best['vmag']:.1f} 等（{_magnitude_hint(best['vmag'])}）\n"
         f"距离：{best['distance_au']:.2f} 天文单位\n"
         f"说明：位置取自 IMCCE 历表（含摄动），按采样时刻逐点计算；移动天体每小时都在走，出发前再看一眼。\n"
-        + ("" if sunset_utc is not None else _NO_SUNSET_NOTE)
     )
 
 
@@ -277,20 +278,25 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
     now_dt = datetime.now(dt_timezone.utc)
 
     sunset_utc, tz_offset = _sun_times(lat, lon, tz)
+    dark_now = _is_dark(observer, _ts.from_datetime(now_dt))
 
     rows = []
+    actual_alts = []
     best = None
     visible_since = None
     for h in range(hours_ahead + 1):
         t_dt = now_dt + timedelta(hours=h)
         t = _ts.from_datetime(t_dt)
         alt, az, _ = observer.at(t).observe(body).apparent().altaz()
-        after_sunset = sunset_utc is None or t_dt >= sunset_utc
-        rows.append((h, alt.degrees, az.degrees))
-        if alt.degrees > 0 and after_sunset and (best is None or alt.degrees > best[1]):
-            best = (h, alt.degrees, az.degrees)
-        if visible_since is None and alt.degrees > 0 and after_sunset:
+        actual_alts.append(alt.degrees)
+        # 白天/晨昏蒙影不算可观测：记账成 -90，最佳时刻与可见区间都据此判断。
+        visible_alt = alt.degrees if _is_dark(observer, t) else -90.0
+        rows.append((h, visible_alt, az.degrees))
+        if visible_alt > 0 and (best is None or visible_alt > best[1]):
+            best = (h, visible_alt, az.degrees)
+        if visible_since is None and visible_alt > 0:
             visible_since = h
+    observable = [i for i, row in enumerate(rows) if row[1] > 0]
 
     try:
         phase_frac = fraction_illuminated(_eph, "moon", _ts.from_datetime(now_dt))
@@ -299,7 +305,7 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
         moon_txt = "月相：暂无法计算"
 
     if best is None:
-        reason = "不在地平线上或天未黑" if sunset_utc is not None else "不在地平线上"
+        reason = "不在地平线上或天未黑" if any(a > 0 for a in actual_alts) else "不在地平线上"
         return (
             f"观测地点：{location}（{lat:.2f}, {lon:.2f}）\n"
             f"观测目标：{label}\n"
@@ -308,9 +314,10 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
         )
 
     h, alt, az = best
-    next_alt = rows[h + 1][1] if h + 1 < len(rows) else alt
+    next_alt = actual_alts[h + 1] if h + 1 < len(actual_alts) else alt
     rising = next_alt >= alt
-    at_window_end = h == hours_ahead
+    # 「窗口末尾」指最后一个可观测采样点，而不是 hours_ahead：天亮后的采样不算。
+    at_window_end = h == observable[-1]
     local = now_dt + timedelta(hours=h, seconds=tz_offset)
     local_txt = f"（当地时间约 {local:%m-%d %H:%M}）"
     if h == 0:
@@ -328,11 +335,13 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
             visible_txt = f"可见时长：不足 1 小时（从约 {visible_since} 小时后开始）"
         elif end == len(rows) - 1:
             visible_txt = f"可见时长：≥ {end - visible_since} 小时（窗口结束时仍在可见范围，从约 {visible_since} 小时后开始）"
-        else:
+        elif actual_alts[end + 1] <= 0:
             visible_txt = f"可见时长：约 {end - visible_since} 小时（从约 {visible_since} 小时后开始，之后落下）"
+        else:
+            visible_txt = f"可见时长：约 {end - visible_since} 小时（从约 {visible_since} 小时后开始，之后天亮）"
 
     sunset_txt = ""
-    if sunset_utc is not None:
+    if sunset_utc is not None and not dark_now:
         until_sunset = (sunset_utc - now_dt).total_seconds() / 3600
         if until_sunset > 0:
             sunset_txt = f"\n日落：约 {until_sunset:.1f} 小时后（天黑后才适合观星）"
@@ -347,5 +356,4 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
         f"{visible_txt}\n"
         f"{moon_txt}"
         f"{sunset_txt}"
-        + ("" if sunset_utc is not None else "\n" + _NO_SUNSET_NOTE)
     )

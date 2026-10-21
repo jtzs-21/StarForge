@@ -95,3 +95,13 @@ def test_format_shows_local_time(frozen):
     hours = [int(h) for h in re.findall(r"｜(\d{2}):", text)]
     assert hours, text
     assert all(hour >= 17 or hour <= 6 for hour in hours), text
+
+
+def test_dark_window_covers_current_night_after_midnight():
+    """午夜后运行不能退回「未来 6 小时」兜底：当前这一夜要算到天亮前。"""
+    from starforge.sources.tonight import _dark_window
+
+    now = datetime(2026, 10, 21, 14, 31, tzinfo=timezone.utc)  # 北京 22:31
+    start, end = _dark_window(39.9, 116.4, now)
+    assert start == now, f"已入夜却没从当前时刻开始: {start}"
+    assert end - start > timedelta(hours=5), f"可用时段被截短: {start} → {end}"

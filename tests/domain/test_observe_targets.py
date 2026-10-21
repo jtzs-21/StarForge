@@ -54,20 +54,38 @@ def test_no_best_time_claim_when_target_still_rising(frozen):
     assert "窗口之外" in out, out
 
 
-def test_missing_sunset_is_disclosed_not_hidden(frozen, monkeypatch):
-    """日落查不到时不能装作没事：白天时段会被当成可观测窗口，必须提示。"""
+def test_missing_sunset_does_not_lose_dark_filter(frozen, monkeypatch):
+    """日落查不到也不能丢掉天黑过滤：黑夜判定走太阳高度，不依赖日落接口。"""
     import starforge.sources.astronomy as A
 
     monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 8 * 3600))
     out = plan_observation("参宿五", "北京")
-    assert "没有过滤白天时段" in out, out
+    assert "高度角" in out, out
 
 
-def test_known_sunset_has_no_caveat(frozen, monkeypatch):
-    """正常拿到日落时间时不应该出现这条提示。"""
+def test_night_is_dark_even_if_next_sunset_is_tomorrow(frozen, monkeypatch):
+    """已入夜时，_sun_times 返回的是明天日落；不能因此把今晚当成「天未黑」。"""
     import starforge.sources.astronomy as A
     from datetime import datetime, timezone
 
-    sunset = datetime(2026, 2, 2, 9, 30, tzinfo=timezone.utc)
-    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (sunset, 8 * 3600))
-    assert "没有过滤白天时段" not in plan_observation("参宿五", "北京")
+    tomorrow = datetime(2026, 2, 3, 9, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (tomorrow, 8 * 3600))
+    out = plan_observation("木星", "北京")
+    assert "高度角" in out, f"已入夜却判成天未黑:\n{out}"
+    assert "天未黑" not in out, out
+
+
+def test_daytime_is_not_reported_as_observable(frozen, monkeypatch):
+    """白天天体在地平线上不等于可观测 —— 太阳高度为正时必须过滤掉。"""
+    import starforge.sources.astronomy as A
+    from datetime import datetime, timezone
+
+    class _Noon(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 2, 2, 4, 0, tzinfo=timezone.utc)  # 北京 12:00
+
+    monkeypatch.setattr(A, "datetime", _Noon)
+    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 8 * 3600))
+    out = plan_observation("太阳", "北京")
+    assert "天未黑" in out, out

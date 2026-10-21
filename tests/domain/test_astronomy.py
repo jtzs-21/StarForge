@@ -107,8 +107,8 @@ def test_plan_reports_contiguous_visible_hours_not_window_end(frozen, target, ho
 
 def test_plan_says_ge_when_still_up_at_window_end(frozen):
     """窗口结束时目标仍在地平线上 → 只能报下界（"≥ N 小时"），不能当成总时长。"""
-    out = plan_observation("月亮", "北京", hours_ahead=12)
-    # 实测月亮在 12 小时窗口末尾（高度角 0.7°）仍在可见范围
+    # 8 小时窗口（北京 20:00 → 次日 04:00）整个都在夜里，月亮仍在可见范围。
+    out = plan_observation("月亮", "北京", hours_ahead=8)
     assert "可见时长：≥" in out, f"仍在可见范围时应报下界:\n{out}"
 
 def test_unknown_target_raises_friendly_error(frozen):

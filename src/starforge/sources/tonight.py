@@ -23,23 +23,23 @@ DSO_BONUS = 10.0
 def _dark_window(lat: float, lon: float, now: datetime) -> tuple[datetime, datetime]:
     """今晚可用的时段：日落后一小时到日出前一小时；没找到就退回未来 6 小时。"""
     topos = wgs84.latlon(lat, lon)
-    t0 = _ts.from_datetime(now)
+    # 从 24 小时前开始找，才能把「已经入夜」的这一段也算进来（否则午夜后会退回 6 小时兜底）。
+    t0 = _ts.from_datetime(now - timedelta(hours=24))
     t1 = _ts.from_datetime(now + timedelta(hours=24))
     times, events = almanac.find_discrete(t0, t1, almanac.sunrise_sunset(_eph, topos))
-    sunrises = [t for t, event in zip(times, events) if event == 1]
-    for sunset, event in zip(times, events):
-        if event != 0:
+    sunset = None
+    for t, event in zip(times, events):
+        if event == 0:
+            sunset = t.utc_datetime()
             continue
-        later = [t for t in sunrises if t.tt > sunset.tt]
-        if not later:
+        if sunset is None:
             continue
-        start = sunset.utc_datetime() + timedelta(minutes=60)
-        end = later[0].utc_datetime() - timedelta(minutes=60)
+        start = max(sunset + timedelta(minutes=60), now)
+        end = t.utc_datetime() - timedelta(minutes=60)
         if end > start:
             return start, end
+        sunset = None
     return now, now + timedelta(hours=6)
-
-
 
 
 

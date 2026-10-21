@@ -88,7 +88,7 @@ def test_plan_satellite_reports_pass_window(monkeypatch):
     }]
     monkeypatch.setattr(sat_mod, "build", lambda catnr: object())
     monkeypatch.setattr(sat_mod, "scan", lambda *a, **k: fake)
-    monkeypatch.setattr(A, "_fetch_sunset", lambda lat, lon: (None, 8 * 3600))
+    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 8 * 3600))
     monkeypatch.setattr(A, "_sun_altitude", lambda observer, t: -20.0)
 
     out = plan_observation("国际空间站", "北京")
@@ -107,7 +107,7 @@ def test_plan_satellite_without_dark_pass(monkeypatch):
     }]
     monkeypatch.setattr(sat_mod, "build", lambda catnr: object())
     monkeypatch.setattr(sat_mod, "scan", lambda *a, **k: fake)
-    monkeypatch.setattr(A, "_fetch_sunset", lambda lat, lon: (None, 8 * 3600))
+    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 8 * 3600))
     monkeypatch.setattr(A, "_sun_altitude", lambda observer, t: 12.0)
 
     out = plan_observation("国际空间站", "北京")

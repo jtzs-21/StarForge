@@ -4,7 +4,9 @@ import logging
 from datetime import timedelta, datetime, timezone as dt_timezone
 from pathlib import Path
 
-import httpx
+import json
+
+from skyfield import almanac
 from skyfield.api import load, wgs84
 from skyfield.almanac import fraction_illuminated
 from skyfield.starlib import Star
@@ -70,75 +72,90 @@ def _resolve_body(target: Target):
     )
 
 
-_CITY_FALLBACK = {
-    "北京": (39.9, 116.4),
-    "上海": (31.2, 121.5),
-    "广州": (23.1, 113.3),
-    "深圳": (22.5, 114.1),
-    "成都": (30.6, 104.1),
-    "杭州": (30.3, 120.2),
-    "西安": (34.3, 108.9),
-    "武汉": (30.6, 114.3),
-    "南京": (32.1, 118.8),
-    "重庆": (29.6, 106.5),
-    "香港": (22.3, 114.2),
-    "拉萨": (29.7, 91.1),
-}
+_CITY_DIR = Path(__file__).resolve().parent.parent / "catalog"
+_city_cache: dict[str, dict] | None = None
+_city_zh_cache: dict[str, str] | None = None
 
-_geo_cache: dict[str, tuple[float, float]] = {}
+
+def _cities() -> dict[str, dict]:
+    """内置城市表（GeoNames 生成），首次使用时加载。"""
+    global _city_cache
+    if _city_cache is None:
+        _city_cache = json.loads((_CITY_DIR / "cities.json").read_text(encoding="utf-8"))["cities"]
+    return _city_cache
+
+
+def _city_zh() -> dict[str, str]:
+    """中文城市名 → 查表键。"""
+    global _city_zh_cache
+    if _city_zh_cache is None:
+        _city_zh_cache = json.loads((_CITY_DIR / "cities_zh.json").read_text(encoding="utf-8"))
+    return _city_zh_cache
+
+
+def _city_key(name: str) -> str:
+    """城市名归一化成查表键：中文转拼音，英文去符号。"""
+    from starforge.sources.sky_names import normalize
+
+    if any("\u4e00" <= ch <= "\u9fff" for ch in name):
+        from pypinyin import lazy_pinyin
+
+        return "".join(lazy_pinyin(name)).lower()
+    return normalize(name)
+
+
+def _resolve_place(location: str | tuple) -> tuple[float, float, str | None]:
+    """地点 → (纬度, 经度, 时区名)；只查内置表，不联网。"""
+    if isinstance(location, tuple):
+        lat, lon = location
+        return float(lat), float(lon), None
+
+    name = " ".join(str(location).split())
+    key = _city_zh().get(name) or _city_key(name)
+    entry = _cities().get(key) if key else None
+    if entry is None:
+        raise ValueError(
+            f"不认识地点「{location}」。内置 {len(_cities())} 个城市（北京/上海/东京…），"
+            f"也可以直接给经纬度，例如 (39.9, 116.4)"
+        )
+    return entry["lat"], entry["lon"], entry["tz"]
 
 
 def _resolve_location(location: str | tuple) -> tuple[float, float]:
-    if isinstance(location, tuple):
-        return location
-    if location in _CITY_FALLBACK:
-        return _CITY_FALLBACK[location]
-    if location in _geo_cache:
-        return _geo_cache[location]
-    try:
-        resp = httpx.get(
-            "https://nominatim.openstreetmap.org/search",
-            params={"q": location, "format": "json", "limit": 1},
-            headers={"User-Agent": "StarForge Observation", "Accept-Language": "zh"},
-            timeout=15,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if not data:
-            raise ValueError(f"找不到城市：{location}")
-        coords = (float(data[0]["lat"]), float(data[0]["lon"]))
-        _geo_cache[location] = coords
-        return coords
-    except ValueError:
-        raise
-    except Exception as exc:
-        logger.warning("地理编码失败（%s）: %s", location, exc)
-        raise ValueError(
-            f"无法查询「{location}」的坐标（网络原因）。"
-            f"可改用预置城市（{'、'.join(list(_CITY_FALLBACK)[:5])} 等）或直接给经纬度。"
-        )
+    """地点 → (纬度, 经度)。"""
+    lat, lon, _ = _resolve_place(location)
+    return lat, lon
 
 
-def _fetch_sunset(lat: float, lon: float) -> tuple[datetime | None, int]:
-    """Open-Meteo Astronomy API 查日落：返回 (日落 UTC 时间, 时区偏移秒)。"""
+def _utc_offset(tz_name: str | None, lon: float, when: datetime) -> int:
+    """时区偏移（秒）：有 IANA 时区就用它，否则按经度估。"""
+    if tz_name:
+        try:
+            from zoneinfo import ZoneInfo
+
+            return int(when.astimezone(ZoneInfo(tz_name)).utcoffset().total_seconds())
+        except Exception:
+            pass
+    return int(round(lon / 15.0)) * 3600
+
+
+def _sun_times(lat: float, lon: float, tz_name: str | None = None) -> tuple[datetime | None, int]:
+    """本地星历算下一次日落：返回 (日落 UTC, 时区偏移秒)。"""
+    now = datetime.now(dt_timezone.utc)
+    offset = _utc_offset(tz_name, lon, now)
     try:
-        resp = httpx.get(
-            "https://api.open-meteo.com/v1/forecast",
-            params={
-                "latitude": lat, "longitude": lon,
-                "daily": "sunrise,sunset", "timezone": "auto", "forecast_days": 1,
-            },
-            timeout=10,
+        topos = wgs84.latlon(lat, lon)
+        times, events = almanac.find_discrete(
+            _ts.from_datetime(now),
+            _ts.from_datetime(now + timedelta(hours=36)),
+            almanac.sunrise_sunset(_eph, topos),
         )
-        resp.raise_for_status()
-        d = resp.json()
-        offset = int(d.get("utc_offset_seconds", 0))
-        sunset_local = d["daily"]["sunset"][0]
-        sunset_utc = datetime.fromisoformat(sunset_local) - timedelta(seconds=offset)
-        return sunset_utc.replace(tzinfo=dt_timezone.utc), offset
+        sunsets = [t.utc_datetime() for t, event in zip(times, events)
+                   if event == 0 and t.utc_datetime() >= now]
+        return (sunsets[0] if sunsets else None), offset
     except Exception as exc:
-        logger.warning("日落查询失败（Open-Meteo）: %s", exc)
-        return None, int(round(lon / 15.0)) * 3600
+        logger.warning("本地日落计算失败（%s, %s）: %s", lat, lon, exc)
+        return None, offset
 
 
 def _sun_altitude(observer, t) -> float:
@@ -150,7 +167,7 @@ def _plan_satellite(tgt: Target, location: str | tuple, hours_ahead: int) -> str
     """人造卫星：按过境窗口输出，不走整点采样。"""
     from starforge.sources.sky_satellite import SatelliteUnavailable, build, scan
 
-    lat, lon = _resolve_location(location)
+    lat, lon, tz = _resolve_place(location)
     head = f"观测地点：{location}（{lat:.2f}, {lon:.2f}）\n观测目标：{tgt.label}（{tgt.detail}）\n"
     try:
         satellite = build(int(tgt.canonical))
@@ -160,7 +177,7 @@ def _plan_satellite(tgt: Target, location: str | tuple, hours_ahead: int) -> str
     now_dt = datetime.now(dt_timezone.utc)
     observer = _earth + wgs84.latlon(lat, lon)
     passes = scan(satellite, lat, lon, _ts.from_datetime(now_dt), hours_ahead, _SAT_MIN_ALT, 30.0)
-    _, tz_offset = _fetch_sunset(lat, lon)
+    _, tz_offset = _sun_times(lat, lon, tz)
     dark = [p for p in passes if _sun_altitude(observer, p["peak_time"]) < 0]
 
     if not dark:
@@ -201,7 +218,7 @@ def _plan_smallbody(tgt: Target, location: str | tuple, hours_ahead: int) -> str
     """小行星与彗星：向历表服务要一串位置，再自己算地平坐标。"""
     from starforge.sources.sky_smallbody import SmallBodyUnavailable, query
 
-    lat, lon = _resolve_location(location)
+    lat, lon, tz = _resolve_place(location)
     head = f"观测地点：{location}（{lat:.2f}, {lon:.2f}）\n观测目标：{tgt.label}（{tgt.detail} · {tgt.canonical}）\n"
     step_hours = 2 if hours_ahead >= 6 else 1
     count = int(hours_ahead // step_hours) + 1
@@ -219,7 +236,7 @@ def _plan_smallbody(tgt: Target, location: str | tuple, hours_ahead: int) -> str
         alt, az, _ = observer.at(_ts.from_datetime(row["time"])).observe(body).apparent().altaz()
         samples.append({**row, "alt": alt.degrees, "az": az.degrees})
 
-    sunset_utc, tz_offset = _fetch_sunset(lat, lon)
+    sunset_utc, tz_offset = _sun_times(lat, lon, tz)
     visible = [s for s in samples if s["alt"] > 0 and (sunset_utc is None or s["time"] >= sunset_utc)]
     if not visible:
         return head + f"未来 {hours_ahead} 小时内不在地平线以上（或天还没黑），暂时看不到。\n"
@@ -255,11 +272,11 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
         return _plan_smallbody(tgt, location, hours_ahead)
     body = _resolve_body(tgt)
     label = f"{tgt.label}（{tgt.detail}）" if tgt.detail else tgt.label
-    lat, lon = _resolve_location(location)
+    lat, lon, tz = _resolve_place(location)
     observer = _earth + wgs84.latlon(lat, lon)
     now_dt = datetime.now(dt_timezone.utc)
 
-    sunset_utc, tz_offset = _fetch_sunset(lat, lon)
+    sunset_utc, tz_offset = _sun_times(lat, lon, tz)
 
     rows = []
     best = None

@@ -79,7 +79,7 @@ def frozen(monkeypatch):
             return datetime(2026, 10, 21, 12, 0, tzinfo=timezone.utc)
 
     monkeypatch.setattr(A, "datetime", _FixedNow)
-    monkeypatch.setattr(A, "_fetch_sunset", lambda lat, lon: (None, 8 * 3600))
+    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 8 * 3600))
     return A
 
 

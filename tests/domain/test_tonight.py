@@ -54,10 +54,7 @@ def frozen(monkeypatch):
             return datetime(2026, 10, 21, 9, 11, tzinfo=timezone.utc)
 
     monkeypatch.setattr(tonight_mod, "datetime", _FixedNow)
-    monkeypatch.setattr(tonight_mod, "_fetch_sunset", lambda lat, lon: (None, 8 * 3600))
-    tonight_mod._offsets.clear()
     yield
-    tonight_mod._offsets.clear()
 
 
 def test_recommend_prefers_bright_planets(frozen):

@@ -27,7 +27,7 @@ def frozen(monkeypatch):
     import starforge.sources.astronomy as A
 
     monkeypatch.setattr(A, "datetime", _FixedNow)
-    monkeypatch.setattr(A, "_fetch_sunset", lambda lat, lon: (None, 0))
+    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 0))
     return A
 
 # ── 月照比例：用真实值，不是相位角 ─────────────────────────────────────────

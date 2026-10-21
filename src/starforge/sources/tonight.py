@@ -1,6 +1,5 @@
 """今晚看什么：在本地目录里挑出当天夜里高度够、够亮、离月亮远的目标。"""
 
-import time
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -8,7 +7,7 @@ from skyfield import almanac
 from skyfield.api import wgs84
 
 from starforge.sources.astronomy import (
-    _az_text, _earth, _eph, _fetch_sunset, _resolve_location, _ts,
+    _az_text, _earth, _eph, _resolve_place, _ts, _utc_offset,
 )
 from starforge.sources.sky_catalog import get_catalog
 
@@ -19,8 +18,6 @@ MOON_SEP = 45.0
 STEP_MINUTES = 20
 PLANET_BONUS = 30.0
 DSO_BONUS = 10.0
-
-_offsets: dict[tuple[float, float], tuple[float, int]] = {}
 
 
 def _dark_window(lat: float, lon: float, now: datetime) -> tuple[datetime, datetime]:
@@ -43,21 +40,7 @@ def _dark_window(lat: float, lon: float, now: datetime) -> tuple[datetime, datet
     return now, now + timedelta(hours=6)
 
 
-def _local_offset(lat: float, lon: float) -> int:
-    """当地时间偏移（秒）：优先问日落接口，拿不到就按经度估；结果缓存 6 小时。"""
-    key = (round(lat, 2), round(lon, 2))
-    cached = _offsets.get(key)
-    if cached and time.monotonic() - cached[0] < 6 * 3600:
-        return cached[1]
-    offset = int(round(lon / 15.0)) * 3600
-    try:
-        sunset, fetched = _fetch_sunset(lat, lon)
-        if sunset is not None:
-            offset = fetched
-    except Exception:
-        pass
-    _offsets[key] = (time.monotonic(), offset)
-    return offset
+
 
 
 def _precess(ra_deg, dec_deg, jd: float) -> tuple[np.ndarray, np.ndarray]:
@@ -133,10 +116,10 @@ def _planets(at: datetime) -> list[dict]:
 
 def recommend(location: str | tuple = "北京", limit: int = 6) -> dict:
     """返回今晚值得看的若干目标，按「高度 + 亮度 + 类型 - 月光干扰」排序。"""
-    lat, lon = _resolve_location(location)
+    lat, lon, tz = _resolve_place(location)
     now = datetime.now(timezone.utc)
     start, end = _dark_window(lat, lon, now)
-    offset = _local_offset(lat, lon)
+    offset = _utc_offset(tz, lon, now)
 
     moments, slot = [], start
     while slot <= end:

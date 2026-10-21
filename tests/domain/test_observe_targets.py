@@ -21,7 +21,7 @@ def frozen(monkeypatch):
     import starforge.sources.astronomy as A
 
     monkeypatch.setattr(A, "datetime", _FixedNow)
-    monkeypatch.setattr(A, "_fetch_sunset", lambda lat, lon: (None, 0))
+    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 0))
     return A
 
 
@@ -58,7 +58,7 @@ def test_missing_sunset_is_disclosed_not_hidden(frozen, monkeypatch):
     """日落查不到时不能装作没事：白天时段会被当成可观测窗口，必须提示。"""
     import starforge.sources.astronomy as A
 
-    monkeypatch.setattr(A, "_fetch_sunset", lambda lat, lon: (None, 8 * 3600))
+    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 8 * 3600))
     out = plan_observation("参宿五", "北京")
     assert "没有过滤白天时段" in out, out
 
@@ -69,5 +69,5 @@ def test_known_sunset_has_no_caveat(frozen, monkeypatch):
     from datetime import datetime, timezone
 
     sunset = datetime(2026, 2, 2, 9, 30, tzinfo=timezone.utc)
-    monkeypatch.setattr(A, "_fetch_sunset", lambda lat, lon: (sunset, 8 * 3600))
+    monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (sunset, 8 * 3600))
     assert "没有过滤白天时段" not in plan_observation("参宿五", "北京")

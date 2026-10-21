@@ -1,4 +1,4 @@
-"""JEV zero-shot 路由评测：现网 7 类判据直接喂 TypeSafe API，量迁移准确率与延迟。"""
+"""前置分诊 zero-shot 路由评测：现网 7 类判据直接喂 TypeSafe API，量迁移准确率与延迟。"""
 
 import argparse
 import json
@@ -15,7 +15,9 @@ from starforge.eval.bench_ttft import pct
 from starforge.eval.dataset import CASES, ROUTE_LABELS
 from starforge.orchestration.multiagent import _TEAM_EXPERTS, _WORKER_ROUTE
 
-API_URL = "https://api.typesafe.ai/v1/systemone"
+from starforge.orchestration.fastpath import endpoint as _endpoint
+
+API_URL, DEFAULT_MODEL, DEFAULT_TIMEOUT = _endpoint()
 
 _INSTRUCTIONS = "把这句用户请求交给最合适的一位专家。判据与易混边界见各选项描述。"
 
@@ -122,9 +124,9 @@ def summarize(rows: list[dict]) -> dict:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="JEV zero-shot 路由/复合判断评测")
+    ap = argparse.ArgumentParser(description="前置分诊 zero-shot 路由/复合判断评测")
     ap.add_argument("--limit", type=int, default=0, help="只跑前 N 题（冒烟用）")
-    ap.add_argument("--model", default="jev-1.13.0",
+    ap.add_argument("--model", default=DEFAULT_MODEL,
                     help="模型名（默认 pin 版本号：阈值对着特定版本的 confidence "
                          "分布调，浮动别名一漂曲线就失效）")
     ap.add_argument("--task", choices=("route", "compound"), default="route",
@@ -134,15 +136,18 @@ def main() -> None:
                          "compound=14 复合题跑 choice（看它们的 conf，"
                          "判对=选中任一期望子路由）")
     ap.add_argument("--out", default="",
-                    help="结果 JSON 落盘路径（默认 data/jev-eval/时间戳-task.json）")
+                    help="结果 JSON 落盘路径（默认 data/route-eval/时间戳-task.json）")
     args = ap.parse_args()
 
     load_dotenv()
-    key = os.environ.get("TYPESAFE_API_KEY", "").strip()
+    if not API_URL:
+        print("缺 FASTPATH_API_URL：未配置分诊端点，无法评测。")
+        return 1
+    key = os.environ.get("FASTPATH_AUTH_TOKEN", "").strip()
     if not key:
         sys.exit(
-            "缺 TYPESAFE_API_KEY：到 https://console.typesafe.ai/keys 创建，\n"
-            "写进 .env（形如 TYPESAFE_API_KEY=tsk_xxx，.gitignore 已覆盖 .env）后重跑。"
+            "缺 FASTPATH_API_URL / FASTPATH_AUTH_TOKEN：先在 .env 里配置分诊端点\n"
+            "（.gitignore 已覆盖 .env），再重跑本脚本。"
         )
 
     criteria = build_criteria()
@@ -274,7 +279,7 @@ def main() -> None:
         out_path = Path(args.out)
     else:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        out_path = Path(__file__).resolve().parents[3] / "data" / "jev-eval" / \
+        out_path = Path(__file__).resolve().parents[3] / "data" / "route-eval" / \
             f"{stamp}-{args.task}.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(

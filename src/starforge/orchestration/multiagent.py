@@ -35,7 +35,7 @@ from langgraph.types import Overwrite
 from pydantic import BaseModel, Field
 from typing_extensions import NotRequired
 
-from starforge.orchestration import jev_router
+from starforge.orchestration import fastpath
 from starforge.orchestration.agents import (
     DATA_RESEARCHER_PROMPT,
     OBSERVER_PROMPT,
@@ -391,7 +391,7 @@ async def _gate_verdict(state: AgentState) -> dict:
     data = extract_json((await _build_llm(thinking=False).ainvoke(prompt)).content)
     if not isinstance(data, dict):
         logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）"
-                       "—— 但 verdict 记 unknown：JEV 直答只认明确 safe")
+                       "—— 但 verdict 记 unknown：前置分诊 直答只认明确 safe")
         logger.info("%s safety_gate %.2fs（判定不可解析）",
                     timing_prefix(*state_ids(state)), time.monotonic() - t0)
         return {"safety_verdict": "unknown"}
@@ -406,20 +406,20 @@ async def _gate_verdict(state: AgentState) -> dict:
     return {**(await refuse_node(state)), "next": "refuse", "safety_verdict": "unsafe"}
 
 
-async def _jev_probe(state: AgentState) -> dict:
-    """并行窗口第三路：JEV 分诊 → `route_hint`。**永不抛**（整体 try 兜底）。"""
+async def _classify_probe(state: AgentState) -> dict:
+    """并行窗口第三路：前置分诊 → `route_hint`。**永不抛**（整体 try 兜底）。"""
     t0 = time.monotonic()
     try:
-        hint = await jev_router.classify(state.request, criteria=_jev_criteria())
+        hint = await fastpath.classify(state.request, criteria=_route_criteria())
         if hint is None:
-            logger.info("%s jev_route %.2fs（不可用 → 回落总指挥）",
+            logger.info("%s route_hint %.2fs（不可用 → 回落总指挥）",
                         timing_prefix(*state_ids(state)), time.monotonic() - t0)
             return {}
         worker = _ROUTE_TO_WORKER.get(hint.choice, "")
         if not worker:
-            logger.warning("[jev] 未知路由标签 %r（回落）", hint.choice)
+            logger.warning("[fastpath] 未知路由标签 %r（回落）", hint.choice)
             return {}
-        logger.info("%s jev_route %.2fs（%s conf=%.2f compound_p=%.2f）",
+        logger.info("%s route_hint %.2fs（%s conf=%.2f compound_p=%.2f）",
                     timing_prefix(*state_ids(state)), time.monotonic() - t0,
                     worker, hint.confidence, hint.compound_p)
         return {"route_hint": {"worker": worker,
@@ -427,22 +427,22 @@ async def _jev_probe(state: AgentState) -> dict:
                                "is_compound": hint.is_compound,
                                "compound_p": hint.compound_p}}
     except Exception as exc:
-        logger.warning("[jev] 分诊路异常（已回落）: %s", exc, exc_info=True)
+        logger.warning("[fastpath] 分诊路异常（已回落）: %s", exc, exc_info=True)
         return {}
 
 
 async def safety_gate_node(state: AgentState) -> dict:
-    """前置安全门 **+ 记忆加载 + JEV 分诊**（三路并行）：首字前的固定开销是三者的 max。"""
+    """前置安全门 **+ 记忆加载 + 前置分诊**（三路并行）：首字前的固定开销是三者的 max。"""
     t0 = time.monotonic()
     mem_task = asyncio.ensure_future(asyncio.to_thread(load_memory_node, state))
     gate_task = asyncio.ensure_future(_gate_verdict(state))
-    jev_task = asyncio.ensure_future(_jev_probe(state))
+    route_task = asyncio.ensure_future(_classify_probe(state))
     try:
         done, pending = await asyncio.wait(
-            {mem_task, gate_task, jev_task}, return_when=asyncio.FIRST_EXCEPTION,
+            {mem_task, gate_task, route_task}, return_when=asyncio.FIRST_EXCEPTION,
         )
     except BaseException:
-        for t in (mem_task, gate_task, jev_task):
+        for t in (mem_task, gate_task, route_task):
             t.cancel()
         raise
     for t in pending:
@@ -451,13 +451,13 @@ async def safety_gate_node(state: AgentState) -> dict:
         if t in done and not t.cancelled() and t.exception() is not None:
             raise t.exception()
     try:
-        jev_part = (jev_task.result()
-                    if jev_task in done and not jev_task.cancelled() else {})
+        route_part = (route_task.result()
+                    if route_task in done and not route_task.cancelled() else {})
     except Exception:
-        jev_part = {}
-    logger.info("%s 安全门×记忆×JEV 并行墙钟 %.2fs",
+        route_part = {}
+    logger.info("%s 安全门×记忆×前置分诊 并行墙钟 %.2fs",
                 timing_prefix(*state_ids(state)), time.monotonic() - t0)
-    return {**mem_task.result(), **gate_task.result(), **jev_part}
+    return {**mem_task.result(), **gate_task.result(), **route_part}
 
 
 def route_after_safety_gate(state: AgentState) -> str:
@@ -959,8 +959,8 @@ _TEAM_EXPERTS = {
 }
 
 
-def _jev_criteria() -> dict[str, str]:
-    """现网 7 条判据 → JEV choice criteria（key 用路由标签）。"""
+def _route_criteria() -> dict[str, str]:
+    """现网 7 条判据 → 前置分诊 choice criteria（key 用路由标签）。"""
     return {_WORKER_ROUTE[worker]: desc for worker, desc in _TEAM_EXPERTS.items()}
 
 
@@ -1003,11 +1003,11 @@ _SUPERVISOR_PROMPT = (
 )
 
 
-JEV_MIN_CONF = 0.85
-JEV_MAX_COMPOUND_P = 0.2
+前置分诊_MIN_CONF = 0.85
+前置分诊_MAX_COMPOUND_P = 0.2
 
 
-def jev_fast_reply(state, messages) -> dict | None:
+def fast_reply(state, messages) -> dict | None:
     """首跳顶替判定（纯函数）：满足全部条件 → `{"worker", "task"}`，否则 None（回落）。"""
     verdict = (state.get("safety_verdict") if isinstance(state, dict)
                else getattr(state, "safety_verdict", "")) or ""
@@ -1017,9 +1017,9 @@ def jev_fast_reply(state, messages) -> dict | None:
             else getattr(state, "route_hint", None)) or {}
     if not hint:
         return None
-    if float(hint.get("compound_p") or 0) > JEV_MAX_COMPOUND_P:
+    if float(hint.get("compound_p") or 0) > 前置分诊_MAX_COMPOUND_P:
         return None
-    if float(hint.get("confidence") or 0) < JEV_MIN_CONF:
+    if float(hint.get("confidence") or 0) < 前置分诊_MIN_CONF:
         return None
     worker = str(hint.get("worker") or "")
     if worker not in _TEAM_WORKERS:
@@ -1033,39 +1033,39 @@ def jev_fast_reply(state, messages) -> dict | None:
 
 class JevFastPath(AgentMiddleware):
     """总指挥首跳的快路径：消费窗口算好的 `route_hint`，拿得准就不叫 LLM。"""
-    name = "jev_fast_path"
+    name = "fast_path"
 
     def wrap_model_call(self, request, handler):
-        reply = jev_fast_reply(request.state, request.messages)
+        reply = fast_reply(request.state, request.messages)
         if reply is None:
             return handler(request)
-        if jev_router.fastpath_mode() == "shadow":
+        if fastpath.fastpath_mode() == "shadow":
             self._log_shadow(request.state, reply)
             return handler(request)
         return self._synthesize(request.state, reply)
 
     async def awrap_model_call(self, request, handler):
-        reply = jev_fast_reply(request.state, request.messages)
+        reply = fast_reply(request.state, request.messages)
         if reply is None:
             return await handler(request)
-        if jev_router.fastpath_mode() == "shadow":
+        if fastpath.fastpath_mode() == "shadow":
             self._log_shadow(request.state, reply)
             return await handler(request)
         return self._synthesize(request.state, reply)
 
     @staticmethod
     def _log_shadow(state, reply: dict) -> None:
-        logger.info("%s jev_shadow 本应顶替 → transfer_to_%s（shadow 模式只记录）",
+        logger.info("%s fastpath_shadow 本应顶替 → transfer_to_%s（shadow 模式只记录）",
                     timing_prefix(*state_ids(state)), reply["worker"])
 
     @staticmethod
     def _synthesize(state, reply: dict) -> AIMessage:
-        logger.info("%s jev_fastpath 0.00s（顶替首调 → transfer_to_%s）",
+        logger.info("%s fastpath 0.00s（顶替首调 → transfer_to_%s）",
                     timing_prefix(*state_ids(state)), reply["worker"])
         return AIMessage(content="", tool_calls=[{
             "name": f"transfer_to_{reply['worker']}",
             "args": {"task": reply["task"]},
-            "id": f"jev-fastpath-{uuid.uuid4().hex[:8]}",
+            "id": f"fastpath-{uuid.uuid4().hex[:8]}",
             "type": "tool_call",
         }])
 

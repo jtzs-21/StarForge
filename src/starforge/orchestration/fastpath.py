@@ -1,4 +1,4 @@
-"""JEV 前置分诊的传输层：一次调用问两个定型问题，**永不抛异常**（失败返回 None）。"""
+"""前置分诊：一次调用问两个定型问题，**永不抛异常**（失败返回 None 交回总指挥）。"""
 
 import logging
 import os
@@ -9,15 +9,14 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-API_URL = "https://api.typesafe.ai/v1/systemone"
-DEFAULT_MODEL = "jev-1.13.0"
-KEY_ENV = "TYPESAFE_API_KEY"
-MODE_ENV = "JEV_FASTPATH_MODE"
-DEFAULT_TIMEOUT = 1.5
+URL_ENV = "FASTPATH_API_URL"
+MODEL_ENV = "FASTPATH_MODEL"
+TOKEN_ENV = "FASTPATH_AUTH_TOKEN"
+TIMEOUT_ENV = "FASTPATH_TIMEOUT"
+MODE_ENV = "FASTPATH_MODE"
 
-URL_ENV = "JEV_API_URL"
-MODEL_ENV = "JEV_MODEL"
-TIMEOUT_ENV = "JEV_TIMEOUT"
+DEFAULT_MODEL = "featherless-ai/Qwen3.8-27B-classifier"
+DEFAULT_TIMEOUT = 8.0
 
 _invalid_mode_warned = False
 
@@ -33,6 +32,16 @@ def fastpath_mode() -> str:
         logger.warning("[%s] 非法值 %r → 按 shadow 处理（不顶替）", MODE_ENV, mode)
     return "shadow"
 
+
+def endpoint() -> tuple[str, str, float]:
+    """(地址, 模型, 超时)：地址不配则分诊全程弃权。"""
+    return (
+        os.environ.get(URL_ENV, "").strip(),
+        os.environ.get(MODEL_ENV, "").strip() or DEFAULT_MODEL,
+        float(os.environ.get(TIMEOUT_ENV) or DEFAULT_TIMEOUT),
+    )
+
+
 _ROUTE_INSTRUCTIONS = "把这句用户请求交给最合适的一位专家。判据与易混边界见各选项描述。"
 _COMPOUND_INSTRUCTIONS = (
     "这句用户请求需要拆成多个部分、分别交给不同专家吗？判据："
@@ -43,7 +52,7 @@ _COMPOUND_INSTRUCTIONS = (
 
 
 @dataclass(frozen=True)
-class JevHint:
+class RouteHint:
     """一次分诊的结果。`choice` 是路由标签（不是 worker 名），转换归调用方。"""
 
     choice: str
@@ -53,33 +62,25 @@ class JevHint:
     model: str
 
 
-def endpoint() -> tuple[str, str, float]:
-    """(地址, 模型, 超时)：默认连 typesafe，可用环境变量换成兼容端点。"""
-    return (
-        os.environ.get(URL_ENV, "").strip() or API_URL,
-        os.environ.get(MODEL_ENV, "").strip() or DEFAULT_MODEL,
-        float(os.environ.get(TIMEOUT_ENV) or DEFAULT_TIMEOUT),
-    )
-
-
 async def classify(
     request: str,
     criteria: dict[str, str],
     *,
     model: str | None = None,
     timeout: float | None = None,
-) -> JevHint | None:
-    """问一次 JEV（route + is_compound）。**永不抛**：任何失败 → None（回落）。"""
+) -> RouteHint | None:
+    """问一次分诊服务（route + is_compound）。**永不抛**：任何失败 → None。"""
     if fastpath_mode() == "off":
         return None
     if not request or not criteria:
         return None
+
     api_url, default_model, default_timeout = endpoint()
+    if not api_url:
+        return None
     model = model or default_model
     timeout = default_timeout if timeout is None else timeout
-    key = os.environ.get(KEY_ENV, "").strip()
-    if not key and "typesafe" in api_url:
-        return None
+
     payload = {
         "state": request,
         "model": model,
@@ -95,9 +96,11 @@ async def classify(
             },
         },
     }
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+
     t0 = time.monotonic()
     try:
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout)) as client:
             resp = await client.post(api_url, headers=headers, json=payload)
             resp.raise_for_status()
@@ -105,7 +108,7 @@ async def classify(
             answers = body.get("answers") or {}
             route = answers["route"]
             compound_p = float((answers.get("is_compound") or {}).get("noul") or 0)
-            hint = JevHint(
+            hint = RouteHint(
                 choice=str(route.get("choice") or ""),
                 confidence=float(route.get("confidence") or 0),
                 is_compound=compound_p > 0.5,
@@ -113,10 +116,10 @@ async def classify(
                 model=str(body.get("model") or model),
             )
     except Exception as exc:
-        logger.warning("[jev] 分诊失败（回落总指挥）%s: %s",
+        logger.warning("[fastpath] 分诊失败（回落总指挥）%s: %s",
                        type(exc).__name__, exc)
         return None
-    logger.debug("[jev] %s conf=%.2f compound=%s · %.0fms",
+    logger.debug("[fastpath] %s conf=%.2f compound=%s · %.0fms",
                  hint.choice, hint.confidence, hint.is_compound,
                  (time.monotonic() - t0) * 1000)
     if not hint.choice:

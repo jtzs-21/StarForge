@@ -22,6 +22,8 @@ _earth = _eph["earth"]
 
 _DIRS = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
 
+_SAT_MIN_ALT = 10.0
+
 _MOON_PHASES = [
     (0.03, "新月（几乎无月光，观星最佳）"),
     (0.35, "娥眉月或残月（月光较弱）"),
@@ -56,6 +58,8 @@ def _resolve_body(target: Target):
         if target.canonical == "earth":
             raise ValueError("观测目标不能是地球本身（观测者就站在上面），试试月亮、行星或恒星")
         return _eph[target.canonical]
+    if target.kind not in ("star", "dso"):
+        raise ValueError(f"「{target.query}」不是可计算坐标的天体")
     return Star(
         ra_hours=target.ra / 15.0,
         dec_degrees=target.dec,
@@ -135,9 +139,56 @@ def _fetch_sunset(lat: float, lon: float) -> tuple[datetime | None, int]:
         return None, 0
 
 
+def _sun_altitude(observer, t) -> float:
+    """太阳在观测点的高度角（度），用来判断这一刻天是否黑。"""
+    return observer.at(t).observe(_eph["sun"]).apparent().altaz()[0].degrees
+
+
+def _plan_satellite(tgt: Target, location: str | tuple, hours_ahead: int) -> str:
+    """人造卫星：按过境窗口输出，不走整点采样。"""
+    from starforge.sources.sky_satellite import SatelliteUnavailable, build, scan
+
+    lat, lon = _resolve_location(location)
+    head = f"观测地点：{location}（{lat:.2f}, {lon:.2f}）\n观测目标：{tgt.label}（{tgt.detail}）\n"
+    try:
+        satellite = build(int(tgt.canonical))
+    except SatelliteUnavailable as exc:
+        raise ValueError(f"{tgt.label}的轨道参数暂时取不到，稍后再试") from exc
+
+    now_dt = datetime.now(dt_timezone.utc)
+    observer = _earth + wgs84.latlon(lat, lon)
+    passes = scan(satellite, lat, lon, _ts.from_datetime(now_dt), hours_ahead, _SAT_MIN_ALT, 30.0)
+    _, tz_offset = _fetch_sunset(lat, lon)
+    dark = [p for p in passes if _sun_altitude(observer, p["peak_time"]) < 0]
+
+    if not dark:
+        return head + f"未来 {hours_ahead} 小时内没有天黑后的过境（高度角需 ≥ {_SAT_MIN_ALT:.0f}°）。\n"
+
+    best = max(dark, key=lambda p: p["peak_alt"])
+    start = best["start"].utc_datetime() + timedelta(seconds=tz_offset)
+    end = best["end"].utc_datetime() + timedelta(seconds=tz_offset)
+    peak = best["peak_time"].utc_datetime() + timedelta(seconds=tz_offset)
+    minutes = max(1, round((end - start).total_seconds() / 60))
+    others = "、".join(
+        f"{(p['peak_time'].utc_datetime() + timedelta(seconds=tz_offset)):%m-%d %H:%M}（{p['peak_alt']:.0f}°）"
+        for p in dark if p is not best
+    )
+    return (
+        f"{head}"
+        f"未来 {hours_ahead} 小时内天黑后过境 {len(dark)} 次，最值得看的一次：\n"
+        f"过境时间：{start:%m-%d %H:%M} → {end:%H:%M}（当地时间，约 {minutes} 分钟）\n"
+        f"最高点：{peak:%H:%M}，高度角 {best['peak_alt']:.0f}°，朝{_az_text(best['peak_az'])}（方位角 {best['peak_az']:.0f}°）\n"
+        f"距离：约 {best['peak_km']:.0f} km\n"
+        f"提示：过境是快速移动的亮点，肉眼可见，不需要望远镜。\n"
+        + (f"其余过境：{others}\n" if others else "")
+    )
+
+
 def plan_observation(target: str, location: str | tuple = "北京", hours_ahead: int = 12) -> str:
     """生成观测计划：任意天体 + 任意地点（城市名/经纬度）。"""
     tgt = resolve(target)
+    if tgt.kind == "satellite":
+        return _plan_satellite(tgt, location, hours_ahead)
     body = _resolve_body(tgt)
     label = f"{tgt.label}（{tgt.detail}）" if tgt.detail else tgt.label
     lat, lon = _resolve_location(location)

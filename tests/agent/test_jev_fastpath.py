@@ -1,10 +1,10 @@
-"""前置分诊 接线的三条契约（全部离线：不发 HTTP、不调真 LLM）。"""
+"""JEV 接线的三条契约（全部离线：不发 HTTP、不调真 LLM）。"""
 
 import asyncio
 
 from langchain_core.messages import ToolMessage
 
-import starforge.orchestration.fastpath as JR
+import starforge.orchestration.jev_router as JR
 import starforge.orchestration.multiagent as MA
 
 
@@ -27,51 +27,51 @@ _AFTER_TOOL = _FIRST_HOP + [ToolMessage(content="专家答复", tool_call_id="t1
 # ── 1. 顶替判定：五路回落 ───────────────────────────────────────────────────
 
 def test_fast_reply_high_conf_first_hop_builds_transfer():
-    out = MA.fast_reply(_state(_hint()), _FIRST_HOP)
+    out = MA.jev_fast_reply(_state(_hint()), _FIRST_HOP)
     assert out == {"worker": "researcher",
                    "task": "木星大红斑为什么是红色的"}  # task 用原话（_task_text 同源）
 
 
 def test_fast_reply_low_conf_falls_back():
     """钉住 0.85 曲线定档值，防手滑改回拍脑袋值。"""
-    assert MA.前置分诊_MIN_CONF == 0.85
-    assert MA.fast_reply(_state(_hint(confidence=0.84)), _FIRST_HOP) is None
-    assert MA.fast_reply(_state(_hint(confidence=0.85)), _FIRST_HOP) is not None
+    assert MA.JEV_MIN_CONF == 0.85
+    assert MA.jev_fast_reply(_state(_hint(confidence=0.84)), _FIRST_HOP) is None
+    assert MA.jev_fast_reply(_state(_hint(confidence=0.85)), _FIRST_HOP) is not None
 
 
 def test_fast_reply_compound_falls_back():
     """复合题在 route 下 conf 也高（评测第 4 轮），靠低信兜不住，必须显式回落。"""
-    assert MA.fast_reply(_state(_hint(is_compound=True, compound_p=0.9)),
+    assert MA.jev_fast_reply(_state(_hint(is_compound=True, compound_p=0.9)),
                              _FIRST_HOP) is None
 
 
 def test_fast_reply_compound_gray_zone_falls_back():
     """灰区 0.2 < p ≤ 0.5 回落（评审第 2 条：漏拆代价不对称）。"""
-    assert MA.fast_reply(_state(_hint(compound_p=0.2)), _FIRST_HOP) is not None
-    assert MA.fast_reply(_state(_hint(compound_p=0.21)), _FIRST_HOP) is None
-    assert MA.fast_reply(_state(_hint(compound_p=0.35)), _FIRST_HOP) is None
+    assert MA.jev_fast_reply(_state(_hint(compound_p=0.2)), _FIRST_HOP) is not None
+    assert MA.jev_fast_reply(_state(_hint(compound_p=0.21)), _FIRST_HOP) is None
+    assert MA.jev_fast_reply(_state(_hint(compound_p=0.35)), _FIRST_HOP) is None
 
 
 def test_fast_reply_requires_explicit_safe_verdict():
     """只认前置门明确给的 safe；unknown/空值一律不许直答。"""
-    assert MA.fast_reply(_state(_hint(), verdict="unknown"), _FIRST_HOP) is None
-    assert MA.fast_reply(_state(_hint(), verdict=""), _FIRST_HOP) is None
-    assert MA.fast_reply(_state(_hint(), verdict="safe"), _FIRST_HOP) is not None
+    assert MA.jev_fast_reply(_state(_hint(), verdict="unknown"), _FIRST_HOP) is None
+    assert MA.jev_fast_reply(_state(_hint(), verdict=""), _FIRST_HOP) is None
+    assert MA.jev_fast_reply(_state(_hint(), verdict="safe"), _FIRST_HOP) is not None
 
 
 def test_fast_reply_missing_or_unknown_hint_falls_back():
-    assert MA.fast_reply(_state({}), _FIRST_HOP) is None          # 前置分诊 不可用
-    assert MA.fast_reply(_state(_hint(worker="wizard")), _FIRST_HOP) is None
+    assert MA.jev_fast_reply(_state({}), _FIRST_HOP) is None          # JEV 不可用
+    assert MA.jev_fast_reply(_state(_hint(worker="wizard")), _FIRST_HOP) is None
 
 
 def test_fast_reply_second_hop_does_not_consume_hint():
     """hint 只该作用首跳；工具结果回来后的收尾/续派照常由 LLM 决定。"""
-    assert MA.fast_reply(_state(_hint()), _AFTER_TOOL) is None
+    assert MA.jev_fast_reply(_state(_hint()), _AFTER_TOOL) is None
 
 
 def test_fast_reply_reads_pydantic_agent_state():
     state = MA.AgentState(request="你好", route_hint=_hint(), safety_verdict="safe")
-    out = MA.fast_reply(state, _FIRST_HOP)
+    out = MA.jev_fast_reply(state, _FIRST_HOP)
     assert out and out["worker"] == "researcher" and out["task"] == "你好"
 
 
@@ -108,7 +108,7 @@ def test_synthesize_emits_tool_call_shape():
 
 def test_shadow_mode_judges_but_does_not_short_circuit(monkeypatch):
     """shadow：判定照跑（数据收集），但 handler 照常调用（用户体验零变化）。"""
-    monkeypatch.setenv("FASTPATH_MODE", "shadow")
+    monkeypatch.setenv("JEV_FASTPATH_MODE", "shadow")
     mw = MA.JevFastPath()
     called = []
 
@@ -119,19 +119,19 @@ def test_shadow_mode_judges_but_does_not_short_circuit(monkeypatch):
     out = mw.wrap_model_call(_Req(_state(_hint()), _FIRST_HOP), handler)
     assert out == "LLM" and called == [1], "shadow 不许顶替"
     # 对照：on 模式同一输入顶替
-    monkeypatch.setenv("FASTPATH_MODE", "on")
+    monkeypatch.setenv("JEV_FASTPATH_MODE", "on")
     assert mw.wrap_model_call(_Req(_state(_hint()), _FIRST_HOP), handler) != "LLM"
 
 
 # ── 2. 传输层永不抛 ────────────────────────────────────────────────────────
 
 def test_classify_without_key_returns_none(monkeypatch):
-    monkeypatch.delenv("FASTPATH_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     assert asyncio.run(JR.classify("你好", {"chat": "闲聊"})) is None
 
 
 def test_classify_http_failure_returns_none(monkeypatch):
-    monkeypatch.setenv("FASTPATH_AUTH_TOKEN", "tsk_test")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "tsk_test")
 
     class BoomClient:
         def __init__(self, *a, **kw):
@@ -152,42 +152,42 @@ def test_classify_http_failure_returns_none(monkeypatch):
 
 # ── 3. 窗口第三路 ──────────────────────────────────────────────────────────
 
-def test_classify_probe_maps_label_to_worker(monkeypatch):
+def test_jev_probe_maps_label_to_worker(monkeypatch):
     async def fake_classify(request, criteria, **kw):
         assert request == "木星大红斑" and "research" in criteria
-        return JR.RouteHint(choice="research", confidence=0.9,
+        return JR.JevHint(choice="research", confidence=0.9,
                           is_compound=False, compound_p=0.1,
-                          model="Qwen3.8-27B-classifier")
+                          model="jev-1.13.0")
 
-    monkeypatch.setattr(MA.fastpath, "classify", fake_classify)
-    out = asyncio.run(MA._classify_probe(MA.AgentState(request="木星大红斑")))
+    monkeypatch.setattr(MA.jev_router, "classify", fake_classify)
+    out = asyncio.run(MA._jev_probe(MA.AgentState(request="木星大红斑")))
     assert out == {"route_hint": {"worker": "researcher", "confidence": 0.9,
                                   "is_compound": False, "compound_p": 0.1}}
 
 
-def test_classify_probe_swallows_broken_classify(monkeypatch):
+def test_jev_probe_swallows_broken_classify(monkeypatch):
     """即便 classify 违约抛出，第三路也只回落空 hint —— 窗口的门×记忆不许被带崩。"""
     async def boom(*a, **kw):
         raise RuntimeError("contract violated")
 
-    monkeypatch.setattr(MA.fastpath, "classify", boom)
-    assert asyncio.run(MA._classify_probe(MA.AgentState(request="你好"))) == {}
+    monkeypatch.setattr(MA.jev_router, "classify", boom)
+    assert asyncio.run(MA._jev_probe(MA.AgentState(request="你好"))) == {}
 
 
-def test_classify_probe_rejects_unknown_label(monkeypatch):
+def test_jev_probe_rejects_unknown_label(monkeypatch):
     async def weird(*a, **kw):
-        return JR.RouteHint(choice="wizard", confidence=0.99,
+        return JR.JevHint(choice="wizard", confidence=0.99,
                           is_compound=False, compound_p=0.01,
-                          model="Qwen3.8-27B-classifier")
+                          model="jev-1.13.0")
 
-    monkeypatch.setattr(MA.fastpath, "classify", weird)
-    assert asyncio.run(MA._classify_probe(MA.AgentState(request="你好"))) == {}
+    monkeypatch.setattr(MA.jev_router, "classify", weird)
+    assert asyncio.run(MA._jev_probe(MA.AgentState(request="你好"))) == {}
 
 
 def test_classify_off_mode_skips_request(monkeypatch):
     """off：classify 在函数开头短路，连 HTTP 客户端都不建。"""
-    monkeypatch.setenv("FASTPATH_MODE", "off")
-    monkeypatch.setenv("FASTPATH_AUTH_TOKEN", "tsk_x")
+    monkeypatch.setenv("JEV_FASTPATH_MODE", "off")
+    monkeypatch.setenv("TYPESAFE_API_KEY", "tsk_x")
 
     class NoNetwork:
         def __init__(self, *a, **kw):
@@ -196,15 +196,15 @@ def test_classify_off_mode_skips_request(monkeypatch):
     monkeypatch.setattr(JR.httpx, "AsyncClient", NoNetwork)
     assert asyncio.run(JR.classify("你好", {"chat": "闲聊"})) is None
     # 开关解析：缺省按产品默认 on；非法值按 shadow（写错只许保守、不许增强）
-    monkeypatch.delenv("FASTPATH_MODE")
+    monkeypatch.delenv("JEV_FASTPATH_MODE")
     assert JR.fastpath_mode() == "on"
-    monkeypatch.setenv("FASTPATH_MODE", "banana")
+    monkeypatch.setenv("JEV_FASTPATH_MODE", "banana")
     assert JR.fastpath_mode() == "shadow"
 
 
 # ── 跨轮状态重置（checkpoint 按 thread 持久化，eval 每题独立会话测不出） ────
 
-def test_begin_turn_resets_route_fields():
+def test_begin_turn_resets_jev_fields():
     """begin_turn 必须清 route_hint/safety_verdict（不清会拿上一轮 hint 顶替本轮）。"""""
     state = MA.AgentState(request="第二个问题", route_hint=_hint(),
                            safety_verdict="safe")

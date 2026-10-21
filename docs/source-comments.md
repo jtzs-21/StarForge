@@ -647,7 +647,7 @@
 
 > .get(c.stage, 1)：遇到未知 stage 也按 neutral（1）排
 
-## [`src/starforge/eval/route_check.py`](../src/starforge/eval/route_check.py)
+## [`src/starforge/eval/jev_route_check.py`](../src/starforge/eval/jev_route_check.py)
 
 ### **模块级** → `_INSTRUCTIONS`
 
@@ -1668,13 +1668,13 @@
 > 工具集、对话上下文）由当轮的团队状态决定，所以由 `multiagent` 用上面的 `build_*`
 > 函数 + 上下文中间件现场构建 —— 见 `multiagent._build_workers`。
 
-## [`src/starforge/orchestration/fastpath.py`](../src/starforge/orchestration/fastpath.py)
+## [`src/starforge/orchestration/jev_router.py`](../src/starforge/orchestration/jev_router.py)
 
 ### **模块级** → `DEFAULT_MODEL`
 
 #### 原第 30–33 行
 
-> **pin 版本号，不用 fastpath-latest 别名**：alias 会随新版本移动 —— 阈值是对着
+> **pin 版本号，不用 jev-latest 别名**：alias 会随新版本移动 —— 阈值是对着
 > 某个版本的 confidence 分布调的，别名一漂阈值就静默失效、评测也没法复现
 > （官方 models 页自己建议 pin：调过阈值的按版本 ID 钉住，升级时自己重测）。
 > 评测三轮时 alias 恰指向 1.13.0（响应 model 字段记录），pin 住行为一致。
@@ -1693,7 +1693,7 @@
 #### 原第 41–45 行
 
 > 快路径三态（评审建议的灰度开关）：
-> off    —— 窗口不发请求（等同没接前置分诊，回落现状）
+> off    —— 窗口不发请求（等同没接 JEV，回落现状）
 > shadow —— 照常分诊并判定，但**只记日志不顶替**（收集题库外真实问法的分布）
 > on     —— 正常顶替（默认：本地单用户已全量验证，静默失效比风险更糟）
 > 非法值 —— 按 shadow：显式写了但拼错说明有意图，解析失败只许保守、不许增强
@@ -1716,11 +1716,11 @@
 
 #### 原第 104 行
 
-> 显式关闭：连请求都不发（等同没接前置分诊）
+> 显式关闭：连请求都不发（等同没接 JEV）
 
 #### 原第 107 行
 
-> 未配置/空入参是常态（没接前置分诊的部署），静默回落
+> 未配置/空入参是常态（没接 JEV 的部署），静默回落
 
 #### 原第 143 行
 
@@ -1897,7 +1897,7 @@
 
 #### 原第 98–100 行
 
-> 前置分诊前置分诊结果（安全门×记忆× 前置分诊并行窗口第三路写入）：
+> JEV 前置分诊结果（安全门×记忆×JEV 并行窗口第三路写入）：
 > {worker, confidence, is_compound, compound_p}。空 = 不可用（未配 key/超时/
 > 失败）→ 总指挥照常。
 
@@ -1906,7 +1906,7 @@
 #### 原第 102–105 行
 
 > 前置门的显式结论：safe=明确判过且安全 / unknown=解析失败按 safe 放行 /
-> unsafe=拒（随即走 refuse，此字段不被消费）。**只有明确 safe 才允许前置分诊
+> unsafe=拒（随即走 refuse，此字段不被消费）。**只有明确 safe 才允许 JEV
 > 直答**（评审第 3 条：unknown 时没有 supervisor 红线复核，必须回落）。
 > 默认 ""（没判过）—— 保守方向：默认不直答。
 
@@ -1921,13 +1921,13 @@
 
 #### 原第 132 行
 
-> 分诊提示（team_node 从主图透传，`FastPath` 首跳消费）；空 = 回落。
+> JEV 分诊提示（team_node 从主图透传，`JevFastPath` 首跳消费）；空 = 回落。
 
 ### `TeamState` → `safety_verdict`
 
 #### 原第 134 行
 
-> 前置门结论（同 AgentState）：只有 "safe" 才允许 FastPath 顶替。
+> 前置门结论（同 AgentState）：只有 "safe" 才允许 JevFastPath 顶替。
 
 ### `begin_turn_node` → **函数体**
 
@@ -1938,7 +1938,7 @@
 
 #### 原第 158–160 行
 
-> 分诊与门判定都是**按轮**的： 前置分诊失败那轮 `_classify_probe` 返回 {}（无
+> JEV 分诊与门判定都是**按轮**的：JEV 失败那轮 `_jev_probe` 返回 {}（无
 > route_hint 键，按键合并不覆盖），不清就会拿上一轮的 hint 顶替本轮请求
 > —— checkpoint 按 thread 跨轮持久化，eval 每题独立会话所以测不出。
 
@@ -2068,7 +2068,7 @@
 
 > 复用拒绝节点：它的提示词、异常兜底、流式行为都是现成的
 
-### `_classify_probe` → **函数体**
+### `_jev_probe` → **函数体**
 
 #### 原第 571 行
 
@@ -2085,13 +2085,13 @@
 > 快速失败：任一路抛异常立即返回（FIRST_EXCEPTION **不等**另一路跑完），随后
 > 取消另一路 —— 记忆 0.1s 就挂时，用户不必陪 LLM 判定等满几秒，门也不白烧。
 > 用 gather(return_exceptions=True) 会等两路全完成才返回，正是要避免的延迟。
-> （ 前置分诊不会触发这条：它的契约是永不抛、返回 {} —— 快速失败仍只由关键两路说了算。）
+> （JEV 不会触发这条：它的契约是永不抛、返回 {} —— 快速失败仍只由关键两路说了算。）
 
 #### 原第 616–619 行
 
 > **外层被取消**（用户按停止 / 客户端断开 / 图 deadline）时 await 会直接抛，
 > 不走下面的 cancel —— 没有这个 finally，三个子任务会变孤儿继续跑：
-> 门的 LLM 白烧一次、记忆线程照常回写、 前置分诊白打一次。finally 里也 cancel：
+> 门的 LLM 白烧一次、记忆线程照常回写、JEV 白打一次。finally 里也 cancel：
 > 对已完成的任务 cancel 是无害 no-op。
 
 #### 原第 624–625 行
@@ -2105,7 +2105,7 @@
 
 #### 原第 631 行
 
-> 前置分诊即便被实现 bug 带崩也只回落（空 hint），绝不带崩关键两路。
+> JEV 即便被实现 bug 带崩也只回落（空 hint），绝不带崩关键两路。
 
 #### 原第 637 行
 
@@ -2342,7 +2342,7 @@
 
 #### 原第 1069–1070 行
 
-> 前置分诊返回的是路由标签，顶替首调要的是 transfer_to_<worker> —— 反向表在分诊侧转好，
+> JEV 返回的是路由标签，顶替首调要的是 transfer_to_<worker> —— 反向表在分诊侧转好，
 > middleware 只认 worker 名（`_TEAM_WORKERS` 就是它的白名单）。
 
 ### **模块级** → `_TOOL_TO_WORKER`
@@ -2479,15 +2479,15 @@
 
 #### 原第 1382–1388 行
 
-> 前置分诊顶替首调的置信度门槛 —— **0.85 是曲线定的，不是拍的**（评审第 1 条）。
-> 三轮评测（pin fastpath-1.13.0，data/fastpath-eval/ 落盘可复现）：
+> JEV 顶替首调的置信度门槛 —— **0.85 是曲线定的，不是拍的**（评审第 1 条）。
+> 三轮评测（pin jev-1.13.0，data/jev-eval/ 落盘可复现）：
 > route 43 题：θ∈{0.55,0.70,0.85,0.95} 直答准确率全部 100%，错题 conf=0.49 全档拦下；
 > 复合双门交叉（compound_p≤0.2 且 conf≥θ）：θ=0.85 时真实残留 **0/14**
 > （0.55/0.70 都残留 1 道 —— 那道 p=0.14 过了 p 门，靠 conf 0.74 被 0.85 拦）；
 > 单意图双门覆盖 29/43（67%）全对，0.95 只多挡 2 道对题不多消风险。
 > confidence 是分布集中度不是正确率，43 题之外靠 shadow 模式继续收集验证。
 
-### **模块级** → ` 前置分诊_MAX_COMPOUND_P`
+### **模块级** → `JEV_MAX_COMPOUND_P`
 
 #### 原第 1390–1394 行
 
@@ -2497,14 +2497,14 @@
 > θ=0.2 的代价只是 10/43 单意图丢加速（回落无害），换复合残留 1→（与 conf 门
 > 交叉后）0。
 
-### `fast_reply` → **函数体**
+### `jev_fast_reply` → **函数体**
 
 #### 原第 1431–1432 行
 
 > task 用原话：单部分请求专家收的本来就是原句（`_task_text`，v2-research-05
 > 教训 —— 改写会改变专家的工具行为），顶替路径与现网语义保持同源。
 
-### `FastPath.awrap_model_call` → **函数体**
+### `JevFastPath.awrap_model_call` → **函数体**
 
 #### 原第 1462 行
 
@@ -2517,7 +2517,7 @@
 > 提前结束：`declare_parts` 写完有效计划后，别让总指挥再开口。
 > make_model_log("supervisor")：总指挥此前零打点，而它的首次路由正卡在
 > 首字前的关键路径上（归因"门 → 路由 → 专家首字"段必需）。
-> FastPath 挂最外：高信首跳直接短路，handler（含下面的计时）不被调用。
+> JevFastPath 挂最外：高信首跳直接短路，handler（含下面的计时）不被调用。
 
 ### **模块级** → `_team_graph`
 

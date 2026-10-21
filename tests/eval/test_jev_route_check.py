@@ -1,9 +1,9 @@
-"""前置分诊 路由评测脚本的离线测试。"""
+"""JEV 路由评测脚本的离线测试。"""
 
 import math
 
 from starforge.eval.dataset import ROUTE_LABELS
-from starforge.eval.route_check import (
+from starforge.eval.jev_route_check import (
     build_compound_payload,
     build_criteria,
     build_payload,

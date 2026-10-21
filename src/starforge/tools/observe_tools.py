@@ -4,6 +4,7 @@ from langchain_core.tools import tool
 
 from starforge.sources.astronomy import plan_observation
 from starforge.sources.sky_resolver import resolve
+from starforge.sources.tonight import format_tonight, recommend
 from starforge.core.cache import cache_get, cache_set
 from starforge.tools.contract import tool_failure
 
@@ -24,3 +25,18 @@ def observe_sky(target: str, location: str = "北京") -> str:
         return text
     except Exception as exc:
         return tool_failure("观测规划", exc, "请确认天体名和地点是否正确。")
+
+
+@tool
+def suggest_tonight(location: str = "北京", limit: int = 6) -> str:
+    """推荐今晚适合观测的天体：按高度角、亮度、月光干扰排序，返回各自的最佳时间、方位与星等。结果缓存 30 分钟。"""
+    key = f"tonight:{location}:{limit}"
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
+    try:
+        text = format_tonight(location, recommend(location, limit))
+        cache_set(key, text, ttl=1800)
+        return text
+    except Exception as exc:
+        return tool_failure("今晚推荐", exc, "请确认地点是否正确，或换一个预置城市。")

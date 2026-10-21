@@ -214,7 +214,7 @@ def build_dso(cache: Path, refresh: bool) -> list[dict]:
         fid = str(feat["id"])
         desig = (prop.get("desig") or "").strip()
         alt = (prop.get("alt") or "").strip()
-        entry = names.get(desig, {})
+        entry = names.get(desig) or names.get(f"M {fid[1:]}") or {}
         zh = entry.get("zh") or None
         ra, dec = feat["geometry"]["coordinates"][:2]
         ra = float(ra) % 360.0  # GeoJSON 经度在 [-180,180]，赤经必须归到 [0,360)

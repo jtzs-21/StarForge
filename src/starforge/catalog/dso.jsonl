@@ -21,7 +21,7 @@
 {"id":"M21","desig":"NGC 6531","alt":null,"zh":"韦伯的十字架","type":"oc","vmag":5.9,"dim":"13","ra":271.1501,"dec":-22.5,"aliases":["m21","ngc6531","韦伯的十字架"]}
 {"id":"M22","desig":"NGC 6656","alt":null,"zh":"人马座大星团","type":"gc","vmag":5.1,"dim":"24","ra":279.1001,"dec":-23.9,"aliases":["m22","ngc6656","人马座大星团"]}
 {"id":"M23","desig":"NGC 6494","alt":null,"zh":null,"type":"oc","vmag":5.5,"dim":"27","ra":269.2001,"dec":-19.0167,"aliases":["m23","ngc6494"]}
-{"id":"M24","desig":null,"alt":"Milky Way patch","zh":null,"type":"pos","vmag":4.5,"dim":"90","ra":274.225,"dec":-18.4833,"aliases":["m24","milkywaypatch"]}
+{"id":"M24","desig":null,"alt":"Milky Way patch","zh":"人马座恒星云","type":"pos","vmag":4.5,"dim":"90","ra":274.225,"dec":-18.4833,"aliases":["m24","milkywaypatch","人马座恒星云"]}
 {"id":"M25","desig":"IC 4725","alt":null,"zh":null,"type":"oc","vmag":4.6,"dim":"32","ra":277.9,"dec":-19.25,"aliases":["m25","ic4725"]}
 {"id":"M26","desig":"NGC 6694","alt":null,"zh":null,"type":"oc","vmag":8,"dim":"15","ra":281.2999,"dec":-9.4,"aliases":["m26","ngc6694"]}
 {"id":"M27","desig":"NGC 6853","alt":"Dumbbell Nebula","zh":"哑铃星云","type":"pn","vmag":8.1,"dim":"8x4","ra":299.8999,"dec":22.7167,"aliases":["m27","ngc6853","dumbbellnebula","哑铃星云"]}
@@ -37,12 +37,12 @@
 {"id":"M37","desig":"NGC 2099","alt":null,"zh":"一月椒盐星团","type":"oc","vmag":5.6,"dim":"24","ra":88.1,"dec":32.55,"aliases":["m37","ngc2099","一月椒盐星团"]}
 {"id":"M38","desig":"NGC 1912","alt":null,"zh":"海星星团","type":"oc","vmag":6.4,"dim":"21","ra":82.175,"dec":35.8333,"aliases":["m38","ngc1912","海星星团"]}
 {"id":"M39","desig":"NGC 7092","alt":null,"zh":null,"type":"oc","vmag":4.6,"dim":"32","ra":323.0501,"dec":48.4333,"aliases":["m39","ngc7092"]}
-{"id":"M40","desig":"WN 4","alt":null,"zh":null,"type":"pos","vmag":8,"dim":"","ra":185.5999,"dec":58.0833,"aliases":["m40","wn4"]}
+{"id":"M40","desig":"WN 4","alt":null,"zh":"温内克4","type":"pos","vmag":8,"dim":"","ra":185.5999,"dec":58.0833,"aliases":["m40","wn4","温内克4"]}
 {"id":"M41","desig":"NGC 2287","alt":null,"zh":"小蜂巢星团","type":"oc","vmag":4.5,"dim":"38","ra":101.75,"dec":-20.7333,"aliases":["m41","ngc2287","小蜂巢星团"]}
 {"id":"M42","desig":"NGC 1976","alt":"Orion Nebula","zh":"猎户座星云","type":"sfr","vmag":4,"dim":"66x60","ra":83.85,"dec":-5.45,"aliases":["m42","ngc1976","orionnebula","猎户座星云"]}
 {"id":"M43","desig":"NGC 1982","alt":null,"zh":"迪马伦星云","type":"sfr","vmag":9,"dim":"20x15","ra":83.9,"dec":-5.2667,"aliases":["m43","ngc1982","迪马伦星云"]}
 {"id":"M44","desig":"NGC 2632","alt":"Praesepe","zh":"鬼星团","type":"oc","vmag":3.1,"dim":"95","ra":130.025,"dec":19.9833,"aliases":["m44","ngc2632","praesepe","鬼星团"]}
-{"id":"M45","desig":null,"alt":"Pleiades","zh":null,"type":"oc","vmag":1.2,"dim":"110","ra":56.75,"dec":24.1167,"aliases":["m45","pleiades"]}
+{"id":"M45","desig":null,"alt":"Pleiades","zh":"昴星团","type":"oc","vmag":1.2,"dim":"110","ra":56.75,"dec":24.1167,"aliases":["m45","pleiades","昴星团"]}
 {"id":"M46","desig":"NGC 2437","alt":null,"zh":null,"type":"oc","vmag":6.1,"dim":"27","ra":115.4501,"dec":-14.8167,"aliases":["m46","ngc2437"]}
 {"id":"M47","desig":"NGC 2422","alt":null,"zh":null,"type":"oc","vmag":4.4,"dim":"30","ra":114.15,"dec":-14.5,"aliases":["m47","ngc2422"]}
 {"id":"M48","desig":"NGC 2548","alt":null,"zh":null,"type":"oc","vmag":5.8,"dim":"54","ra":123.45,"dec":-5.8,"aliases":["m48","ngc2548"]}

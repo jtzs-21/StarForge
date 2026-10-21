@@ -12,7 +12,7 @@ from starforge.sources.memory import DURABLE_ONLY_RULE
 from starforge.tools.calendar_tools import get_date_info
 from starforge.tools.memory_tools import memory_save, memory_search
 from starforge.tools.nasa_tools import nasa_apod, nasa_neo
-from starforge.tools.observe_tools import observe_sky
+from starforge.tools.observe_tools import observe_sky, suggest_tonight
 from starforge.tools.web_tools import fetch_web_page, search_web
 
 
@@ -143,6 +143,8 @@ def build_researcher(*, middleware, state_schema=None, name=None):
 OBSERVER_PROMPT = (
     "你是 StarForge 观星规划专家。用户会问观测问题（如'今晚看木星'），"
     "请判断目标天体（木星/火星/天狼星等）和地点，调用观测工具生成观测计划。\n"
+    "用户问「今晚看什么」「今晚有什么可看」这类没有指定目标的问题时，调用 suggest_tonight，"
+    "不要逐个天体去调 observe_sky。\n"
     "然后把它组织成**专业与通俗兼顾**的观测指南，分两部分输出：\n"
     "## 🔭 专业观测参数\n"
     "- 保留精确数据：天体名称（含英文）、高度角、方位角，用清晰列表/表格列出\n"
@@ -156,7 +158,7 @@ OBSERVER_PROMPT = (
 def build_observer(*, middleware, state_schema=None, name=None):
     return create_agent(
         model=_build_llm(),
-        tools=[observe_sky, get_date_info],
+        tools=[observe_sky, suggest_tonight, get_date_info],
         middleware=middleware,
         state_schema=state_schema,
         name=name,

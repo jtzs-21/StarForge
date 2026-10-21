@@ -1,33 +1,33 @@
 {"id":"M1","desig":"NGC 1952","alt":"Crab Nebula","zh":"蟹状星云","type":"snr","vmag":8.4,"dim":"6x4","ra":83.625,"dec":22.0167,"aliases":["m1","ngc1952","crabnebula","蟹状星云"]}
-{"id":"M2","desig":"NGC 7089","alt":null,"zh":null,"type":"gc","vmag":6.5,"dim":"13","ra":-36.625,"dec":-0.8167,"aliases":["m2","ngc7089"]}
-{"id":"M3","desig":"NGC 5272","alt":null,"zh":null,"type":"gc","vmag":6.4,"dim":"16","ra":-154.45,"dec":28.3833,"aliases":["m3","ngc5272"]}
-{"id":"M4","desig":"NGC 6121","alt":null,"zh":"蟹状星团","type":"gc","vmag":5.9,"dim":"26","ra":-114.1,"dec":-26.5333,"aliases":["m4","ngc6121","蟹状星团"]}
-{"id":"M5","desig":"NGC 5904","alt":null,"zh":"玫瑰星团","type":"gc","vmag":5.8,"dim":"17","ra":-130.35,"dec":2.0833,"aliases":["m5","ngc5904","玫瑰星团"]}
-{"id":"M6","desig":"NGC 6405","alt":"Butterfly Cluster","zh":"蝴蝶星团","type":"oc","vmag":4.2,"dim":"15","ra":-94.9751,"dec":-32.2167,"aliases":["m6","ngc6405","butterflycluster","蝴蝶星团"]}
-{"id":"M7","desig":"NGC 6475","alt":"Ptolemy´s Cluster","zh":"托勒密星团","type":"oc","vmag":3.3,"dim":"80","ra":-91.525,"dec":-34.8167,"aliases":["m7","ngc6475","ptolemyscluster","托勒密星团"]}
-{"id":"M8","desig":"NGC 6523","alt":"Lagoon Nebula","zh":"礁湖星云","type":"sfr","vmag":5.8,"dim":"90x40","ra":-89.05,"dec":-24.3833,"aliases":["m8","ngc6523","lagoonnebula","礁湖星云"]}
-{"id":"M9","desig":"NGC 6333","alt":null,"zh":null,"type":"gc","vmag":7.9,"dim":"9","ra":-100.2,"dec":-18.5167,"aliases":["m9","ngc6333"]}
-{"id":"M10","desig":"NGC 6254","alt":null,"zh":null,"type":"gc","vmag":6.6,"dim":"15","ra":-105.7249,"dec":-4.1,"aliases":["m10","ngc6254"]}
-{"id":"M11","desig":"NGC 6705","alt":"Wild Duck Cluster","zh":"野鸭星团","type":"oc","vmag":5.8,"dim":"14","ra":-77.225,"dec":-6.2667,"aliases":["m11","ngc6705","wildduckcluster","野鸭星团"]}
-{"id":"M12","desig":"NGC 6218","alt":null,"zh":"口香糖球状星团","type":"gc","vmag":6.6,"dim":"14","ra":-108.1999,"dec":-1.95,"aliases":["m12","ngc6218","口香糖球状星团"]}
-{"id":"M13","desig":"NGC 6205","alt":"Great Hercules Cluster","zh":"武仙座球状星团","type":"gc","vmag":5.9,"dim":"17","ra":-109.575,"dec":36.4667,"aliases":["m13","ngc6205","greatherculescluster","武仙座球状星团"]}
-{"id":"M14","desig":"NGC 6402","alt":null,"zh":null,"type":"gc","vmag":7.6,"dim":"12","ra":-95.5999,"dec":-3.25,"aliases":["m14","ngc6402"]}
-{"id":"M15","desig":"NGC 7078","alt":null,"zh":"飞马座星团","type":"gc","vmag":6.4,"dim":"12","ra":-37.5,"dec":12.1667,"aliases":["m15","ngc7078","飞马座星团"]}
-{"id":"M16","desig":"NGC 6611","alt":"Eagle Nebula","zh":"鹰星云","type":"sfr","vmag":6,"dim":"7","ra":-85.3,"dec":-13.7833,"aliases":["m16","ngc6611","eaglenebula","鹰星云"]}
-{"id":"M17","desig":"NGC 6618","alt":"Omega Nebula","zh":"奥米茄星云","type":"sfr","vmag":7,"dim":"46x37","ra":-84.8,"dec":-16.1833,"aliases":["m17","ngc6618","omeganebula","奥米茄星云"]}
-{"id":"M18","desig":"NGC 6613","alt":null,"zh":"黑天鹅星团","type":"oc","vmag":6.9,"dim":"9","ra":-85.0249,"dec":-17.1333,"aliases":["m18","ngc6613","黑天鹅星团"]}
-{"id":"M19","desig":"NGC 6273","alt":null,"zh":null,"type":"gc","vmag":7.2,"dim":"14","ra":-104.35,"dec":-26.2667,"aliases":["m19","ngc6273"]}
-{"id":"M20","desig":"NGC 6514","alt":"Trifid Nebula","zh":"三裂星云","type":"sfr","vmag":8.5,"dim":"29x27","ra":-89.3501,"dec":-23.0333,"aliases":["m20","ngc6514","trifidnebula","三裂星云"]}
-{"id":"M21","desig":"NGC 6531","alt":null,"zh":"韦伯的十字架","type":"oc","vmag":5.9,"dim":"13","ra":-88.8499,"dec":-22.5,"aliases":["m21","ngc6531","韦伯的十字架"]}
-{"id":"M22","desig":"NGC 6656","alt":null,"zh":"人马座大星团","type":"gc","vmag":5.1,"dim":"24","ra":-80.8999,"dec":-23.9,"aliases":["m22","ngc6656","人马座大星团"]}
-{"id":"M23","desig":"NGC 6494","alt":null,"zh":null,"type":"oc","vmag":5.5,"dim":"27","ra":-90.7999,"dec":-19.0167,"aliases":["m23","ngc6494"]}
-{"id":"M24","desig":null,"alt":"Milky Way patch","zh":null,"type":"pos","vmag":4.5,"dim":"90","ra":-85.775,"dec":-18.4833,"aliases":["m24","milkywaypatch"]}
-{"id":"M25","desig":"IC 4725","alt":null,"zh":null,"type":"oc","vmag":4.6,"dim":"32","ra":-82.1,"dec":-19.25,"aliases":["m25","ic4725"]}
-{"id":"M26","desig":"NGC 6694","alt":null,"zh":null,"type":"oc","vmag":8,"dim":"15","ra":-78.7001,"dec":-9.4,"aliases":["m26","ngc6694"]}
-{"id":"M27","desig":"NGC 6853","alt":"Dumbbell Nebula","zh":"哑铃星云","type":"pn","vmag":8.1,"dim":"8x4","ra":-60.1001,"dec":22.7167,"aliases":["m27","ngc6853","dumbbellnebula","哑铃星云"]}
-{"id":"M28","desig":"NGC 6626","alt":null,"zh":null,"type":"gc","vmag":6.9,"dim":"11","ra":-83.875,"dec":-24.8667,"aliases":["m28","ngc6626"]}
-{"id":"M29","desig":"NGC 6913","alt":null,"zh":"冷却塔星团","type":"oc","vmag":6.6,"dim":"7","ra":-54.025,"dec":38.5333,"aliases":["m29","ngc6913","冷却塔星团"]}
-{"id":"M30","desig":"NGC 7099","alt":null,"zh":"海蜇星团","type":"gc","vmag":7.5,"dim":"11","ra":-34.9001,"dec":-23.1833,"aliases":["m30","ngc7099","海蜇星团"]}
+{"id":"M2","desig":"NGC 7089","alt":null,"zh":null,"type":"gc","vmag":6.5,"dim":"13","ra":323.375,"dec":-0.8167,"aliases":["m2","ngc7089"]}
+{"id":"M3","desig":"NGC 5272","alt":null,"zh":null,"type":"gc","vmag":6.4,"dim":"16","ra":205.55,"dec":28.3833,"aliases":["m3","ngc5272"]}
+{"id":"M4","desig":"NGC 6121","alt":null,"zh":"蟹状星团","type":"gc","vmag":5.9,"dim":"26","ra":245.9,"dec":-26.5333,"aliases":["m4","ngc6121","蟹状星团"]}
+{"id":"M5","desig":"NGC 5904","alt":null,"zh":"玫瑰星团","type":"gc","vmag":5.8,"dim":"17","ra":229.65,"dec":2.0833,"aliases":["m5","ngc5904","玫瑰星团"]}
+{"id":"M6","desig":"NGC 6405","alt":"Butterfly Cluster","zh":"蝴蝶星团","type":"oc","vmag":4.2,"dim":"15","ra":265.0249,"dec":-32.2167,"aliases":["m6","ngc6405","butterflycluster","蝴蝶星团"]}
+{"id":"M7","desig":"NGC 6475","alt":"Ptolemy´s Cluster","zh":"托勒密星团","type":"oc","vmag":3.3,"dim":"80","ra":268.475,"dec":-34.8167,"aliases":["m7","ngc6475","ptolemyscluster","托勒密星团"]}
+{"id":"M8","desig":"NGC 6523","alt":"Lagoon Nebula","zh":"礁湖星云","type":"sfr","vmag":5.8,"dim":"90x40","ra":270.95,"dec":-24.3833,"aliases":["m8","ngc6523","lagoonnebula","礁湖星云"]}
+{"id":"M9","desig":"NGC 6333","alt":null,"zh":null,"type":"gc","vmag":7.9,"dim":"9","ra":259.8,"dec":-18.5167,"aliases":["m9","ngc6333"]}
+{"id":"M10","desig":"NGC 6254","alt":null,"zh":null,"type":"gc","vmag":6.6,"dim":"15","ra":254.2751,"dec":-4.1,"aliases":["m10","ngc6254"]}
+{"id":"M11","desig":"NGC 6705","alt":"Wild Duck Cluster","zh":"野鸭星团","type":"oc","vmag":5.8,"dim":"14","ra":282.775,"dec":-6.2667,"aliases":["m11","ngc6705","wildduckcluster","野鸭星团"]}
+{"id":"M12","desig":"NGC 6218","alt":null,"zh":"口香糖球状星团","type":"gc","vmag":6.6,"dim":"14","ra":251.8001,"dec":-1.95,"aliases":["m12","ngc6218","口香糖球状星团"]}
+{"id":"M13","desig":"NGC 6205","alt":"Great Hercules Cluster","zh":"武仙座球状星团","type":"gc","vmag":5.9,"dim":"17","ra":250.425,"dec":36.4667,"aliases":["m13","ngc6205","greatherculescluster","武仙座球状星团"]}
+{"id":"M14","desig":"NGC 6402","alt":null,"zh":null,"type":"gc","vmag":7.6,"dim":"12","ra":264.4001,"dec":-3.25,"aliases":["m14","ngc6402"]}
+{"id":"M15","desig":"NGC 7078","alt":null,"zh":"飞马座星团","type":"gc","vmag":6.4,"dim":"12","ra":322.5,"dec":12.1667,"aliases":["m15","ngc7078","飞马座星团"]}
+{"id":"M16","desig":"NGC 6611","alt":"Eagle Nebula","zh":"鹰星云","type":"sfr","vmag":6,"dim":"7","ra":274.7,"dec":-13.7833,"aliases":["m16","ngc6611","eaglenebula","鹰星云"]}
+{"id":"M17","desig":"NGC 6618","alt":"Omega Nebula","zh":"奥米茄星云","type":"sfr","vmag":7,"dim":"46x37","ra":275.2,"dec":-16.1833,"aliases":["m17","ngc6618","omeganebula","奥米茄星云"]}
+{"id":"M18","desig":"NGC 6613","alt":null,"zh":"黑天鹅星团","type":"oc","vmag":6.9,"dim":"9","ra":274.9751,"dec":-17.1333,"aliases":["m18","ngc6613","黑天鹅星团"]}
+{"id":"M19","desig":"NGC 6273","alt":null,"zh":null,"type":"gc","vmag":7.2,"dim":"14","ra":255.65,"dec":-26.2667,"aliases":["m19","ngc6273"]}
+{"id":"M20","desig":"NGC 6514","alt":"Trifid Nebula","zh":"三裂星云","type":"sfr","vmag":8.5,"dim":"29x27","ra":270.6499,"dec":-23.0333,"aliases":["m20","ngc6514","trifidnebula","三裂星云"]}
+{"id":"M21","desig":"NGC 6531","alt":null,"zh":"韦伯的十字架","type":"oc","vmag":5.9,"dim":"13","ra":271.1501,"dec":-22.5,"aliases":["m21","ngc6531","韦伯的十字架"]}
+{"id":"M22","desig":"NGC 6656","alt":null,"zh":"人马座大星团","type":"gc","vmag":5.1,"dim":"24","ra":279.1001,"dec":-23.9,"aliases":["m22","ngc6656","人马座大星团"]}
+{"id":"M23","desig":"NGC 6494","alt":null,"zh":null,"type":"oc","vmag":5.5,"dim":"27","ra":269.2001,"dec":-19.0167,"aliases":["m23","ngc6494"]}
+{"id":"M24","desig":null,"alt":"Milky Way patch","zh":null,"type":"pos","vmag":4.5,"dim":"90","ra":274.225,"dec":-18.4833,"aliases":["m24","milkywaypatch"]}
+{"id":"M25","desig":"IC 4725","alt":null,"zh":null,"type":"oc","vmag":4.6,"dim":"32","ra":277.9,"dec":-19.25,"aliases":["m25","ic4725"]}
+{"id":"M26","desig":"NGC 6694","alt":null,"zh":null,"type":"oc","vmag":8,"dim":"15","ra":281.2999,"dec":-9.4,"aliases":["m26","ngc6694"]}
+{"id":"M27","desig":"NGC 6853","alt":"Dumbbell Nebula","zh":"哑铃星云","type":"pn","vmag":8.1,"dim":"8x4","ra":299.8999,"dec":22.7167,"aliases":["m27","ngc6853","dumbbellnebula","哑铃星云"]}
+{"id":"M28","desig":"NGC 6626","alt":null,"zh":null,"type":"gc","vmag":6.9,"dim":"11","ra":276.125,"dec":-24.8667,"aliases":["m28","ngc6626"]}
+{"id":"M29","desig":"NGC 6913","alt":null,"zh":"冷却塔星团","type":"oc","vmag":6.6,"dim":"7","ra":305.975,"dec":38.5333,"aliases":["m29","ngc6913","冷却塔星团"]}
+{"id":"M30","desig":"NGC 7099","alt":null,"zh":"海蜇星团","type":"gc","vmag":7.5,"dim":"11","ra":325.0999,"dec":-23.1833,"aliases":["m30","ngc7099","海蜇星团"]}
 {"id":"M31","desig":"NGC 224","alt":"Andromeda","zh":"仙女座星系","type":"s","vmag":3.4,"dim":"190x60","ra":10.6751,"dec":41.2667,"aliases":["m31","ngc224","andromeda","仙女座星系"]}
 {"id":"M32","desig":"NGC 221","alt":null,"zh":null,"type":"e","vmag":8.2,"dim":"9x7","ra":10.6751,"dec":40.8667,"aliases":["m32","ngc221"]}
 {"id":"M33","desig":"NGC 598","alt":"Triangulum","zh":"三角座星系","type":"s","vmag":5.7,"dim":"71x42","ra":23.475,"dec":30.65,"aliases":["m33","ngc598","triangulum","三角座星系"]}
@@ -36,8 +36,8 @@
 {"id":"M36","desig":"NGC 1960","alt":null,"zh":"风车星团","type":"oc","vmag":6,"dim":"12","ra":84.0251,"dec":34.1333,"aliases":["m36","ngc1960","风车星团"]}
 {"id":"M37","desig":"NGC 2099","alt":null,"zh":"一月椒盐星团","type":"oc","vmag":5.6,"dim":"24","ra":88.1,"dec":32.55,"aliases":["m37","ngc2099","一月椒盐星团"]}
 {"id":"M38","desig":"NGC 1912","alt":null,"zh":"海星星团","type":"oc","vmag":6.4,"dim":"21","ra":82.175,"dec":35.8333,"aliases":["m38","ngc1912","海星星团"]}
-{"id":"M39","desig":"NGC 7092","alt":null,"zh":null,"type":"oc","vmag":4.6,"dim":"32","ra":-36.9499,"dec":48.4333,"aliases":["m39","ngc7092"]}
-{"id":"M40","desig":"WN 4","alt":null,"zh":null,"type":"pos","vmag":8,"dim":"","ra":-174.4001,"dec":58.0833,"aliases":["m40","wn4"]}
+{"id":"M39","desig":"NGC 7092","alt":null,"zh":null,"type":"oc","vmag":4.6,"dim":"32","ra":323.0501,"dec":48.4333,"aliases":["m39","ngc7092"]}
+{"id":"M40","desig":"WN 4","alt":null,"zh":null,"type":"pos","vmag":8,"dim":"","ra":185.5999,"dec":58.0833,"aliases":["m40","wn4"]}
 {"id":"M41","desig":"NGC 2287","alt":null,"zh":"小蜂巢星团","type":"oc","vmag":4.5,"dim":"38","ra":101.75,"dec":-20.7333,"aliases":["m41","ngc2287","小蜂巢星团"]}
 {"id":"M42","desig":"NGC 1976","alt":"Orion Nebula","zh":"猎户座星云","type":"sfr","vmag":4,"dim":"66x60","ra":83.85,"dec":-5.45,"aliases":["m42","ngc1976","orionnebula","猎户座星云"]}
 {"id":"M43","desig":"NGC 1982","alt":null,"zh":"迪马伦星云","type":"sfr","vmag":9,"dim":"20x15","ra":83.9,"dec":-5.2667,"aliases":["m43","ngc1982","迪马伦星云"]}
@@ -46,65 +46,65 @@
 {"id":"M46","desig":"NGC 2437","alt":null,"zh":null,"type":"oc","vmag":6.1,"dim":"27","ra":115.4501,"dec":-14.8167,"aliases":["m46","ngc2437"]}
 {"id":"M47","desig":"NGC 2422","alt":null,"zh":null,"type":"oc","vmag":4.4,"dim":"30","ra":114.15,"dec":-14.5,"aliases":["m47","ngc2422"]}
 {"id":"M48","desig":"NGC 2548","alt":null,"zh":null,"type":"oc","vmag":5.8,"dim":"54","ra":123.45,"dec":-5.8,"aliases":["m48","ngc2548"]}
-{"id":"M49","desig":"NGC 4472","alt":null,"zh":null,"type":"e","vmag":8.4,"dim":"10x8","ra":-172.5499,"dec":8.0,"aliases":["m49","ngc4472"]}
+{"id":"M49","desig":"NGC 4472","alt":null,"zh":null,"type":"e","vmag":8.4,"dim":"10x8","ra":187.4501,"dec":8.0,"aliases":["m49","ngc4472"]}
 {"id":"M50","desig":"NGC 2323","alt":null,"zh":"心状星团","type":"oc","vmag":5.9,"dim":"16","ra":105.8,"dec":-8.3333,"aliases":["m50","ngc2323","心状星团"]}
-{"id":"M51","desig":"NGC 5194/5","alt":"Whirlpool","zh":null,"type":"s","vmag":8.1,"dim":"11x8","ra":-157.5251,"dec":47.2,"aliases":["m51","ngc5194/5","whirlpool"]}
-{"id":"M52","desig":"NGC 7654","alt":null,"zh":"仙后座椒盐星团","type":"oc","vmag":6.9,"dim":"13","ra":-8.95,"dec":61.5833,"aliases":["m52","ngc7654","仙后座椒盐星团"]}
-{"id":"M53","desig":"NGC 5024","alt":null,"zh":null,"type":"gc","vmag":7.7,"dim":"13","ra":-161.775,"dec":18.1667,"aliases":["m53","ngc5024"]}
-{"id":"M54","desig":"NGC 6715","alt":null,"zh":null,"type":"gc","vmag":7.7,"dim":"9","ra":-76.2251,"dec":-30.4833,"aliases":["m54","ngc6715"]}
-{"id":"M55","desig":"NGC 6809","alt":null,"zh":"幽灵星团","type":"gc","vmag":7,"dim":"19","ra":-65.0,"dec":-30.9667,"aliases":["m55","ngc6809","幽灵星团"]}
-{"id":"M56","desig":"NGC 6779","alt":null,"zh":null,"type":"gc","vmag":8.2,"dim":"7","ra":-70.85,"dec":30.1833,"aliases":["m56","ngc6779"]}
-{"id":"M57","desig":"NGC 6720","alt":"Ring Nebula","zh":"指环星云","type":"pn","vmag":9,"dim":"1","ra":-76.6001,"dec":33.0333,"aliases":["m57","ngc6720","ringnebula","指环星云"]}
-{"id":"M58","desig":"NGC 4579","alt":null,"zh":null,"type":"s","vmag":9.8,"dim":"6x5","ra":-170.575,"dec":11.8167,"aliases":["m58","ngc4579"]}
-{"id":"M59","desig":"NGC 4621","alt":null,"zh":null,"type":"e","vmag":9.8,"dim":"5x4","ra":-169.5,"dec":11.65,"aliases":["m59","ngc4621"]}
-{"id":"M60","desig":"NGC 4649","alt":null,"zh":null,"type":"e","vmag":8.8,"dim":"7x6","ra":-169.075,"dec":11.55,"aliases":["m60","ngc4649"]}
-{"id":"M61","desig":"NGC 4303","alt":null,"zh":"胖螺旋星系","type":"s","vmag":9.7,"dim":"7x6","ra":-174.525,"dec":4.4667,"aliases":["m61","ngc4303","胖螺旋星系"]}
-{"id":"M62","desig":"NGC 6266","alt":null,"zh":"闪球星团","type":"gc","vmag":6.6,"dim":"14","ra":-104.7,"dec":-30.1167,"aliases":["m62","ngc6266","闪球星团"]}
-{"id":"M63","desig":"NGC 5055","alt":"Sunflower Galaxy","zh":"向日葵星系","type":"s","vmag":8.6,"dim":"13x7","ra":-161.05,"dec":42.0333,"aliases":["m63","ngc5055","sunflowergalaxy","向日葵星系"]}
-{"id":"M64","desig":"NGC 4826","alt":"Blackeye Galaxy","zh":"黑眼星系","type":"s","vmag":8.5,"dim":"10x5","ra":-165.825,"dec":21.6833,"aliases":["m64","ngc4826","blackeyegalaxy","黑眼星系"]}
+{"id":"M51","desig":"NGC 5194/5","alt":"Whirlpool","zh":null,"type":"s","vmag":8.1,"dim":"11x8","ra":202.4749,"dec":47.2,"aliases":["m51","ngc5194/5","whirlpool"]}
+{"id":"M52","desig":"NGC 7654","alt":null,"zh":"仙后座椒盐星团","type":"oc","vmag":6.9,"dim":"13","ra":351.05,"dec":61.5833,"aliases":["m52","ngc7654","仙后座椒盐星团"]}
+{"id":"M53","desig":"NGC 5024","alt":null,"zh":null,"type":"gc","vmag":7.7,"dim":"13","ra":198.225,"dec":18.1667,"aliases":["m53","ngc5024"]}
+{"id":"M54","desig":"NGC 6715","alt":null,"zh":null,"type":"gc","vmag":7.7,"dim":"9","ra":283.7749,"dec":-30.4833,"aliases":["m54","ngc6715"]}
+{"id":"M55","desig":"NGC 6809","alt":null,"zh":"幽灵星团","type":"gc","vmag":7,"dim":"19","ra":295.0,"dec":-30.9667,"aliases":["m55","ngc6809","幽灵星团"]}
+{"id":"M56","desig":"NGC 6779","alt":null,"zh":null,"type":"gc","vmag":8.2,"dim":"7","ra":289.15,"dec":30.1833,"aliases":["m56","ngc6779"]}
+{"id":"M57","desig":"NGC 6720","alt":"Ring Nebula","zh":"指环星云","type":"pn","vmag":9,"dim":"1","ra":283.3999,"dec":33.0333,"aliases":["m57","ngc6720","ringnebula","指环星云"]}
+{"id":"M58","desig":"NGC 4579","alt":null,"zh":null,"type":"s","vmag":9.8,"dim":"6x5","ra":189.425,"dec":11.8167,"aliases":["m58","ngc4579"]}
+{"id":"M59","desig":"NGC 4621","alt":null,"zh":null,"type":"e","vmag":9.8,"dim":"5x4","ra":190.5,"dec":11.65,"aliases":["m59","ngc4621"]}
+{"id":"M60","desig":"NGC 4649","alt":null,"zh":null,"type":"e","vmag":8.8,"dim":"7x6","ra":190.925,"dec":11.55,"aliases":["m60","ngc4649"]}
+{"id":"M61","desig":"NGC 4303","alt":null,"zh":"胖螺旋星系","type":"s","vmag":9.7,"dim":"7x6","ra":185.475,"dec":4.4667,"aliases":["m61","ngc4303","胖螺旋星系"]}
+{"id":"M62","desig":"NGC 6266","alt":null,"zh":"闪球星团","type":"gc","vmag":6.6,"dim":"14","ra":255.3,"dec":-30.1167,"aliases":["m62","ngc6266","闪球星团"]}
+{"id":"M63","desig":"NGC 5055","alt":"Sunflower Galaxy","zh":"向日葵星系","type":"s","vmag":8.6,"dim":"13x7","ra":198.95,"dec":42.0333,"aliases":["m63","ngc5055","sunflowergalaxy","向日葵星系"]}
+{"id":"M64","desig":"NGC 4826","alt":"Blackeye Galaxy","zh":"黑眼星系","type":"s","vmag":8.5,"dim":"10x5","ra":194.175,"dec":21.6833,"aliases":["m64","ngc4826","blackeyegalaxy","黑眼星系"]}
 {"id":"M65","desig":"NGC 3623","alt":null,"zh":"狮子座三重星系","type":"s","vmag":9.3,"dim":"10x3","ra":169.725,"dec":13.0833,"aliases":["m65","ngc3623","狮子座三重星系"]}
 {"id":"M66","desig":"NGC 3627","alt":null,"zh":"狮子座三重星系","type":"s","vmag":9,"dim":"9x4","ra":170.0501,"dec":12.9833,"aliases":["m66","ngc3627","狮子座三重星系"]}
 {"id":"M67","desig":"NGC 2682","alt":null,"zh":"金眼星团","type":"oc","vmag":6.9,"dim":"30","ra":132.6,"dec":11.8167,"aliases":["m67","ngc2682","金眼星团"]}
-{"id":"M68","desig":"NGC 4590","alt":null,"zh":null,"type":"gc","vmag":8.2,"dim":"12","ra":-170.1251,"dec":-26.75,"aliases":["m68","ngc4590"]}
-{"id":"M69","desig":"NGC 6637","alt":null,"zh":null,"type":"gc","vmag":7.7,"dim":"7","ra":-82.15,"dec":-32.35,"aliases":["m69","ngc6637"]}
-{"id":"M70","desig":"NGC 6681","alt":null,"zh":null,"type":"gc","vmag":8.1,"dim":"8","ra":-79.2,"dec":-32.3,"aliases":["m70","ngc6681"]}
-{"id":"M71","desig":"NGC 6838","alt":null,"zh":"神仙鱼星团","type":"gc","vmag":8.3,"dim":"7","ra":-61.5499,"dec":18.7833,"aliases":["m71","ngc6838","神仙鱼星团"]}
-{"id":"M72","desig":"NGC 6981","alt":null,"zh":null,"type":"gc","vmag":9.4,"dim":"6","ra":-46.6249,"dec":-12.5333,"aliases":["m72","ngc6981"]}
-{"id":"M73","desig":"NGC 6994","alt":"4 Star asterism","zh":null,"type":"pos","vmag":10,"dim":"","ra":-45.2749,"dec":-12.6333,"aliases":["m73","ngc6994","4starasterism"]}
+{"id":"M68","desig":"NGC 4590","alt":null,"zh":null,"type":"gc","vmag":8.2,"dim":"12","ra":189.8749,"dec":-26.75,"aliases":["m68","ngc4590"]}
+{"id":"M69","desig":"NGC 6637","alt":null,"zh":null,"type":"gc","vmag":7.7,"dim":"7","ra":277.85,"dec":-32.35,"aliases":["m69","ngc6637"]}
+{"id":"M70","desig":"NGC 6681","alt":null,"zh":null,"type":"gc","vmag":8.1,"dim":"8","ra":280.8,"dec":-32.3,"aliases":["m70","ngc6681"]}
+{"id":"M71","desig":"NGC 6838","alt":null,"zh":"神仙鱼星团","type":"gc","vmag":8.3,"dim":"7","ra":298.4501,"dec":18.7833,"aliases":["m71","ngc6838","神仙鱼星团"]}
+{"id":"M72","desig":"NGC 6981","alt":null,"zh":null,"type":"gc","vmag":9.4,"dim":"6","ra":313.3751,"dec":-12.5333,"aliases":["m72","ngc6981"]}
+{"id":"M73","desig":"NGC 6994","alt":"4 Star asterism","zh":null,"type":"pos","vmag":10,"dim":"","ra":314.7251,"dec":-12.6333,"aliases":["m73","ngc6994","4starasterism"]}
 {"id":"M74","desig":"NGC 628","alt":null,"zh":"幻影星系","type":"s","vmag":9.2,"dim":"11x10","ra":24.1751,"dec":15.7833,"aliases":["m74","ngc628","幻影星系"]}
-{"id":"M75","desig":"NGC 6864","alt":null,"zh":null,"type":"gc","vmag":8.6,"dim":"6","ra":-58.475,"dec":-21.9167,"aliases":["m75","ngc6864"]}
+{"id":"M75","desig":"NGC 6864","alt":null,"zh":null,"type":"gc","vmag":8.6,"dim":"6","ra":301.525,"dec":-21.9167,"aliases":["m75","ngc6864"]}
 {"id":"M76","desig":"NGC 650/1","alt":"Little Dumbbell Nebula","zh":null,"type":"pn","vmag":11.5,"dim":"2x1","ra":25.6001,"dec":51.5667,"aliases":["m76","ngc650/1","littledumbbellnebula"]}
 {"id":"M77","desig":"NGC 1068","alt":"Cetus A","zh":"鲸鱼座","type":"s","vmag":8.8,"dim":"7x6","ra":40.6751,"dec":-0.0167,"aliases":["m77","ngc1068","cetusa","鲸鱼座"]}
 {"id":"M78","desig":"NGC 2068","alt":null,"zh":"鬼马小精灵星云","type":"rn","vmag":8,"dim":"8x6","ra":86.675,"dec":0.05,"aliases":["m78","ngc2068","鬼马小精灵星云"]}
 {"id":"M79","desig":"NGC 1904","alt":null,"zh":null,"type":"gc","vmag":8,"dim":"9","ra":81.125,"dec":-24.55,"aliases":["m79","ngc1904"]}
-{"id":"M80","desig":"NGC 6093","alt":null,"zh":null,"type":"gc","vmag":7.2,"dim":"9","ra":-115.7501,"dec":-22.9833,"aliases":["m80","ngc6093"]}
+{"id":"M80","desig":"NGC 6093","alt":null,"zh":null,"type":"gc","vmag":7.2,"dim":"9","ra":244.2499,"dec":-22.9833,"aliases":["m80","ngc6093"]}
 {"id":"M81","desig":"NGC 3031","alt":"Bode´s Galaxy","zh":"波德星系","type":"s","vmag":6.8,"dim":"27x14","ra":148.8996,"dec":69.0667,"aliases":["m81","ngc3031","bodesgalaxy","波德星系"]}
 {"id":"M82","desig":"NGC 3034","alt":"Cigar Galaxy","zh":"雪茄星系","type":"i","vmag":8.4,"dim":"11x4","ra":148.9496,"dec":69.6833,"aliases":["m82","ngc3034","cigargalaxy","雪茄星系"]}
-{"id":"M83","desig":"NGC 5236","alt":"Southern Pinwheel","zh":"南风车星系","type":"s","vmag":7.6,"dim":"13x12","ra":-155.75,"dec":-29.8667,"aliases":["m83","ngc5236","southernpinwheel","南风车星系"]}
-{"id":"M84","desig":"NGC 4374","alt":null,"zh":"马卡良星系链","type":"e","vmag":9.3,"dim":"7x6","ra":-173.725,"dec":12.8833,"aliases":["m84","ngc4374","马卡良星系链"]}
-{"id":"M85","desig":"NGC 4382","alt":null,"zh":null,"type":"e","vmag":9.2,"dim":"7x5","ra":-173.65,"dec":18.1833,"aliases":["m85","ngc4382"]}
-{"id":"M86","desig":"NGC 4406","alt":null,"zh":"浮士德051","type":"e","vmag":9.2,"dim":"9x6","ra":-173.4499,"dec":12.95,"aliases":["m86","ngc4406","浮士德051"]}
-{"id":"M87","desig":"NGC 4486","alt":"Virgo A","zh":"室女座星系","type":"e","vmag":8.6,"dim":"8x7","ra":-172.3,"dec":12.4,"aliases":["m87","ngc4486","virgoa","室女座星系"]}
-{"id":"M88","desig":"NGC 4501","alt":null,"zh":null,"type":"s","vmag":9.5,"dim":"7x4","ra":-172.0001,"dec":14.4167,"aliases":["m88","ngc4501"]}
-{"id":"M89","desig":"NGC 4552","alt":null,"zh":null,"type":"e","vmag":9.8,"dim":"5x5","ra":-171.075,"dec":12.55,"aliases":["m89","ngc4552"]}
-{"id":"M90","desig":"NGC 4569","alt":null,"zh":null,"type":"s","vmag":9.5,"dim":"10x5","ra":-170.8,"dec":13.1667,"aliases":["m90","ngc4569"]}
-{"id":"M91","desig":"NGC 4548","alt":null,"zh":null,"type":"s","vmag":10.2,"dim":"5x4","ra":-171.15,"dec":14.5,"aliases":["m91","ngc4548"]}
-{"id":"M92","desig":"NGC 6341","alt":null,"zh":null,"type":"gc","vmag":6.5,"dim":"11","ra":-100.725,"dec":43.1333,"aliases":["m92","ngc6341"]}
+{"id":"M83","desig":"NGC 5236","alt":"Southern Pinwheel","zh":"南风车星系","type":"s","vmag":7.6,"dim":"13x12","ra":204.25,"dec":-29.8667,"aliases":["m83","ngc5236","southernpinwheel","南风车星系"]}
+{"id":"M84","desig":"NGC 4374","alt":null,"zh":"马卡良星系链","type":"e","vmag":9.3,"dim":"7x6","ra":186.275,"dec":12.8833,"aliases":["m84","ngc4374","马卡良星系链"]}
+{"id":"M85","desig":"NGC 4382","alt":null,"zh":null,"type":"e","vmag":9.2,"dim":"7x5","ra":186.35,"dec":18.1833,"aliases":["m85","ngc4382"]}
+{"id":"M86","desig":"NGC 4406","alt":null,"zh":"浮士德051","type":"e","vmag":9.2,"dim":"9x6","ra":186.5501,"dec":12.95,"aliases":["m86","ngc4406","浮士德051"]}
+{"id":"M87","desig":"NGC 4486","alt":"Virgo A","zh":"室女座星系","type":"e","vmag":8.6,"dim":"8x7","ra":187.7,"dec":12.4,"aliases":["m87","ngc4486","virgoa","室女座星系"]}
+{"id":"M88","desig":"NGC 4501","alt":null,"zh":null,"type":"s","vmag":9.5,"dim":"7x4","ra":187.9999,"dec":14.4167,"aliases":["m88","ngc4501"]}
+{"id":"M89","desig":"NGC 4552","alt":null,"zh":null,"type":"e","vmag":9.8,"dim":"5x5","ra":188.925,"dec":12.55,"aliases":["m89","ngc4552"]}
+{"id":"M90","desig":"NGC 4569","alt":null,"zh":null,"type":"s","vmag":9.5,"dim":"10x5","ra":189.2,"dec":13.1667,"aliases":["m90","ngc4569"]}
+{"id":"M91","desig":"NGC 4548","alt":null,"zh":null,"type":"s","vmag":10.2,"dim":"5x4","ra":188.85,"dec":14.5,"aliases":["m91","ngc4548"]}
+{"id":"M92","desig":"NGC 6341","alt":null,"zh":null,"type":"gc","vmag":6.5,"dim":"11","ra":259.275,"dec":43.1333,"aliases":["m92","ngc6341"]}
 {"id":"M93","desig":"NGC 2447","alt":null,"zh":"蝴蝶星团","type":"oc","vmag":6.2,"dim":"22","ra":116.15,"dec":-23.8667,"aliases":["m93","ngc2447","蝴蝶星团"]}
-{"id":"M94","desig":"NGC 4736","alt":"Cat’s Eye Galaxy","zh":"鳄鱼眼星系","type":"s","vmag":8.1,"dim":"11x9","ra":-167.275,"dec":41.1167,"aliases":["m94","ngc4736","cat’seyegalaxy","鳄鱼眼星系"]}
+{"id":"M94","desig":"NGC 4736","alt":"Cat’s Eye Galaxy","zh":"鳄鱼眼星系","type":"s","vmag":8.1,"dim":"11x9","ra":192.725,"dec":41.1167,"aliases":["m94","ngc4736","cat’seyegalaxy","鳄鱼眼星系"]}
 {"id":"M95","desig":"NGC 3351","alt":null,"zh":null,"type":"s","vmag":9.7,"dim":"3x3","ra":161.0,"dec":11.7,"aliases":["m95","ngc3351"]}
 {"id":"M96","desig":"NGC 3368","alt":null,"zh":null,"type":"s","vmag":9.2,"dim":"8x5","ra":161.7,"dec":11.8167,"aliases":["m96","ngc3368"]}
 {"id":"M97","desig":"NGC 3587","alt":"Owl Nebula","zh":"夜枭星云","type":"pn","vmag":11.2,"dim":"3","ra":168.7001,"dec":55.0167,"aliases":["m97","ngc3587","owlnebula","夜枭星云"]}
-{"id":"M98","desig":"NGC 4192","alt":null,"zh":null,"type":"s","vmag":10.1,"dim":"10x3","ra":-176.55,"dec":14.9,"aliases":["m98","ngc4192"]}
-{"id":"M99","desig":"NGC 4254","alt":null,"zh":"室女座星系团风车","type":"s","vmag":9.8,"dim":"5x5","ra":-175.3,"dec":14.4167,"aliases":["m99","ngc4254","室女座星系团风车"]}
-{"id":"M100","desig":"NGC 4321","alt":null,"zh":"吹风机星系","type":"s","vmag":9.4,"dim":"7x6","ra":-174.2749,"dec":15.8167,"aliases":["m100","ngc4321","吹风机星系"]}
-{"id":"M101","desig":"NGC 5457","alt":"Pinwheel","zh":"风车星系","type":"s","vmag":7.7,"dim":"29x27","ra":-149.2,"dec":54.35,"aliases":["m101","ngc5457","pinwheel","风车星系"]}
-{"id":"M102","desig":"NGC 5866","alt":"Spindle","zh":"纺锤星系","type":"s","vmag":9.9,"dim":"5x2","ra":-133.3774,"dec":55.76,"aliases":["m102","ngc5866","spindle","纺锤星系"]}
+{"id":"M98","desig":"NGC 4192","alt":null,"zh":null,"type":"s","vmag":10.1,"dim":"10x3","ra":183.45,"dec":14.9,"aliases":["m98","ngc4192"]}
+{"id":"M99","desig":"NGC 4254","alt":null,"zh":"室女座星系团风车","type":"s","vmag":9.8,"dim":"5x5","ra":184.7,"dec":14.4167,"aliases":["m99","ngc4254","室女座星系团风车"]}
+{"id":"M100","desig":"NGC 4321","alt":null,"zh":"吹风机星系","type":"s","vmag":9.4,"dim":"7x6","ra":185.7251,"dec":15.8167,"aliases":["m100","ngc4321","吹风机星系"]}
+{"id":"M101","desig":"NGC 5457","alt":"Pinwheel","zh":"风车星系","type":"s","vmag":7.7,"dim":"29x27","ra":210.8,"dec":54.35,"aliases":["m101","ngc5457","pinwheel","风车星系"]}
+{"id":"M102","desig":"NGC 5866","alt":"Spindle","zh":"纺锤星系","type":"s","vmag":9.9,"dim":"5x2","ra":226.6226,"dec":55.76,"aliases":["m102","ngc5866","spindle","纺锤星系"]}
 {"id":"M103","desig":"NGC 581","alt":null,"zh":null,"type":"oc","vmag":7.4,"dim":"6","ra":23.3,"dec":60.7,"aliases":["m103","ngc581"]}
-{"id":"M104","desig":"NGC 4594","alt":"Sombrero","zh":"草帽星系","type":"s","vmag":8.3,"dim":"9x4","ra":-170.0,"dec":-11.6167,"aliases":["m104","ngc4594","sombrero","草帽星系"]}
+{"id":"M104","desig":"NGC 4594","alt":"Sombrero","zh":"草帽星系","type":"s","vmag":8.3,"dim":"9x4","ra":190.0,"dec":-11.6167,"aliases":["m104","ngc4594","sombrero","草帽星系"]}
 {"id":"M105","desig":"NGC 3379","alt":null,"zh":null,"type":"e","vmag":9.3,"dim":"5x5","ra":161.9501,"dec":12.5833,"aliases":["m105","ngc3379"]}
-{"id":"M106","desig":"NGC 4258","alt":null,"zh":null,"type":"s","vmag":8.3,"dim":"19x7","ra":-175.2499,"dec":47.3,"aliases":["m106","ngc4258"]}
-{"id":"M107","desig":"NGC 6171","alt":null,"zh":"十字架星团","type":"gc","vmag":8.1,"dim":"10","ra":-111.875,"dec":-13.05,"aliases":["m107","ngc6171","十字架星团"]}
+{"id":"M106","desig":"NGC 4258","alt":null,"zh":null,"type":"s","vmag":8.3,"dim":"19x7","ra":184.7501,"dec":47.3,"aliases":["m106","ngc4258"]}
+{"id":"M107","desig":"NGC 6171","alt":null,"zh":"十字架星团","type":"gc","vmag":8.1,"dim":"10","ra":248.125,"dec":-13.05,"aliases":["m107","ngc6171","十字架星团"]}
 {"id":"M108","desig":"NGC 3556","alt":null,"zh":"冲浪板星系","type":"s","vmag":10,"dim":"9x2","ra":167.8751,"dec":55.6667,"aliases":["m108","ngc3556","冲浪板星系"]}
 {"id":"M109","desig":"NGC 3992","alt":null,"zh":"吸尘器星系","type":"s","vmag":9.8,"dim":"8x5","ra":179.4,"dec":53.3833,"aliases":["m109","ngc3992","吸尘器星系"]}
 {"id":"M110","desig":"NGC 205","alt":null,"zh":null,"type":"e","vmag":8,"dim":"22x11","ra":10.1,"dec":41.6833,"aliases":["m110","ngc205"]}

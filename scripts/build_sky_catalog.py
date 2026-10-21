@@ -217,6 +217,7 @@ def build_dso(cache: Path, refresh: bool) -> list[dict]:
         entry = names.get(desig, {})
         zh = entry.get("zh") or None
         ra, dec = feat["geometry"]["coordinates"][:2]
+        ra = float(ra) % 360.0  # GeoJSON 经度在 [-180,180]，赤经必须归到 [0,360)
         aliases = [normalize(fid), normalize(fid.replace(" ", ""))]
         if desig:
             aliases.append(normalize(desig))
@@ -232,7 +233,7 @@ def build_dso(cache: Path, refresh: bool) -> list[dict]:
             "type": prop.get("type"),
             "vmag": prop.get("mag"),
             "dim": prop.get("dim"),
-            "ra": round(float(ra), 5),
+            "ra": round(ra, 5),
             "dec": round(float(dec), 5),
             "aliases": [a for a in dict.fromkeys(aliases) if a],
         })

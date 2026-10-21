@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+from starforge.sources.sky_names import normalize
+
 DATA_DIR = Path(__file__).resolve().parent.parent / "catalog"
 
 
@@ -30,8 +32,12 @@ class SkyCatalog:
             self._add({"kind": "planet", **entry}, entry["aliases"])
         for entry in self.stars:
             self._add({"kind": "star", **entry}, entry.get("aliases") or [])
+        dso_by_id = {}
         for entry in self.dsos:
-            self._add({"kind": "dso", **entry}, entry.get("aliases") or [])
+            record = {"kind": "dso", **entry}
+            dso_by_id[entry["id"]] = record
+            self._add(record, entry.get("aliases") or [])
+        self._add_extra_aliases(root / "aliases.json", dso_by_id)
 
         self.keys = sorted(self._index)
         self.fuzzy_keys = [k for k in self.keys if len(k) >= 3]
@@ -39,6 +45,18 @@ class SkyCatalog:
         for key, entries in self._index.items():
             for entry in entries:
                 self.aliases_by_entry.setdefault(id(entry), []).append(key)
+
+    def _add_extra_aliases(self, path: Path, dso_by_id: dict[str, dict]) -> None:
+        """把通俗叫法表挂到已加载的条目上。"""
+        if not path.exists():
+            return
+        extra = json.loads(path.read_text(encoding="utf-8"))
+        for target_id, names in extra.items():
+            entry = dso_by_id.get(target_id)
+            if entry is None:
+                continue
+            for name in names:
+                self._add(entry, [normalize(name)])
 
     def _add(self, entry: dict, aliases: list[str]) -> None:
         for alias in aliases:

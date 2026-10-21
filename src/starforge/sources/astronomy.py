@@ -10,6 +10,8 @@ from skyfield.almanac import fraction_illuminated
 from skyfield.starlib import Star
 from skyfield_data import get_skyfield_data_path
 
+from starforge.sources.sky_resolver import Target, resolve
+
 logger = logging.getLogger("starforge")
 
 _EPH_PATH = Path(get_skyfield_data_path()) / "de421.bsp"
@@ -17,35 +19,6 @@ _EPH_PATH = Path(get_skyfield_data_path()) / "de421.bsp"
 _ts = load.timescale()
 _eph = load(str(_EPH_PATH))
 _earth = _eph["earth"]
-
-_ALIASES = {
-    "木星": "jupiter barycenter",
-    "火星": "mars barycenter",
-    "土星": "saturn barycenter",
-    "金星": "venus barycenter",
-    "水星": "mercury barycenter",
-    "天王星": "uranus barycenter",
-    "海王星": "neptune barycenter",
-    "月亮": "moon",
-    "月球": "moon",
-    "太阳": "sun",
-    "地球": "earth",
-}
-
-_STARS = {
-    "天狼星": Star(ra_hours=6.75, dec_degrees=-16.72),
-    "织女星": Star(ra_hours=18.62, dec_degrees=38.78),
-    "北极星": Star(ra_hours=2.53, dec_degrees=89.27),
-    "参宿四": Star(ra_hours=5.92, dec_degrees=7.41),
-    "参宿七": Star(ra_hours=5.24, dec_degrees=-8.20),
-    "大角星": Star(ra_hours=14.26, dec_degrees=19.18),
-    "牛郎星": Star(ra_hours=19.85, dec_degrees=8.87),
-    "心宿二": Star(ra_hours=16.49, dec_degrees=-26.43),
-    "角宿一": Star(ra_hours=13.42, dec_degrees=-11.16),
-    "北河三": Star(ra_hours=7.76, dec_degrees=28.03),
-    "轩辕十四": Star(ra_hours=10.14, dec_degrees=11.97),
-    "天津四": Star(ra_hours=20.69, dec_degrees=45.28),
-}
 
 _DIRS = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
 
@@ -77,14 +50,18 @@ def _visible_run(rows: list[tuple[int, float, float]], start: int) -> tuple[int,
     return start, end
 
 
-def _resolve_body(name: str):
-    if name in _ALIASES:
-        return _eph[_ALIASES[name]]
-    if name in _STARS:
-        return _STARS[name]
-    if name in _eph.names():
-        return _eph[name]
-    raise ValueError(f"不认识「{name}」，支持太阳系天体（行星/月亮/太阳）或常见恒星（天狼星/织女星…）")
+def _resolve_body(target: Target):
+    """Target → Skyfield 可观测对象；观测者自身不可作为目标。"""
+    if target.kind == "planet":
+        if target.canonical == "earth":
+            raise ValueError("观测目标不能是地球本身（观测者就站在上面），试试月亮、行星或恒星")
+        return _eph[target.canonical]
+    return Star(
+        ra_hours=target.ra / 15.0,
+        dec_degrees=target.dec,
+        ra_mas_per_year=target.pmra or 0.0,
+        dec_mas_per_year=target.pmdec or 0.0,
+    )
 
 
 _CITY_FALLBACK = {
@@ -160,7 +137,9 @@ def _fetch_sunset(lat: float, lon: float) -> tuple[datetime | None, int]:
 
 def plan_observation(target: str, location: str | tuple = "北京", hours_ahead: int = 12) -> str:
     """生成观测计划：任意天体 + 任意地点（城市名/经纬度）。"""
-    body = _resolve_body(target)
+    tgt = resolve(target)
+    body = _resolve_body(tgt)
+    label = f"{target}（{tgt.detail}）" if tgt.detail else target
     lat, lon = _resolve_location(location)
     observer = _earth + wgs84.latlon(lat, lon)
     now_dt = datetime.now(dt_timezone.utc)
@@ -191,7 +170,7 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
         reason = "不在地平线上或天未黑" if sunset_utc is not None else "不在地平线上"
         return (
             f"观测地点：{location}（{lat:.2f}, {lon:.2f}）\n"
-            f"观测目标：{target}\n"
+            f"观测目标：{label}\n"
             f"未来 {hours_ahead} 小时内，{target} {reason}，无法观测。\n"
             f"{moon_txt}"
         )
@@ -199,9 +178,15 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
     h, alt, az = best
     next_alt = rows[h + 1][1] if h + 1 < len(rows) else alt
     rising = next_alt >= alt
-    time_txt = "现在（正是最佳时机）" if h == 0 else f"约 {h} 小时后"
-    local = datetime.now(dt_timezone.utc) + timedelta(hours=h, seconds=tz_offset)
+    at_window_end = h == hours_ahead
+    local = now_dt + timedelta(hours=h, seconds=tz_offset)
     local_txt = f"（当地时间约 {local:%m-%d %H:%M}）"
+    if h == 0:
+        best_txt = f"最佳观测时间：现在（正是最佳时机）{local_txt}"
+    elif at_window_end and rising:
+        best_txt = f"观测窗口：{h} 小时内仍在升高，真正最佳时刻可能在窗口之外{local_txt}"
+    else:
+        best_txt = f"最佳观测时间：约 {h} 小时后{local_txt}"
     trend_txt = "目标正在上升，观测条件会越来越好。" if rising else "目标正在下落，请尽快观测，别错过窗口。"
     if visible_since is None:
         visible_txt = "可见时长：仅在当前时段可见"
@@ -222,8 +207,8 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
 
     return (
         f"观测地点：{location}（{lat:.2f}, {lon:.2f}）\n"
-        f"观测目标：{target}\n"
-        f"最佳观测时间：{time_txt} {local_txt}\n"
+        f"观测目标：{label}\n"
+        f"{best_txt}\n"
         f"高度角：{alt:.0f}°（越高越清晰）\n"
         f"方向：朝{_az_text(az)}（方位角 {az:.0f}°）\n"
         f"趋势：{trend_txt}\n"

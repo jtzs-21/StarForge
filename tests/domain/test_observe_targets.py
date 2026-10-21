@@ -52,3 +52,22 @@ def test_no_best_time_claim_when_target_still_rising(frozen):
     assert "正在上升" in out, out
     assert "最佳观测时间：约 12 小时后" not in out, f"仍在上升却称最佳:\n{out}"
     assert "窗口之外" in out, out
+
+
+def test_missing_sunset_is_disclosed_not_hidden(frozen, monkeypatch):
+    """日落查不到时不能装作没事：白天时段会被当成可观测窗口，必须提示。"""
+    import starforge.sources.astronomy as A
+
+    monkeypatch.setattr(A, "_fetch_sunset", lambda lat, lon: (None, 8 * 3600))
+    out = plan_observation("参宿五", "北京")
+    assert "没有过滤白天时段" in out, out
+
+
+def test_known_sunset_has_no_caveat(frozen, monkeypatch):
+    """正常拿到日落时间时不应该出现这条提示。"""
+    import starforge.sources.astronomy as A
+    from datetime import datetime, timezone
+
+    sunset = datetime(2026, 2, 2, 9, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(A, "_fetch_sunset", lambda lat, lon: (sunset, 8 * 3600))
+    assert "没有过滤白天时段" not in plan_observation("参宿五", "北京")

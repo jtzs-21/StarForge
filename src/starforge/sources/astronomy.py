@@ -24,6 +24,8 @@ _DIRS = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
 
 _SAT_MIN_ALT = 10.0
 
+_NO_SUNSET_NOTE = "注意：日落时间查询失败，本次没有过滤白天时段，出发前请自行确认天黑时间。\n"
+
 _MOON_PHASES = [
     (0.03, "新月（几乎无月光，观星最佳）"),
     (0.35, "娥眉月或残月（月光较弱）"),
@@ -136,7 +138,7 @@ def _fetch_sunset(lat: float, lon: float) -> tuple[datetime | None, int]:
         return sunset_utc.replace(tzinfo=dt_timezone.utc), offset
     except Exception as exc:
         logger.warning("日落查询失败（Open-Meteo）: %s", exc)
-        return None, 0
+        return None, int(round(lon / 15.0)) * 3600
 
 
 def _sun_altitude(observer, t) -> float:
@@ -240,6 +242,7 @@ def _plan_smallbody(tgt: Target, location: str | tuple, hours_ahead: int) -> str
         f"星等：{best['vmag']:.1f} 等（{_magnitude_hint(best['vmag'])}）\n"
         f"距离：{best['distance_au']:.2f} 天文单位\n"
         f"说明：位置取自 IMCCE 历表（含摄动），按采样时刻逐点计算；移动天体每小时都在走，出发前再看一眼。\n"
+        + ("" if sunset_utc is not None else _NO_SUNSET_NOTE)
     )
 
 
@@ -327,4 +330,5 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
         f"{visible_txt}\n"
         f"{moon_txt}"
         f"{sunset_txt}"
+        + ("" if sunset_utc is not None else "\n" + _NO_SUNSET_NOTE)
     )

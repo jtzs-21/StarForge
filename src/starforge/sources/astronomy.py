@@ -139,7 +139,7 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
     """生成观测计划：任意天体 + 任意地点（城市名/经纬度）。"""
     tgt = resolve(target)
     body = _resolve_body(tgt)
-    label = f"{target}（{tgt.detail}）" if tgt.detail else target
+    label = f"{tgt.label}（{tgt.detail}）" if tgt.detail else tgt.label
     lat, lon = _resolve_location(location)
     observer = _earth + wgs84.latlon(lat, lon)
     now_dt = datetime.now(dt_timezone.utc)

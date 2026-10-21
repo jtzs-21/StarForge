@@ -9,17 +9,15 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-API_URL = "https://api.typesafe.ai/v1/systemone"
-DEFAULT_MODEL = "jev-1.14"
-# 密钥优先读 JEV_API_KEY；TYPESAFE_API_KEY 是历史名，保留回落。走代理端点时两者都可能装
-# 的是别家的 key（如 OpenRouter），所以名字不再假定来源。
-KEY_ENVS = ("JEV_API_KEY", "TYPESAFE_API_KEY")
-MODE_ENV = "JEV_FASTPATH_MODE"
-DEFAULT_TIMEOUT = 1.5
-
+DEFAULT_MODEL = "typesafe/jev-1.14"
+DEFAULT_TIMEOUT = 4.0
+# 端点没有默认值：不配就不发请求，总指挥走原路径。写死的默认地址只会在换环境时
+# 变成一条静默失败的网络调用（官方域在部分地区直接 451）。
 URL_ENV = "JEV_API_URL"
 MODEL_ENV = "JEV_MODEL"
 TIMEOUT_ENV = "JEV_TIMEOUT"
+KEY_ENV = "JEV_API_KEY"
+MODE_ENV = "JEV_FASTPATH_MODE"
 
 _invalid_mode_warned = False
 
@@ -58,21 +56,17 @@ class JevHint:
 
 
 def endpoint() -> tuple[str, str, float]:
-    """(地址, 模型, 超时)：默认连 typesafe，可用环境变量换成兼容端点。"""
+    """(地址, 模型, 超时)：地址只从环境变量取，没有默认值。"""
     return (
-        os.environ.get(URL_ENV, "").strip() or API_URL,
+        os.environ.get(URL_ENV, "").strip(),
         os.environ.get(MODEL_ENV, "").strip() or DEFAULT_MODEL,
         float(os.environ.get(TIMEOUT_ENV) or DEFAULT_TIMEOUT),
     )
 
 
 def api_key() -> str:
-    """分诊密钥：JEV_API_KEY 优先，回落历史名 TYPESAFE_API_KEY。"""
-    for name in KEY_ENVS:
-        value = os.environ.get(name, "").strip()
-        if value:
-            return value
-    return ""
+    """分诊密钥。"""
+    return os.environ.get(KEY_ENV, "").strip()
 
 
 async def classify(
@@ -88,11 +82,11 @@ async def classify(
     if not request or not criteria:
         return None
     api_url, default_model, default_timeout = endpoint()
+    key = api_key()
+    if not api_url or not key:
+        return None
     model = model or default_model
     timeout = default_timeout if timeout is None else timeout
-    key = api_key()
-    if not key and "typesafe" in api_url:
-        return None
     payload = {
         "state": request,
         "model": model,

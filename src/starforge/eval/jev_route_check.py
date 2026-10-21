@@ -1,8 +1,7 @@
-"""JEV zero-shot 路由评测：现网 7 类判据直接喂 TypeSafe API，量迁移准确率与延迟。"""
+"""JEV zero-shot 路由评测：现网 7 类判据直接喂分诊端点，量迁移准确率与延迟。"""
 
 import argparse
 import json
-import os
 import sys
 import time
 from datetime import datetime
@@ -13,9 +12,8 @@ from dotenv import load_dotenv
 
 from starforge.eval.bench_ttft import pct
 from starforge.eval.dataset import CASES, ROUTE_LABELS
+from starforge.orchestration import jev_router
 from starforge.orchestration.multiagent import _TEAM_EXPERTS, _WORKER_ROUTE
-
-API_URL = "https://api.typesafe.ai/v1/systemone"
 
 _INSTRUCTIONS = "把这句用户请求交给最合适的一位专家。判据与易混边界见各选项描述。"
 
@@ -124,7 +122,7 @@ def summarize(rows: list[dict]) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description="JEV zero-shot 路由/复合判断评测")
     ap.add_argument("--limit", type=int, default=0, help="只跑前 N 题（冒烟用）")
-    ap.add_argument("--model", default="jev-1.13.0",
+    ap.add_argument("--model", default=jev_router.DEFAULT_MODEL,
                     help="模型名（默认 pin 版本号：阈值对着特定版本的 confidence "
                          "分布调，浮动别名一漂曲线就失效）")
     ap.add_argument("--task", choices=("route", "compound"), default="route",
@@ -138,11 +136,12 @@ def main() -> None:
     args = ap.parse_args()
 
     load_dotenv()
-    key = os.environ.get("TYPESAFE_API_KEY", "").strip()
-    if not key:
+    api_url, _, _ = jev_router.endpoint()
+    key = jev_router.api_key()
+    if not api_url or not key:
         sys.exit(
-            "缺 TYPESAFE_API_KEY：到 https://console.typesafe.ai/keys 创建，\n"
-            "写进 .env（形如 TYPESAFE_API_KEY=tsk_xxx，.gitignore 已覆盖 .env）后重跑。"
+            "缺分诊配置：在 .env 里填 JEV_API_URL 与 JEV_API_KEY\n"
+            "（.gitignore 已覆盖 .env），或用 JEV_MODEL 覆盖模型后重跑。"
         )
 
     criteria = build_criteria()
@@ -176,7 +175,7 @@ def main() -> None:
                            if args.task == "route"
                            else build_compound_payload(c.question, args.model))
                 resp = client.post(
-                    API_URL,
+                    api_url,
                     headers={"Authorization": f"Bearer {key}"},
                     json=payload,
                 )

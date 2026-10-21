@@ -126,12 +126,17 @@ def test_shadow_mode_judges_but_does_not_short_circuit(monkeypatch):
 # ── 2. 传输层永不抛 ────────────────────────────────────────────────────────
 
 def test_classify_without_key_returns_none(monkeypatch):
-    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    """没密钥就不发请求：地址在有也不打，别指望服务端 401 兜底。"""
+    monkeypatch.setenv("JEV_API_URL", "https://gateway.test/v1/decisions")
+    monkeypatch.delenv("JEV_API_KEY", raising=False)
     assert asyncio.run(JR.classify("你好", {"chat": "闲聊"})) is None
 
 
 def test_classify_http_failure_returns_none(monkeypatch):
-    monkeypatch.setenv("TYPESAFE_API_KEY", "tsk_test")
+    # 地址与密钥都得给：缺任一项 classify 会在建客户端前就弃权，
+    # 那样这个用例会「通过」却根本没走到 HTTP 失败分支（假绿）。
+    monkeypatch.setenv("JEV_API_URL", "https://gateway.test/v1/decisions")
+    monkeypatch.setenv("JEV_API_KEY", "test-key")
 
     class BoomClient:
         def __init__(self, *a, **kw):
@@ -187,7 +192,8 @@ def test_jev_probe_rejects_unknown_label(monkeypatch):
 def test_classify_off_mode_skips_request(monkeypatch):
     """off：classify 在函数开头短路，连 HTTP 客户端都不建。"""
     monkeypatch.setenv("JEV_FASTPATH_MODE", "off")
-    monkeypatch.setenv("TYPESAFE_API_KEY", "tsk_x")
+    monkeypatch.setenv("JEV_API_URL", "https://gateway.test/v1/decisions")
+    monkeypatch.setenv("JEV_API_KEY", "test-key")
 
     class NoNetwork:
         def __init__(self, *a, **kw):

@@ -581,3 +581,25 @@ def test_main_graph_thinking_is_not_emitted():
     m = _Msg(content="", additional_kwargs={"reasoning_content": "怎么把答案拼起来"})
     events = asyncio.run(_collect([((), "messages", (m, {"langgraph_node": "compose"}))]))
     assert not any(e.get("thinking") for e in events), events
+
+
+# ============================================================
+# 收尾补发：答案不是从 worker 消息流里产生的情况
+# ============================================================
+
+def test_direct_supervisor_answer_is_emitted_from_final_state():
+    """总指挥直接回答（没派专家）没有 worker delta —— 必须从最终状态补发，否则前端空白。"""
+    events = asyncio.run(_collect([], {"answer": "你的请求里没有说明要查什么，能补充一下吗？"}))
+    assert _text(events) == "你的请求里没有说明要查什么，能补充一下吗？", events
+
+
+def test_final_answer_is_not_duplicated_when_already_streamed():
+    """worker 已经流过正文时，收尾不能再把最终答案补一遍。"""
+    events = asyncio.run(_collect([_sub("正文")], {"answer": "正文"}))
+    assert _text(events) == "正文", events
+
+
+def test_empty_final_answer_emits_nothing():
+    """最终答案为空时保持安静，由 compose 的兜底文案负责。"""
+    events = asyncio.run(_collect([], {"answer": ""}))
+    assert _text(events) == "", events

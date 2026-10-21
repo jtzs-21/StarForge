@@ -330,6 +330,32 @@ class _TeamContext(AgentMiddleware):
         return await handler(self._rewrite(request))
 
 
+class _SupervisorContext(AgentMiddleware):
+    """给总指挥补上对话历史：否则「它/那个/帮我查查」这类指代无法还原。"""
+
+    def _rewrite(self, request):
+        history = _history_text(request.state or {})
+        if not history:
+            return request
+        messages = list(request.messages)
+        # 只在首调注入：工具往返后再插消息会破坏 "AI tool_call → Tool" 的相邻约束。
+        if any(isinstance(m, ToolMessage) for m in messages):
+            return request
+        note = (history + "\n\n（以上历史只用于理解指代；本轮任务仍是最后一条用户消息。）")
+        # 放在原有系统提示之后、用户消息之前，保持用户消息在最后。
+        index = 0
+        while index < len(messages) and isinstance(messages[index], SystemMessage):
+            index += 1
+        messages.insert(index, SystemMessage(content=note))
+        return request.override(messages=messages)
+
+    def wrap_model_call(self, request, handler):
+        return handler(self._rewrite(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(self._rewrite(request))
+
+
 def _build_workers() -> dict:
     """构建七个专家 worker：名字 → 编译好的 `create_agent` 图。"""
     agents = {}
@@ -1077,7 +1103,8 @@ def _build_team_graph():
         tools=[declare_parts] + [_worker_tool(n, _TEAM_EXPERTS[n]) for n in _TEAM_WORKERS],
         system_prompt=_SUPERVISOR_PROMPT,
         state_schema=TeamState,
-        middleware=[JevFastPath(), _PlanStop(), make_model_log("supervisor")],
+        middleware=[_SupervisorContext(), JevFastPath(), _PlanStop(),
+                    make_model_log("supervisor")],
         name="supervisor",
     )
 
@@ -1223,6 +1250,9 @@ async def compose_node(state: AgentState) -> dict:
         answer = (parts[0] if parts else "").strip() or state.answer.strip()
     else:
         answer = await _synthesize(state, parts)
+    if not answer:
+        logger.warning("[compose] 最终答案为空，使用兜底文案")
+        answer = "抱歉，这一轮没有生成出有效回答。请再试一次，或把问题说得更具体一些。"
     return {
         "answer": answer,
         "conversation": [f"用户：{state.request}", f"助手：{answer}"],
@@ -1590,6 +1620,15 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     except Exception as exc:
         logger.warning("读取评审结果失败（评语将不展示）: %s", exc)
         _final = {}
+
+    # 有些答案不是在 worker 的消息流里产生的（总指挥直接回答、多部分合成、空回答兜底）。
+    # 这些路径没有 delta 可转发，必须在收尾时把最终答案补发一次，否则前端只会显示空白。
+    if _ttft_ms is None:
+        _answer = str(_final.get("answer") or "").strip()
+        if _answer:
+            _mark_ttft()
+            yield {"delta": _answer}
+
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:
         yield {"delta": _tail}

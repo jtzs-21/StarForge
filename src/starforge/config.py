@@ -52,7 +52,9 @@ class Settings(BaseSettings):
     route_lookup_seconds: float = Field(4.0, gt=0, allow_inf_nan=False)
     history_max_chars: int = Field(24000, gt=0)
     background_queue_size: int = Field(16, gt=0)
-    online_review: bool = False
+    # 评审只在「未通过」时把建议附到回答末尾（见 review_suffix），通过则完全不出现在前端。
+    # 默认开启：research/teach/person 三类容易在事实与来源上出错，这笔调用的收益大于 2~3 秒等待。
+    online_review: bool = True
 
     checkpoint_ttl_minutes: int = 30 * 24 * 60
     checkpoint_keep_last: int = 2

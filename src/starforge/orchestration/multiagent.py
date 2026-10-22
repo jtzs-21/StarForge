@@ -607,7 +607,13 @@ async def reviewer_node(state: AgentState) -> dict:
             "\n参考——今天的真实历法信息。回答里若出现与之一致的日期/农历/节气/值日星宿，"
             "那是真实信息（来自历法接口），**不要判为编造**：\n" + today + "\n"
         )
-    prompt += '只输出 JSON：{"pass": true 或 false, "comment": "一句中文建议（≤50字）"}'
+    prompt += (
+        "\n判定标准：仅当回答存在会影响可信度的问题时（事实错误、来源编造或对不上、"
+        "缺关键数据却下了结论、逻辑不成立），才 pass=false，并在 comment 给出用户需要知道的具体提醒。\n"
+        "若事实站得住、来源可查，即使还能写得更详尽，也 pass=true 且 comment 留空——"
+        "通过时的 comment 不会展示给用户，写了等于丢弃。\n"
+        '只输出 JSON：{"pass": true 或 false, "comment": "≤50 字，pass 时留空"}'
+    )
     resp = await llm.ainvoke(prompt)
     data = extract_json(resp.content)
     if data is None:
@@ -617,6 +623,8 @@ async def reviewer_node(state: AgentState) -> dict:
     comment = str(data.get("comment", "")).strip()
     logger.info("[review] %s 判定 %s | %s", state.next or "?",
                 "通过" if passed else "未通过（仅建议，不重做）", comment[:80])
+    if passed and comment:
+        logger.warning("[review] 判定通过却带了评语（将被丢弃）：%s", comment[:80])
     return {"review_pass": passed, "review_comment": comment}
 
 

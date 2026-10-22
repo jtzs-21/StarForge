@@ -1633,6 +1633,13 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     if _tail:
         yield {"delta": _tail}
 
+    # 显式完成帧：前端据此判定「回答完整」。缺这一帧时连接正常关闭也会被当成
+    # 「连接提前结束」，明明答完了却弹重试。answer 带的是**最终版本**（含评审后缀），
+    # 与流出去的 delta 可能有出入（多部分合成/总指挥直答），以前端拿到的最终版为准。
+    final_answer = format_review(str(_final.get("answer") or ""),
+                                 _final.get("review_comment", ""), bool(_final.get("review_pass")))
+    yield {"done": True, "answer": final_answer, "request_id": request_id}
+
     logger.info("[stream][request=%s][thread=%s] 本轮结束：服务端首字 %s / 整轮 %.2fs",
                 request_id, safe_thread(thread_id),
                 f"{_ttft_ms / 1000:.2f}s" if _ttft_ms is not None else "无正文",

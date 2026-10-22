@@ -129,5 +129,7 @@ def index():
             "<p>请在 <code>web/</code> 目录执行：<code>npm install && npm run build</code></p>",
             status_code=503,
         )
-    html = page.read_text(encoding="utf-8").replace("__API_TOKEN__", settings.api_token)
+    # 不注入 API_TOKEN：首页是公开的，把密钥写进 HTML 等于泄露。前端在 401 时
+    # 弹窗让用户填，存 sessionStorage（见 web/src/api.ts 的 authHeaders）。
+    html = page.read_text(encoding="utf-8").replace("__API_TOKEN__", "")
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})

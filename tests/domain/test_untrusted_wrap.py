@@ -86,9 +86,11 @@ def test_search_fresh_results_are_wrapped(monkeypatch):
 
     out = W.search_web.invoke({"query": "木星大红斑"})
     assert out.startswith('<untrusted_data source="search" id="'), out[:80]
-    assert "- 标题: https://a.example\n摘要" in out
+    # 结果里多了「已含正文」的说明行，正文仍跟在后面
+    assert "- 标题: https://a.example" in out and "摘要" in out
+    assert "正文节选" in out, "没告诉模型搜索结果已含正文"
     # 缓存存的仍是**原文**：包裹是呈现层的事，数据层保持干净
-    assert saved["text"] == "- 标题: https://a.example\n摘要", saved
+    assert saved["text"].startswith("- 标题: https://a.example") and "摘要" in saved["text"], saved
 
 
 def test_search_cache_hit_is_wrapped(monkeypatch):

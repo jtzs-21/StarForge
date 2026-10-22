@@ -19,6 +19,7 @@ def test_search_without_firecrawl_still_uses_configured_provider(monkeypatch):
             assert key == "tavily-test"
         def search(self, query, max_results=5):
             return [SearchResult(url="https://example.com", title="资料", content="正文")]
+    monkeypatch.setattr(settings, "deepseek_api_key", "")   # 否则 DeepSeek 会抢先真实出网
     monkeypatch.setattr(settings, "firecrawl_api_key", "")
     monkeypatch.setattr(settings, "tavily_api_key", "tavily-test")
     monkeypatch.setattr(settings, "bocha_api_key", "")

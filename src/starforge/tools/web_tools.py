@@ -16,7 +16,7 @@ from starforge.tools.fetch import DNSBusy, UnsafeURL, fetch_text, fetch_via_clou
 from functools import lru_cache
 
 logger = logging.getLogger(__name__)
-from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
+from starforge.tools.search import DeepSeekSearchProvider, BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
 
 _query_locks: dict[int, threading.Lock] = {}
 _query_locks_guard = threading.Lock()
@@ -45,7 +45,10 @@ def search_web(query: str) -> str:
             return wrap_untrusted(cached, "search")
         try:
             providers = []
-            for builder, key in ((FirecrawlProvider, settings.firecrawl_api_key),
+            # DeepSeek 搜索一次就带回正文（实测 0.7s / 5 条），其余家只给标题摘要，
+            # 还要本地再抓一遍，所以把它放在最前。
+            for builder, key in ((DeepSeekSearchProvider, settings.deepseek_api_key),
+                                 (FirecrawlProvider, settings.firecrawl_api_key),
                                  (TavilyProvider, settings.tavily_api_key),
                                  (BochaProvider, settings.bocha_api_key)):
                 if key:
@@ -54,7 +57,13 @@ def search_web(query: str) -> str:
                     except Exception:
                         logger.warning("搜索提供商初始化失败：%s", builder.__name__)
             results = FallbackProvider(providers).search(query)
-            text = "\n".join(f"- {r.title}: {r.url}\n{r.content[:2500]}" for r in results)[:18000]
+            # 标注「已含正文」：搜索服务（DeepSeek）直接带回正文，模型若不知情会
+            # 再对每条结果调一次 fetch_web_page，白花 5~8 秒（实测 5 次抓取全白费）。
+            text = "\n".join(
+                f"- {r.title}: {r.url}\n（以下为正文节选，通常足够作答；"
+                f"仅当确实缺少关键细节时才用 fetch_web_page）\n{r.content[:2500]}"
+                for r in results
+            )[:18000]
             semantic_set(query, text, ttl=3600)
             return wrap_untrusted(text, "search")
         except Exception as exc:
@@ -113,7 +122,7 @@ def _mark_cloud_dead() -> None:
 
 @tool
 def fetch_web_page(url: str) -> str:
-    """打开给定网页 URL，提取正文全文。搜索摘要不够用时，用它获取原文细节。"""
+    """抓取单个网页正文。仅在用户直接给出网址时调用；搜索结果已自带正文，无需再抓。"""
     host = _host_key(url)
     local_error: Exception | None = None
     if not _local_is_dead(host):

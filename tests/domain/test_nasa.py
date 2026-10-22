@@ -1,5 +1,6 @@
 """NASA 请求与响应边界的离线测试。"""
 
+from datetime import date as Date
 import json
 
 import httpx
@@ -11,11 +12,19 @@ from starforge.tools import nasa_tools
 from starforge.tools.contract import is_failure
 
 
+@pytest.fixture(autouse=True)
+def no_live_apod_sources(monkeypatch):
+    """默认断开真实抓取：APOD 的后备源只有 RSS，联网会把单元测试变成外部依赖。"""
+    def unavailable(*args, **kwargs):
+        raise httpx.ConnectError("测试不访问真实 APOD 源")
+    monkeypatch.setattr(nasa, "fetch_html", unavailable)
+
+
 @pytest.fixture
 def mock_nasa(monkeypatch):
     calls = []
     reply = {"status": 200, "data": {
-        "title": "木星", "date": "2026-10-22", "explanation": "木星的观测影像。",
+        "title": "木星", "date": "2026-10-22", "explanation": "木星是太阳系最大的行星，表面的大红斑是一个持续数百年的反气旋风暴系统，风速远超地球上的任何风暴。",
         "media_type": "image", "url": "https://apod.nasa.gov/apod/image/jupiter.jpg",
     }}
 
@@ -33,22 +42,18 @@ def mock_nasa(monkeypatch):
         yield calls, reply
 
 
-def test_apod_image_includes_real_date_media_and_source(mock_nasa):
-    calls, _ = mock_nasa
-    text = nasa.apod("2026-10-22")
-    assert "标题：木星" in text
-    assert "日期：2026-10-22" in text
-    assert "图片：https://apod.nasa.gov/apod/image/jupiter.jpg" in text
-    assert "来源：https://apod.nasa.gov/apod/ap261022.html" in text
-    assert calls[0].url.params["date"] == "2026-10-22"
+# ── 数据校验：APOD 只从 RSS 取，字段与占位校验集中在这里 ───────────────────
+
+_GOOD = {
+    "title": "木星", "date": "2026-10-22", "explanation": "木星是太阳系最大的行星，表面的大红斑是一个持续数百年的反气旋风暴系统，风速远超地球上的任何风暴。",
+    "media_type": "image", "url": "https://apod.nasa.gov/apod/image/jupiter.jpg",
+}
 
 
-def test_apod_video_is_not_reported_as_an_image(mock_nasa):
-    _, reply = mock_nasa
-    reply["data"].update(media_type="video", url="https://www.youtube.com/embed/example")
-    text = nasa.apod("2026-10-22")
-    assert "视频：https://www.youtube.com/embed/example" in text
-    assert "图片：" not in text
+def _validated(**overrides):
+    data = dict(_GOOD)
+    data.update(overrides)
+    return nasa._apod_data(data, None)
 
 
 @pytest.mark.parametrize("field,value", [
@@ -57,52 +62,22 @@ def test_apod_video_is_not_reported_as_an_image(mock_nasa):
     ("media_type", "html"), ("url", "javascript:alert(1)"),
     ("url", "https://user:password@example.com/image.jpg"),
 ])
-def test_apod_rejects_invalid_fields(mock_nasa, field, value):
-    _, reply = mock_nasa
-    reply["data"][field] = value
+def test_apod_rejects_invalid_fields(field, value):
     with pytest.raises(ValueError, match="数据不完整或格式无效"):
-        nasa.apod("2026-10-22")
+        _validated(**{field: value})
 
 
-@pytest.mark.parametrize("data", [None, [], {}, {"error": {"message": "upstream error"}},
-                                 {"url": "https://www.nasa.gov/logo.png"}])
-def test_apod_rejects_error_objects_and_placeholder_only_responses(mock_nasa, data):
-    _, reply = mock_nasa
-    reply["data"] = data
-    with pytest.raises(ValueError, match="数据不完整或格式无效"):
-        nasa.apod("2026-10-22")
-
-
-def test_json_null_reaches_structure_validation(mock_nasa):
-    _, reply = mock_nasa
-    reply["data"] = None
-    assert nasa._get_json("/planetary/apod", {}) is None
-    with pytest.raises(ValueError, match="数据不完整或格式无效"):
-        nasa.apod("2026-10-22")
-
-
-def test_empty_response_is_a_json_parsing_failure(mock_nasa):
-    _, reply = mock_nasa
-    reply["body"] = ""
-    with pytest.raises(ValueError, match="未返回有效 JSON"):
-        nasa.apod("2026-10-22")
-
-
-@pytest.mark.parametrize("title", ["NASA Science", " nasa   SCIENCE ", "Science@NASA"])
-def test_generic_site_title_is_not_daily_astronomy_content(mock_nasa, title):
-    _, reply = mock_nasa
-    reply["data"]["title"] = title
+@pytest.mark.parametrize("title", ["NASA Science", " nasa   SCIENCE ", "Science@NASA",
+                                   "Suggested Searches"])
+def test_generic_site_title_is_not_astronomy_content(title):
+    """站点标题不是作品标题 —— RSS 条目同样可能带回这种值。"""
     with pytest.raises(ValueError, match="疑似站点模板或占位内容"):
-        nasa.apod("2026-10-22")
+        _validated(title=title)
 
 
-def test_page_boilerplate_is_not_an_apod_explanation(mock_nasa):
-    _, reply = mock_nasa
-    reply["data"]["explanation"] = (
-        "  Discover the cosmos!\nEach day a different image or photograph of our fascinating universe..."
-    )
+def test_page_boilerplate_is_not_an_explanation():
     with pytest.raises(ValueError, match="疑似站点模板或占位内容"):
-        nasa.apod("2026-10-22")
+        _validated(explanation="  Discover the cosmos!\nEach day a different image of our universe...")
 
 
 @pytest.mark.parametrize("url", [
@@ -110,103 +85,116 @@ def test_page_boilerplate_is_not_an_apod_explanation(mock_nasa):
     "https://science.nasa.gov/assets/nasa-logo.png?version=2",
     "https://nasa.gov/assets/%6easa-logo.svg",
 ])
-def test_known_site_logo_is_rejected_even_with_complete_fields(mock_nasa, url):
-    _, reply = mock_nasa
-    reply["data"]["url"] = url
+def test_known_site_logo_is_rejected_even_with_complete_fields(url):
     with pytest.raises(ValueError, match="疑似站点模板或占位内容"):
-        nasa.apod("2026-10-22")
+        _validated(url=url)
 
 
-def test_valid_image_without_hdurl_and_template_quote_still_passes(mock_nasa):
-    _, reply = mock_nasa
-    reply["data"]["explanation"] = 'The observatory invites visitors to "Discover the cosmos!" in this image.'
-    assert "hdurl" not in reply["data"] and "thumbnail_url" not in reply["data"]
-    assert "标题：木星" in nasa.apod("2026-10-22")
+def test_template_quote_inside_explanation_is_not_a_placeholder():
+    """模板语出现在句子中间不算占位，否则会误伤正常说明。"""
+    item = _validated(
+        explanation='The observatory invites visitors to "Discover the cosmos!" in this image.'
+    )
+    assert item.title == "木星"
 
 
-def test_generic_title_across_multiple_dates_is_never_cached(mock_nasa, monkeypatch):
-    _, reply = mock_nasa
+def test_apod_rejects_mismatched_response_date():
+    with pytest.raises(ValueError, match="日期与请求日期不一致"):
+        nasa._apod_data(dict(_GOOD), Date(2026, 10, 21))
+
+
+@pytest.mark.parametrize("date", ["20261022", "2026-02-30", "1995-06-15", "tomorrow"])
+def test_invalid_apod_query_is_rejected_before_network(date):
+    """参数错误在发起请求前就要拒绝，不去碰网络。"""
+    with pytest.raises(ValueError, match="APOD 日期须为"):
+        nasa.apod(date)
+
+
+def _feed(*items: str) -> str:
+    return '<rss version="2.0"><channel>' + "".join(items) + "</channel></rss>"
+
+
+def test_generic_title_across_multiple_dates_is_never_cached(monkeypatch):
+    """占位内容不写缓存，免得「NASA Science」这类结果在缓存里躺 6 小时。"""
     writes = []
     monkeypatch.setattr(nasa_tools, "cache_get", lambda _: None)
     monkeypatch.setattr(nasa_tools, "cache_set", lambda *a, **kw: writes.append(a))
-    reply["data"].update(title="NASA Science", explanation="同一段被错误复用的说明")
-    for date in ("2026-10-19", "2026-10-20", "2026-10-21", "2026-10-22"):
-        reply["data"]["date"] = date
-        result = nasa_tools.nasa_apod.invoke({"date": date})
-        assert is_failure(result)
-        assert "无法核实该日期" in result
+    monkeypatch.setattr(nasa, "fetch_html", lambda url, timeout=None: _feed(_feed_item(
+        "APOD: 2026 October 22 &#8211; NASA Science",
+        "https://science.nasa.gov/image-article/apod-2026-october-22-placeholder/",
+        "同一段被错误复用的说明",
+        "https://assets.science.nasa.gov/x.jpg?w=1280",
+    )))
+    result = nasa_tools.nasa_apod.invoke({"date": "2026-10-22"})
+    assert is_failure(result)
+    assert "无法核实该日期" in result
     assert writes == []
-    reply["data"]["title"] = "木星"
-    assert not is_failure(nasa_tools.nasa_apod.invoke({"date": "2026-10-22"}))
-    assert len(writes) == 1
 
 
-def test_pre_validation_cache_namespace_is_not_reused(mock_nasa, monkeypatch):
-    old = {"nasa:apod:v3:2026-10-22": "标题：NASA Science"}
+def test_pre_validation_cache_namespace_is_not_reused(monkeypatch):
+    """旧版本缓存里可能是未校验的内容，不能直接复用。"""
+    old = {"nasa:apod:v5:2026-10-22": "标题：NASA Science"}
     monkeypatch.setattr(nasa_tools, "cache_get", old.get)
     monkeypatch.setattr(nasa_tools, "cache_set", lambda *a, **kw: None)
+    monkeypatch.setattr(nasa, "fetch_html", lambda url, timeout=None: _feed(_feed_item(
+        "APOD: 2026 October 22 &#8211; 木星",
+        "https://science.nasa.gov/image-article/apod-2026-october-22-jupiter/",
+        "木星是太阳系最大的行星，表面的大红斑是一个持续数百年的反气旋风暴系统，风速远超地球上的任何风暴。",
+        "https://assets.science.nasa.gov/jupiter.jpg?w=1280",
+    )))
     result = nasa_tools.nasa_apod.invoke({"date": "2026-10-22"})
     assert "标题：木星" in result
     assert "NASA Science" not in result
 
 
-def test_apod_rejects_mismatched_response_date(mock_nasa):
-    _, reply = mock_nasa
-    reply["data"]["date"] = "2026-10-21"
-    with pytest.raises(ValueError, match="日期与请求日期不一致"):
-        nasa.apod("2026-10-22")
-
-
-@pytest.mark.parametrize("date", ["20261022", "2026-02-30", "1995-06-15", "tomorrow"])
-def test_invalid_apod_query_is_rejected_before_network(mock_nasa, date):
-    calls, _ = mock_nasa
-    with pytest.raises(ValueError, match="APOD 日期须为"):
-        nasa.apod(date)
-    assert calls == []
-
-
 @pytest.mark.parametrize("status", [401, 429, 500])
 def test_http_errors_do_not_expose_api_key(mock_nasa, status):
+    """NEO 仍走 API 接口，失败消息不能带出密钥。"""
     _, reply = mock_nasa
     reply["status"] = status
     with pytest.raises(RuntimeError, match=f"HTTP {status}") as caught:
-        nasa.apod("2026-10-22")
+        nasa.neo_browse(1)
     assert "private-nasa-test-key" not in str(caught.value)
     assert "api_key" not in str(caught.value)
-
-
-def test_non_json_response_is_not_a_valid_apod(mock_nasa):
-    _, reply = mock_nasa
-    reply["body"] = "<html>proxy error</html>"
-    with pytest.raises(ValueError, match="未返回有效 JSON"):
-        nasa.apod("2026-10-22")
 
 
 def test_transport_errors_are_sanitized(monkeypatch):
     class Client:
         def get(self, *args, **kwargs):
             raise httpx.ConnectError("failed https://api.nasa.gov/?api_key=private-key")
+
     monkeypatch.setattr(nasa, "_client", lambda: Client())
     with pytest.raises(RuntimeError, match="连接失败或超时") as caught:
-        nasa.apod("2026-10-22")
+        nasa.neo_browse(1)
     assert "private-key" not in str(caught.value)
 
 
-def test_bad_response_is_not_cached_and_next_attempt_can_succeed(mock_nasa, monkeypatch):
-    _, reply = mock_nasa
+def test_bad_response_is_not_cached_and_next_attempt_can_succeed(monkeypatch):
     writes = []
     reads = []
+    state = {"fail": True}
+    good = _feed(_feed_item(
+        "APOD: 2026 October 22 &#8211; 木星",
+        "https://science.nasa.gov/image-article/apod-2026-october-22-jupiter/",
+        "木星是太阳系最大的行星，表面的大红斑是一个持续数百年的反气旋风暴系统，风速远超地球上的任何风暴。",
+        "https://assets.science.nasa.gov/jupiter.jpg?w=1280",
+    ))
+
+    def fetch(url, timeout=None):
+        if state["fail"]:
+            raise httpx.ConnectError("temporary")
+        return good
+
+    monkeypatch.setattr(nasa, "fetch_html", fetch)
     monkeypatch.setattr(nasa_tools, "cache_get", lambda key: reads.append(key) or None)
     monkeypatch.setattr(nasa_tools, "cache_set", lambda *args, **kwargs: writes.append(args))
-    valid = reply["data"]
-    reply["data"] = {"error": "temporary"}
-    result = nasa_tools.nasa_apod.invoke({"date": "2026-10-22"})
-    assert is_failure(result)
+
+    assert is_failure(nasa_tools.nasa_apod.invoke({"date": "2026-10-22"}))
     assert writes == []
-    reply["data"] = valid
+    state["fail"] = False
     assert not is_failure(nasa_tools.nasa_apod.invoke({"date": "2026-10-22"}))
-    assert writes[0][0] == "nasa:apod:v4:2026-10-22"
-    assert reads == ["nasa:apod:v4:2026-10-22"] * 2
+    assert writes[0][0] == "nasa:apod:v6:2026-10-22"
+    assert reads == ["nasa:apod:v6:2026-10-22"] * 2
 
 
 def test_nasa_client_disables_environment_proxy_and_is_closed(monkeypatch):
@@ -311,3 +299,161 @@ def test_neo_uses_the_same_direct_client(mock_nasa):
     }]}
     assert "Test asteroid" in nasa.neo_browse(1)
     assert calls[0].url.path == "/neo/rest/v1/neo/browse"
+
+
+# ── RSS 后备：API 不可用时真正能拿到内容的路径 ─────────────────────────────
+
+_FEED_HEAD = '<rss version="2.0"><channel>'
+
+
+def _raising(exc):
+    def boom(*args, **kwargs):
+        raise exc
+    return boom
+
+
+def _feed_item(title, link, explanation, image="", trailer=""):
+    body = (
+        "<p>Science APOD Today's APOD Archive Submissions Index Search Calendar RSS</p>"
+        "<p>Discover the cosmos! Each day a different image or photograph is featured.</p>"
+        f"<p>Explanation: {explanation}</p>"
+        "<p>Yesterday's Image APOD Tomorrow's Image</p>"
+        + (f'<p><img src="{image}" /></p>' if image else "")
+        + trailer
+    )
+    return (
+        "<item>"
+        f"<title>{title}</title>"
+        f"<link>{link}</link>"
+        "<description><![CDATA[The post appeared first on NASA Science.]]></description>"
+        f"<content:encoded><![CDATA[{body}]]></content:encoded>"
+        "</item>"
+    )
+
+
+def test_apod_uses_rss_feed_when_api_is_unavailable(monkeypatch):
+    """API 500 时从 feed 拿到当天条目：标题、日期、说明、图片都要对。"""
+    feed = _FEED_HEAD + _feed_item(
+        "APOD: 2026 October 22 &#8211; The First Green Star, WD J1330+6435",
+        "https://science.nasa.gov/image-article/apod-2026-october-22-the-first-green-star/",
+        "Star light, star bright: is there a green star out tonight? All stars appear as points.",
+        "https://assets.science.nasa.gov/green_wd.jpg?w=1280&amp;h=1280",
+    ) + "</channel></rss>"
+    monkeypatch.setattr(nasa, "fetch_html", lambda url, timeout=None: feed)
+    monkeypatch.setattr(nasa, "_get_json", _raising(RuntimeError("NASA 接口返回 HTTP 500")))
+
+    text = nasa.apod("2026-10-22")
+    assert "标题：The First Green Star, WD J1330+6435" in text
+    assert "日期：2026-10-22" in text
+    assert "Star light, star bright" in text
+    assert "Explanation:" not in text, f"题注前缀没剥掉：{text!r}"
+    assert "appeared first on" not in text, f"把 WordPress 自动摘要当说明了：{text!r}"
+    assert "green_wd.jpg" in text
+    assert "RSS" in text
+
+
+def test_rss_description_is_not_mistaken_for_explanation(monkeypatch):
+    """description 只是「The post ... appeared first on」；说明必须取自正文段落。"""
+    feed = _FEED_HEAD + _feed_item(
+        "APOD: 2026 October 20 &#8211; An Anticrepuscular Rainbow Fan",
+        "https://science.nasa.gov/image-article/apod-2026-october-20-rainbow/",
+        "This is an unusual rainbow, appearing only in a sunlit fan.",
+        "https://assets.science.nasa.gov/rainbow.jpg?w=2048",
+    ) + "</channel></rss>"
+    monkeypatch.setattr(nasa, "fetch_html", lambda url, timeout=None: feed)
+    monkeypatch.setattr(nasa, "_get_json", _raising(RuntimeError("NASA 接口返回 HTTP 500")))
+
+    text = nasa.apod("2026-10-20")
+    assert "This is an unusual rainbow" in text
+    assert "Discover the cosmos!" not in text, f"取了页面模板而不是说明：{text!r}"
+
+
+def test_rss_video_item_is_reported_as_video(monkeypatch):
+    feed = _FEED_HEAD + _feed_item(
+        "APOD: 2026 October 18 &#8211; Sonified: Eagle Nebula Pillars",
+        "https://science.nasa.gov/image-article/apod-2026-october-18-sonified/",
+        "Have you ever experienced the Eagle Nebula with your ears?",
+        trailer='<p><iframe src="https://www.youtube.com/embed/DzrCEm1ZBRY"></iframe></p>',
+    ) + "</channel></rss>"
+    monkeypatch.setattr(nasa, "fetch_html", lambda url, timeout=None: feed)
+    monkeypatch.setattr(nasa, "_get_json", _raising(RuntimeError("NASA 接口返回 HTTP 500")))
+
+    text = nasa.apod("2026-10-18")
+    assert "视频：https://www.youtube.com/embed/DzrCEm1ZBRY" in text
+    assert "图片：" not in text
+
+
+def test_rss_tolerates_malformed_xml_declaration(monkeypatch):
+    """真实 feed 的 xmlns 声明缺空格，标准解析器会拒绝；这里必须照常取到条目。"""
+    broken = ('<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"'
+              ' xmlns:apod="https://science.nasa.gov/apod/"xmlns:media="http://search.yahoo.com/mrss/">'
+              "<channel>")
+    feed = broken + _feed_item(
+        "APOD: 2026 October 22 &#8211; The First Green Star",
+        "https://science.nasa.gov/image-article/apod-2026-october-22-the-first-green-star/",
+        "Star light, star bright: is there a green star out tonight?",
+        "https://assets.science.nasa.gov/green_wd.jpg?w=1280",
+    ) + "</channel></rss>"
+    import xml.etree.ElementTree as ET
+    with pytest.raises(ET.ParseError):
+        ET.fromstring(feed)                      # 先证明这份 feed 确实不合法
+
+    monkeypatch.setattr(nasa, "fetch_html", lambda url, timeout=None: feed)
+    monkeypatch.setattr(nasa, "_get_json", _raising(RuntimeError("NASA 接口返回 HTTP 500")))
+    assert "The First Green Star" in nasa.apod("2026-10-22")
+
+
+def test_rss_without_matching_date_is_not_reused(monkeypatch):
+    """feed 里没有请求的那天：宁可失败，也不能把别的日期当答案。"""
+    feed = _FEED_HEAD + _feed_item(
+        "APOD: 2026 October 22 &#8211; The First Green Star",
+        "https://science.nasa.gov/image-article/apod-2026-october-22-the-first-green-star/",
+        "Star light, star bright: is there a green star out tonight?",
+        "https://assets.science.nasa.gov/green_wd.jpg?w=1280",
+    ) + "</channel></rss>"
+    monkeypatch.setattr(nasa, "fetch_html", lambda url, timeout=None: feed)
+    monkeypatch.setattr(nasa, "_get_json", _raising(RuntimeError("NASA 接口返回 HTTP 500")))
+
+    with pytest.raises((ValueError, RuntimeError), match="未取得可核实的 APOD"):
+        nasa.apod("2026-10-19")
+
+
+# ── 启动预热：把 DNS 冷解析的等待挪出首个请求 ─────────────────────────────
+
+def test_warm_sources_resolves_both_apod_hosts(monkeypatch):
+    """预热要覆盖 RSS 与 API 两个域名，否则第一次仍可能卡在其中一个。"""
+    seen = []
+    monkeypatch.setattr(nasa, "public_target", lambda url, timeout=3.0: seen.append(url))
+    nasa.warm_sources()
+    assert any("science.nasa.gov" in u for u in seen)
+    assert any("api.nasa.gov" in u for u in seen)
+
+
+def test_warm_sources_never_raises_on_dns_failure(monkeypatch):
+    """预热是尽力而为：解析失败不能影响启动，真正请求时还有自己的兜底。"""
+    def boom(url, timeout=3.0):
+        raise OSError("dns 不可用")
+
+    monkeypatch.setattr(nasa, "public_target", boom)
+    nasa.warm_sources()      # 不抛即可
+
+
+# ── 缓存 TTL：跟着更新点走，而不是固定几分钟 ──────────────────────────────
+
+def test_latest_ttl_follows_next_release():
+    """当天内容可以缓存到次日更新前，白天不必每 5 分钟重抓一次。"""
+    from datetime import datetime, timezone
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
+    # 次日 04:00 UTC 还有 16 小时，受 6 小时上限约束
+    assert nasa_tools._latest_ttl("日期：2026-10-22", now=now) == 6 * 3600
+
+
+def test_latest_ttl_stays_short_when_today_not_published():
+    """手上是昨天那张图：说明当天还没发布，短缓存继续等。"""
+    from datetime import datetime, timezone
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
+    assert nasa_tools._latest_ttl("日期：2026-10-21", now=now) == 300
+
+
+def test_latest_ttl_falls_back_when_date_missing():
+    assert nasa_tools._latest_ttl("没有日期字段") == 300

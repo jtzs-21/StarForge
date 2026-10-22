@@ -155,3 +155,40 @@ def test_different_hosts_are_independent(monkeypatch):
     web_tools.fetch_web_page.invoke({"url": "https://bad.example"})
     web_tools.fetch_web_page.invoke({"url": "https://other.example"})
     assert rec.calls == 2, "另一个主机被误判成连不上"
+
+
+# ── DNS 预算与总预算：两个容易被混为一谈的边界 ─────────────────────────────
+
+def test_dns_lookup_has_its_own_budget(monkeypatch):
+    """DNS 解析预算独立于连接超时。
+
+    实测 `science.nasa.gov` 冷缓存首次解析要 7.5 秒；若沿用 3 秒的连接超时，
+    「解析慢」会被判成「DNS 超时」，APOD 的 RSS 后备直接不可用。
+    """
+    seen = {}
+
+    def fake_target(url, timeout=3.0):
+        seen["dns"] = timeout
+        raise httpx.ConnectTimeout("停在解析之后")
+
+    monkeypatch.setattr(fetch_mod, "public_target", fake_target)
+    monkeypatch.setattr(settings, "fetch_connect_timeout", 2.0)
+    monkeypatch.setattr(settings, "fetch_dns_timeout", 9.5)
+
+    with pytest.raises(httpx.ConnectTimeout):
+        fetch_mod.fetch_html("https://example.com/x", timeout=10.0)
+    assert seen["dns"] == pytest.approx(9.5)
+
+
+def test_exhausted_budget_fails_before_touching_dns(monkeypatch):
+    """预算用尽要报「超过总时间预算」，不能报「DNS 解析超时」。
+
+    旧写法先按 `max(0.01, 剩余)` 去解析 DNS，必然超时，于是每条失败日志都指向
+    DNS，把排查方向带偏了一次。
+    """
+    def never(*args, **kwargs):
+        raise AssertionError("预算已耗尽，不该再解析 DNS")
+
+    monkeypatch.setattr(fetch_mod, "public_target", never)
+    with pytest.raises(httpx.ReadTimeout, match="超过总时间预算"):
+        fetch_mod.fetch_html("https://example.com/x", timeout=0)

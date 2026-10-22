@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     cors_origins: str = "*"
     fetch_timeout: float = 10.0
     fetch_connect_timeout: float = 3.0
+    # DNS 与连接分开：冷缓存下 science.nasa.gov 首次解析实测 7.5 秒，用 3 秒会把
+    # 「解析慢」误判成「主机不可达」。域名不存在会立刻返回 NXDOMAIN，不会拖慢失败路径。
+    fetch_dns_timeout: float = 10.0
     fetch_cloud_timeout_ms: int = 30000
 
     llm_timeout_read: float = 180.0

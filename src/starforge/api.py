@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,14 +18,38 @@ WEB_DIST = Path(__file__).parent.parent.parent / "web" / "dist"
 logger = logging.getLogger("starforge")
 
 
+_warm_task: asyncio.Task | None = None
+
+
+def _warm_apod() -> None:
+    """预热 APOD：DNS、TLS 握手与内容缓存一次备好，首个提问直接命中。
+
+    实测这笔冷启动成本很集中：`science.nasa.gov` 首次 DNS 7.5 秒、冷 TLS 握手 1.6 秒，
+    而热连接只要 0.07 秒。放在启动后台跑，用户第一次问就不再替我们等这些。
+    只读公开数据，失败静默 —— 真正请求时仍有完整兜底与明确报错。
+    """
+    from starforge.sources.nasa import warm_sources
+    from starforge.tools.nasa_tools import nasa_apod
+
+    warm_sources()
+    try:
+        nasa_apod.invoke({})          # 顺带把结果写进缓存，命中率换成响应速度
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动自检：核心密钥缺失直接报错（uvicorn 启动失败并给出指引），可选能力缺失打印 warning。"""
+    global _warm_task
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
     from starforge.sources.memory import COLLECTION
     from starforge.orchestration.multiagent import prepare_runtime
     prepare_runtime()
+    # 持有引用：事件循环不会回收正在跑的任务，但裸 create_task 的结果没人引用，
+    # 静态检查与 CPython 文档都要求显式保存，避免被当成可丢弃对象。
+    _warm_task = asyncio.create_task(asyncio.to_thread(_warm_apod))
     logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
     try:
         yield
@@ -37,6 +62,8 @@ async def lifespan(app: FastAPI):
             try:
                 await close_runtime()
             finally:
+                if _warm_task is not None and not _warm_task.done():
+                    _warm_task.cancel()
                 ask.reset_runtime()
                 close_client()
 

@@ -20,6 +20,17 @@ MAX_REDIRECTS = 5
 _dns_pool = BoundedExecutor(2, name="fetch-dns")
 
 
+class FetchedHTML(str):
+    """保留重定向后的实际 URL，同时兼容现有字符串处理。"""
+
+    source_url: str
+
+    def __new__(cls, text: str, source_url: str):
+        value = super().__new__(cls, text)
+        value.source_url = source_url
+        return value
+
+
 class DNSBusy(httpx.ConnectTimeout):
     """DNS 容量不足，不代表目标主机不可达。"""
 
@@ -62,15 +73,19 @@ def extract_text_from_html(html: str) -> str:
     return text.strip()[:MAX_TEXT_CHARS]
 
 
-def fetch_text(url: str, timeout: float | None = None) -> str:
-    """逐跳验证并固定连接地址，读取有界正文。"""
+def fetch_html(url: str, timeout: float | None = None) -> str:
+    """逐跳验证并固定连接地址，读取有界 HTML。"""
     budget = timeout if timeout is not None else settings.fetch_timeout
     deadline = time.monotonic() + budget
     with httpx.Client(trust_env=False, follow_redirects=False,
                       limits=httpx.Limits(max_keepalive_connections=0)) as client:
         for _ in range(MAX_REDIRECTS + 1):
-            pinned, host = public_target(url, timeout=min(settings.fetch_connect_timeout,
-                                                          max(0.01, deadline - time.monotonic())))
+            # 先看预算再看地址：预算耗尽时 public_target 会拿到 0.01s 去解析 DNS，
+            # 于是失败被报成「DNS 解析超时」，掩盖了「总时间用完」这个真实原因。
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise httpx.ReadTimeout("网页抓取超过总时间预算")
+            pinned, host = public_target(url, timeout=min(settings.fetch_dns_timeout, left))
             left = deadline - time.monotonic()
             if left <= 0:
                 raise httpx.ReadTimeout("网页抓取超过总时间预算")
@@ -94,8 +109,13 @@ def fetch_text(url: str, timeout: float | None = None) -> str:
                     body.extend(chunk)
                     if len(body) > MAX_PAGE_BYTES:
                         raise ValueError("网页体积过大")
-                return extract_text_from_html(body.decode(resp.encoding or "utf-8", errors="replace"))
+                return FetchedHTML(body.decode(resp.encoding or "utf-8", errors="replace"), url)
     raise ValueError("网页重定向次数过多")
+
+
+def fetch_text(url: str, timeout: float | None = None) -> str:
+    """使用同一安全下载边界抓取网页并提取有界正文。"""
+    return extract_text_from_html(fetch_html(url, timeout))
 
 
 _QUOTA_MARKERS = ("payment required", "insufficient credits", "out of credits")

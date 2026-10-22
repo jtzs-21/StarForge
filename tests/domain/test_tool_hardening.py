@@ -109,12 +109,13 @@ def test_shadowed_satellite_is_not_recommended(monkeypatch):
     assert "没有天黑后且卫星受阳光照射的过境" in A.plan_observation("国际空间站", "北京")
 
 
-def test_apod_default_key_contains_resolved_business_date(monkeypatch):
+def test_apod_default_uses_latest_without_forcing_business_date(monkeypatch):
     from starforge.tools import nasa_tools as N
     keys, dates = [], []
     monkeypatch.setattr(N, "cache_get", lambda key: keys.append(key) or None)
     monkeypatch.setattr(N, "cache_set", lambda *a, **kw: None)
     monkeypatch.setattr(N, "apod", lambda date: dates.append(date) or "APOD")
-    N.nasa_apod.invoke({})
-    assert len(dates[0]) == 10
-    assert keys[0].endswith(dates[0])
+    result = N.nasa_apod.invoke({})
+    assert dates == [""]
+    assert keys == ["nasa:apod:v6:latest"]
+    assert "最新可用" in result

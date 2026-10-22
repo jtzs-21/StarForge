@@ -28,7 +28,7 @@ def get_client() -> MilvusClient:
         return _client
     with _client_lock:
         if _client is None:
-            _client = MilvusClient(uri=settings.milvus_uri, token="")
+            _client = MilvusClient(uri=settings.milvus_uri, token="", timeout=3.0)
     return _client
 
 
@@ -92,6 +92,6 @@ def count(client: MilvusClient, name: str = COLLECTION_DEFAULT) -> int:
     """集合内可见条数。用 query 计数而非 row_count：后者含逻辑删除残留。"""
     if not client.has_collection(name):
         return 0
-    rows = client.query(collection_name=name, filter="", output_fields=["id"],
-                        limit=16384, consistency_level="Strong")
-    return len(rows)
+    rows = client.query(collection_name=name, filter="", output_fields=["count(*)"],
+                        consistency_level="Strong")
+    return int(rows[0]["count(*)"]) if rows else 0

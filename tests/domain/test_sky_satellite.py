@@ -23,6 +23,19 @@ def clear_tle():
     sat_mod._tle_cache.clear()
 
 
+def test_shadow_interrupts_an_otherwise_continuous_pass():
+    passes = sat_mod._collect_passes(
+        list(range(5)), [40] * 5, [180] * 5, [400] * 5,
+        [True, True, False, True, True], 10,
+    )
+    assert [(p["start"], p["end"]) for p in passes] == [(0, 1), (3, 4)]
+
+
+def test_no_sunlit_samples_means_no_visible_pass():
+    assert sat_mod._collect_passes([0, 1], [60, 70], [180, 180], [400, 400],
+                                   [False, False], 10) == []
+
+
 def test_chinese_and_english_names_map_to_norad_number():
     """「国际空间站」「ISS」必须是同一颗；不是卫星的返回 None。"""
     assert catnr_of("国际空间站") == 25544
@@ -86,7 +99,10 @@ def test_plan_satellite_reports_pass_window(monkeypatch):
         "start": start, "end": start + 6 / 1440, "peak_time": start + 3 / 1440,
         "peak_alt": 62.0, "peak_az": 220.0, "peak_km": 412.0,
     }]
-    monkeypatch.setattr(sat_mod, "build", lambda catnr: object())
+    class Satellite:
+        def at(self, _):
+            return type("Position", (), {"is_sunlit": lambda self, eph: True})()
+    monkeypatch.setattr(sat_mod, "build", lambda catnr: Satellite())
     monkeypatch.setattr(sat_mod, "scan", lambda *a, **k: fake)
     monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 8 * 3600))
     monkeypatch.setattr(A, "_sun_altitude", lambda observer, t: -20.0)
@@ -105,10 +121,13 @@ def test_plan_satellite_without_dark_pass(monkeypatch):
         "start": start, "end": start + 6 / 1440, "peak_time": start + 3 / 1440,
         "peak_alt": 62.0, "peak_az": 220.0, "peak_km": 412.0,
     }]
-    monkeypatch.setattr(sat_mod, "build", lambda catnr: object())
+    class Satellite:
+        def at(self, _):
+            return type("Position", (), {"is_sunlit": lambda self, eph: True})()
+    monkeypatch.setattr(sat_mod, "build", lambda catnr: Satellite())
     monkeypatch.setattr(sat_mod, "scan", lambda *a, **k: fake)
     monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 8 * 3600))
     monkeypatch.setattr(A, "_sun_altitude", lambda observer, t: 12.0)
 
     out = plan_observation("国际空间站", "北京")
-    assert "没有天黑后的过境" in out, out
+    assert "没有天黑后且卫星受阳光照射的过境" in out, out

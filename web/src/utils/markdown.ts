@@ -25,27 +25,31 @@ interface Stash { k: 'c' | 'a'; v: string }
  */
 export function mdInline(raw: string): string {
   let x = escapeHtml(raw)
+  let marker = ''
+  while (x.includes(marker)) marker += ''
+  const slot = (i: number) => marker + i + ''
   const stash: Stash[] = []
   x = x.replace(/`([^`]+)`/g, (_, c: string) => {
-    stash.push({ k: 'c', v: c }); return '⟪' + (stash.length - 1) + '⟫'
+    stash.push({ k: 'c', v: c }); return slot(stash.length - 1)
   })
   x = x.replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (m, t: string, u: string) => {
     if (!/^https?:\/\//i.test(u)) return m          // 只放行 http(s)，挡掉 javascript: 等
     stash.push({ k: 'a', v: `<a href="${u}" target="_blank" rel="noopener">${t || u}</a>` })
-    return '⟪' + (stash.length - 1) + '⟫'
+    return slot(stash.length - 1)
   })
   x = x.replace(/(^|[^\w])(https?:\/\/[^\s()<>，。；：！？、」】』＞]+)/g, (_m, pre: string, u: string) => {
     const clean = u.replace(/[.,;:!?]+$/, '')
     stash.push({ k: 'a', v: `<a href="${clean}" target="_blank" rel="noopener">${clean}</a>` })
-    return pre + '⟪' + (stash.length - 1) + '⟫'
+    return pre + slot(stash.length - 1)
   })
   x = x.replace(/\*\*([^*]+?)\*\*/g, '<strong>$1</strong>')
   x = x.replace(/__([^_]+?)__/g, '<strong>$1</strong>')
   x = x.replace(/(^|[^*\w])\*([^*\n]+?)\*(?!\w)/g, '$1<em>$2</em>')
   x = x.replace(/(^|[^_\w])_([^_\n]+?)_(?!\w)/g, '$1<em>$2</em>')
   x = x.replace(/~~([^~]+?)~~/g, '<del>$1</del>')
-  return x.replace(/⟪(\d+)⟫/g, (_m, i: string) => {
+  return x.replace(new RegExp(marker + '(\\d+)', 'g'), (_m, i: string) => {
     const it = stash[+i]
+    if (!it) return _m
     return it.k === 'a' ? it.v : '<code>' + it.v + '</code>'
   })
 }
@@ -61,13 +65,14 @@ export function renderMarkdown(raw: unknown): string {
     if (!t) { i++; continue }
 
     // 围栏代码块
-    const fence = t.match(/^([`~]{3,})\s*([\w+-]*)\s*$/)
+    const fence = t.match(/^(`{3,}|~{3,})(.*)$/)
     if (fence) {
-      const lang = fence[2]
+      const lang = fence[2].trim().split(/\s+/)[0] || ''
+      const close = new RegExp('^' + fence[1][0] + '{' + fence[1].length + ',}\\s*$')
       const body: string[] = []
       i++
-      while (i < n && !/^[`~]{3,}\s*$/.test(lines[i].trim())) { body.push(lines[i]); i++ }
-      i++
+      while (i < n && !close.test(lines[i].trim())) { body.push(lines[i]); i++ }
+      if (i < n) i++
       const tag = lang ? `<span class="codelang">${escapeHtml(lang)}</span>\n` : ''
       out.push(`<pre><code>${tag}${escapeHtml(body.join('\n'))}</code></pre>`)
       continue
@@ -143,7 +148,8 @@ export function renderMarkdown(raw: unknown): string {
         || /^[-*+]\s+/.test(tt) || /^\d+[.)]\s+/.test(tt) || /^(-{3,}|\*{3,}|_{3,})$/.test(tt)) break
       para.push(lines[i]); i++
     }
-    if (para.length) out.push('<p>' + para.map(mdInline).join(' ') + '</p>')
+    if (!para.length) para.push(lines[i++])
+    out.push('<p>' + para.map(mdInline).join(' ') + '</p>')
   }
   return out.join('\n')
 }

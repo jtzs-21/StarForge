@@ -1,6 +1,7 @@
 """把用户写的天体名解析成可计算目标：目录精确查表 → 去后缀 → 前缀 → 模糊。"""
 
 import time
+import threading
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 
@@ -14,6 +15,8 @@ _ALIAS_PREFIX = "sky:alias:"
 _ALIAS_TTL = 30 * 24 * 3600
 _MISS_TTL = 300.0
 _misses: dict[str, float] = {}
+_miss_lock = threading.Lock()
+_MAX_MISSES = 512
 
 _HINT = (
     "支持中文星名（天狼星）、星官名（参宿五）、深空天体（M42、仙女座星系）和太阳系天体（木星、月亮）；"
@@ -34,11 +37,11 @@ class Target:
     canonical: str
     label: str
     detail: str
-    ra: float | None = None
-    dec: float | None = None
+    ra: float | None = None   # 赤经
+    dec: float | None = None  # 赤纬
     pmra: float | None = None
     pmdec: float | None = None
-    vmag: float | None = None
+    vmag: float | None = None  # 视星等
     hip: int | None = None
     source: str = "catalog"
     body_type: str | None = None
@@ -164,13 +167,14 @@ def _remember_alias(key: str, target: Target) -> None:
 
 def _recently_missed(key: str) -> bool:
     """负缓存：查无此项的写法短时间内不再打网络。"""
-    stamp = _misses.get(key)
-    if stamp is None:
-        return False
-    if time.monotonic() - stamp > _MISS_TTL:
-        _misses.pop(key, None)
-        return False
-    return True
+    with _miss_lock:
+        stamp = _misses.get(key)
+        if stamp is None:
+            return False
+        if time.monotonic() - stamp > _MISS_TTL:
+            _misses.pop(key, None)
+            return False
+        return True
 
 
 def _from_online(query: str, key: str) -> Target | None:
@@ -182,7 +186,13 @@ def _from_online(query: str, key: str) -> Target | None:
     except sky_online.LookupUnavailable:
         return None
     if hit is None:
-        _misses[key] = time.monotonic()
+        with _miss_lock:
+            now = time.monotonic()
+            for expired in [k for k, stamp in _misses.items() if now - stamp > _MISS_TTL]:
+                del _misses[expired]
+            if len(_misses) >= _MAX_MISSES and key not in _misses:
+                del _misses[min(_misses, key=_misses.get)]
+            _misses[key] = now
         return None
 
     otype = hit.get("otype") or ""

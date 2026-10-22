@@ -1,6 +1,8 @@
 """内置天体目录：把 stars/dso/solar 读进内存并建立「名字 → 天体」索引。"""
 
 import json
+import threading
+from bisect import bisect_left
 from pathlib import Path
 
 from starforge.sources.sky_names import normalize
@@ -84,11 +86,13 @@ class SkyCatalog:
         if not key:
             return []
         matched: list[dict] = []
-        for candidate in self.keys:
-            if candidate.startswith(key):
-                matched.extend(self._index[candidate])
-                if len(matched) > limit:
-                    break
+        for index in range(bisect_left(self.keys, key), len(self.keys)):
+            candidate = self.keys[index]
+            if not candidate.startswith(key):
+                break
+            matched.extend(self._index[candidate])
+            if len(matched) >= limit:
+                break
         return _dedupe(matched)
 
 
@@ -97,7 +101,8 @@ def _dedupe(entries: list[dict]) -> list[dict]:
     seen: dict[tuple, dict] = {}
     for entry in entries:
         seen.setdefault((entry["kind"], label_of(entry)), entry)
-    return sorted(seen.values(), key=lambda e: (e.get("vmag") is None, e.get("vmag") or 99))
+    return sorted(seen.values(), key=lambda e: (e.get("vmag") is None,
+                                               e["vmag"] if e.get("vmag") is not None else 99))
 
 
 def label_of(entry: dict) -> str:
@@ -112,11 +117,14 @@ def label_of(entry: dict) -> str:
 
 
 _catalog: SkyCatalog | None = None
+_catalog_lock = threading.Lock()
 
 
 def get_catalog() -> SkyCatalog:
     """进程内单例，首次调用时加载。"""
     global _catalog
     if _catalog is None:
-        _catalog = SkyCatalog()
+        with _catalog_lock:
+            if _catalog is None:
+                _catalog = SkyCatalog()
     return _catalog

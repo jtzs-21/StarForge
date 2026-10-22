@@ -1,20 +1,22 @@
 """工具返回契约：失败的统一哨兵 + 外部内容的不可信标记。"""
 
 import uuid
+from html import escape
+from starforge.core.redact import redact
 
 FAILURE_PREFIX = "【工具失败】"
 
 
 def tool_failure(kind: str, exc: Exception | str, hint: str = "") -> str:
     """工具失败时的统一返回。"""
-    detail = str(exc).strip() or "未知错误"
+    detail = redact(exc).strip()[:500] or "未知错误"
     text = f"{FAILURE_PREFIX}{kind}失败：{detail}"
     return f"{text}。{hint}" if hint else text
 
 
 def is_failure(content: str) -> bool:
     """工具结果是否为失败。只认本模块的哨兵——所有工具都走 tool_failure。"""
-    return (content or "").lstrip().startswith(FAILURE_PREFIX)
+    return (content or "").lstrip().startswith((FAILURE_PREFIX, "[安全拦截]"))
 
 
 
@@ -24,9 +26,9 @@ _UNTRUSTED_TAG = "untrusted_data"
 def wrap_untrusted(text: str, source: str, url: str = "") -> str:
     """把外部抓取内容包进 `<untrusted_data>` 标签后返回（**出口**处调用）。"""
     ident = uuid.uuid4().hex[:8]
-    head = f'<{_UNTRUSTED_TAG} source="{source}"'
+    head = f'<{_UNTRUSTED_TAG} source="{escape(source, quote=True)}"'
     if url:
-        head += f' url="{url}"'
+        head += f' url="{escape(url, quote=True)}"'
     head += f' id="{ident}">'
     return f'{head}{text}</{_UNTRUSTED_TAG} id="{ident}">'
 

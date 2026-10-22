@@ -34,11 +34,11 @@ class Target:
     canonical: str
     label: str
     detail: str
-    ra: float | None = None
-    dec: float | None = None
+    ra: float | None = None   # 赤经
+    dec: float | None = None  # 赤纬
     pmra: float | None = None
     pmdec: float | None = None
-    vmag: float | None = None
+    vmag: float | None = None  # 视星等
     hip: int | None = None
     source: str = "catalog"
     body_type: str | None = None

@@ -35,10 +35,14 @@ class Settings(BaseSettings):
 
     llm_timeout_read: float = 180.0
     llm_timeout_connect: float = 10.0
+    llm_max_output_tokens: int = 8192
 
     answer_deadline_seconds: float = 300.0
 
     max_concurrent_asks: int = 8
+    memory_lookup_seconds: float = 2.0
+    background_queue_size: int = 16
+    online_review: bool = False
 
     checkpoint_ttl_minutes: int = 30 * 24 * 60
     checkpoint_keep_last: int = 2

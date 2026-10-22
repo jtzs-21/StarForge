@@ -178,10 +178,11 @@ def _plan_satellite(tgt: Target, location: str | tuple, hours_ahead: int) -> str
     observer = _earth + wgs84.latlon(lat, lon)
     passes = scan(satellite, lat, lon, _ts.from_datetime(now_dt), hours_ahead, _SAT_MIN_ALT, 30.0)
     _, tz_offset = _sun_times(lat, lon, tz)
-    dark = [p for p in passes if _is_dark(observer, p["peak_time"])]
+    dark = [p for p in passes if _is_dark(observer, p["peak_time"])
+            and bool(satellite.at(p["peak_time"]).is_sunlit(_eph))]
 
     if not dark:
-        return head + f"未来 {hours_ahead} 小时内没有天黑后的过境（高度角需 ≥ {_SAT_MIN_ALT:.0f}°）。\n"
+        return head + f"未来 {hours_ahead} 小时内没有天黑后且卫星受阳光照射的过境（高度角需 ≥ {_SAT_MIN_ALT:.0f}°）。\n"
 
     best = max(dark, key=lambda p: p["peak_alt"])
     start = best["start"].utc_datetime() + timedelta(seconds=tz_offset)
@@ -198,7 +199,7 @@ def _plan_satellite(tgt: Target, location: str | tuple, hours_ahead: int) -> str
         f"过境时间：{start:%m-%d %H:%M} → {end:%H:%M}（当地时间，约 {minutes} 分钟）\n"
         f"最高点：{peak:%H:%M}，高度角 {best['peak_alt']:.0f}°，朝{_az_text(best['peak_az'])}（方位角 {best['peak_az']:.0f}°）\n"
         f"距离：约 {best['peak_km']:.0f} km\n"
-        f"提示：过境是快速移动的亮点，肉眼可见，不需要望远镜。\n"
+        f"提示：以上是潜在可见窗口；实际能否肉眼看到还取决于卫星亮度、天气和光污染。\n"
         + (f"其余过境：{others}\n" if others else "")
     )
 

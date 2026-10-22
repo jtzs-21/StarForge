@@ -18,7 +18,7 @@ def memory_save(content: str, topic: str = "auto") -> str:
     else:
         logger.info("[memory] 未沉淀条目（主题「%s」）—— mem0 判定无可沉淀内容，"
                     "或写入失败（见上方 warning）", topic)
-    return f"已存入「{topic}」"
+    return f"已存入「{topic}」{written} 条" if written else f"「{topic}」无新增或更新内容"
 
 
 @tool

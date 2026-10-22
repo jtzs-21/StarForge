@@ -1,10 +1,14 @@
 import asyncio
+import contextvars
 import logging
 import operator
 import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from functools import partial
 from typing import Annotated
 
 from starforge.config import settings
@@ -12,6 +16,8 @@ from starforge.config import settings
 logger = logging.getLogger(__name__)
 
 _MEMORY_PERSIST = True
+_memory_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="memory-read")
+_memory_write_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="memory-write")
 
 
 def set_memory_persistence(enabled: bool) -> None:
@@ -60,6 +66,7 @@ from starforge.sources.memory import (
     save_profile,
     save_topic_sources,
     search_research,
+    memory_generation,
 )
 from starforge.core.textutil import extract_json
 from starforge.tools.calendar_tools import get_date_info
@@ -84,6 +91,7 @@ class AgentState(BaseModel):
     old_memory: str = ""
     old_topic: str = ""
     memory_high: bool = False
+    memory_revision: int = 0
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
     subtasks: list[dict] = Field(default_factory=list)
     subtask_answers: list[str] = Field(default_factory=list)
@@ -110,7 +118,8 @@ class TeamState(LibraryAgentState):
 
 
 def begin_turn_node(state: AgentState) -> dict:
-    """每轮开始时集中重置"按轮"的通道。"""
+    """每轮开始时集中重置按轮通道。"""
+    revision = -1
     return {
         "next": "",
         "answer": "",
@@ -124,6 +133,7 @@ def begin_turn_node(state: AgentState) -> dict:
         "declared_parts": 0,
         "route_hint": {},
         "safety_verdict": "",
+        "memory_revision": revision,
     }
 
 
@@ -317,11 +327,18 @@ class _TeamContext(AgentMiddleware):
 
     def _rewrite(self, request):
         state = request.state or {}
-        memory = _memory_variant(state)
+        memory = (_memory_variant(state)
+                  and self._prefix_fn in (_prefix_researcher, _prefix_teacher, _prefix_celebrity))
         messages = [SystemMessage(content=UNTRUSTED_NOTE), *self._prefix_fn(state, memory)]
         if self._own_messages:
             messages.extend(_own_messages(list(request.messages)))
-        return request.override(messages=messages, tools=[] if memory else request.tools)
+        if memory:
+            tools = [t for t in request.tools if
+                     (t.get("name") if isinstance(t, dict) else getattr(t, "name", ""))
+                     not in ("search_web", "fetch_web_page")]
+        else:
+            tools = request.tools
+        return request.override(messages=messages, tools=tools)
 
     def wrap_model_call(self, request, handler):
         return handler(self._rewrite(request))
@@ -411,11 +428,13 @@ SAFETY_GATE_SYSTEM = (
 
 
 async def _gate_verdict(state: AgentState) -> dict:
-    """安全门判定本体：prompt → LLM → 解析；unsafe 时顺带生成拒绝语。"""
-    prompt = SAFETY_GATE_SYSTEM + f"\n\n用户请求：{state.request}{_history_text(state)}"
+    """前置安全判定，仅返回 verdict 和拒绝路由。"""
     t0 = time.monotonic()
-    data = extract_json((await _build_llm(thinking=False).ainvoke(prompt)).content)
-    if not isinstance(data, dict):
+    data = extract_json((await _build_llm(thinking=False).ainvoke([
+        SystemMessage(content=SAFETY_GATE_SYSTEM),
+        HumanMessage(content=f"用户请求：{state.request}{_history_text(state)}"),
+    ])).content)
+    if not isinstance(data, dict) or not isinstance(data.get("unsafe"), bool):
         logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）"
                        "—— 但 verdict 记 unknown：JEV 直答只认明确 safe")
         logger.info("%s safety_gate %.2fs（判定不可解析）",
@@ -429,14 +448,15 @@ async def _gate_verdict(state: AgentState) -> dict:
     logger.info("[safety] 前置门判定整句不安全：%s", reason[:80])
     logger.info("%s safety_gate %.2fs（unsafe，拒绝语另计）",
                 timing_prefix(*state_ids(state)), time.monotonic() - t0)
-    return {**(await refuse_node(state)), "next": "refuse", "safety_verdict": "unsafe"}
+    return {"next": "refuse", "safety_verdict": "unsafe"}
 
 
 async def _jev_probe(state: AgentState) -> dict:
     """并行窗口第三路：JEV 分诊 → `route_hint`。**永不抛**（整体 try 兜底）。"""
     t0 = time.monotonic()
     try:
-        hint = await jev_router.classify(state.request, criteria=_jev_criteria())
+        hint = await jev_router.classify(
+            state.request + _history_text(state), criteria=_jev_criteria())
         if hint is None:
             logger.info("%s jev_route %.2fs（不可用 → 回落总指挥）",
                         timing_prefix(*state_ids(state)), time.monotonic() - t0)
@@ -458,32 +478,30 @@ async def _jev_probe(state: AgentState) -> dict:
 
 
 async def safety_gate_node(state: AgentState) -> dict:
-    """前置安全门 **+ 记忆加载 + JEV 分诊**（三路并行）：首字前的固定开销是三者的 max。"""
-    t0 = time.monotonic()
-    mem_task = asyncio.ensure_future(asyncio.to_thread(load_memory_node, state))
-    gate_task = asyncio.ensure_future(_gate_verdict(state))
-    jev_task = asyncio.ensure_future(_jev_probe(state))
+    """并行执行安全判定、限时可降级记忆检索与路由。"""
+    async def memory_part():
+        try:
+            loop = asyncio.get_running_loop()
+            return await asyncio.wait_for(
+                loop.run_in_executor(_memory_pool, load_memory_node, state),
+                timeout=settings.memory_lookup_seconds,
+            )
+        except Exception as exc:
+            logger.warning("记忆不可用，本轮降级：%s", type(exc).__name__)
+            return {"memory_text": "", "old_memory": "", "old_topic": "",
+                    "memory_hits": 0, "memory_high": False}
+
+    tasks = [asyncio.create_task(memory_part()),
+             asyncio.create_task(_gate_verdict(state)),
+             asyncio.create_task(_jev_probe(state))]
     try:
-        done, pending = await asyncio.wait(
-            {mem_task, gate_task, jev_task}, return_when=asyncio.FIRST_EXCEPTION,
-        )
-    except BaseException:
-        for t in (mem_task, gate_task, jev_task):
-            t.cancel()
-        raise
-    for t in pending:
-        t.cancel()
-    for t in (mem_task, gate_task):
-        if t in done and not t.cancelled() and t.exception() is not None:
-            raise t.exception()
-    try:
-        jev_part = (jev_task.result()
-                    if jev_task in done and not jev_task.cancelled() else {})
-    except Exception:
-        jev_part = {}
-    logger.info("%s 安全门×记忆×JEV 并行墙钟 %.2fs",
-                timing_prefix(*state_ids(state)), time.monotonic() - t0)
-    return {**mem_task.result(), **gate_task.result(), **jev_part}
+        parts = await asyncio.gather(*tasks)
+        return {k: v for part in parts for k, v in part.items()}
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def route_after_safety_gate(state: AgentState) -> str:
@@ -510,18 +528,13 @@ async def refuse_node(state: AgentState) -> dict:
     logger.info("%s refuse %.2fs%s", timing_prefix(*state_ids(state)),
                 time.monotonic() - t0,
                 "（异常兜底）" if not out and text == REFUSE_FALLBACK else "")
-    return {"answer": text, "conversation": [f"助手：{text}"], **out}
+    return {"answer": text, "conversation": [f"用户：{state.request}", f"助手：{text}"], **out}
 
 
 
 def _today_text() -> str:
-    """今天的历法信息（农历/节气/值日星宿），取不到返回空串。"""
-    try:
-        text = get_date_info.invoke({})
-    except Exception as exc:
-        logger.warning("[almanac] 提示词取当日历法信息失败，本轮不含日期：%s", exc)
-        return ""
-    return "" if is_failure(text) else text
+    """返回服务端当前日期，不在提示词组装时联网。"""
+    return f"今天是 {date.today():%Y年%m月%d日}（服务端日期；农历等请按需调用历法工具）。"
 
 
 _TODAY_NOTE = "\n\n今天的真实历法信息（据此回答与判断，不要凭记忆编造）：\n"
@@ -588,8 +601,6 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
 
 async def memory_postprocess_node(state: AgentState) -> dict:
     """记忆后处理：LLM 判断是新增、更新还是跳过。"""
-    if _use_memory_agent(state):
-        return {"save_type": "skip", "profiles": []}
     llm = _build_llm(thinking=False)
     old_text = state.old_memory
 
@@ -748,13 +759,15 @@ def load_memory_node(state: AgentState) -> dict:
     """统一加载长期记忆：三级缓存 + 联网。"""
     t0 = time.monotonic()
     request = state.request
-    cached = qa_get(state.user_id, request)
+    revision = memory_generation()
+    context_query = f"v{revision}:{request}{_history_text(state)[-2000:]}"
+    cached = qa_get(state.user_id, context_query)
     if cached:
         memory_text = cached.get("memory_text", "")
         old_memory = cached.get("old_memory", "")
         old_topic = cached.get("old_topic", "")
         memory_hits = 1
-        high_score = 0.8
+        high_score = float(cached.get("score") or 0.0)
     else:
         _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
         memories = search_research(request, include_old=_asks_old, min_score=0.75, user_id=state.user_id)
@@ -778,9 +791,12 @@ def load_memory_node(state: AgentState) -> dict:
         )
     if not cached and memory_hits:
         topics = list({m["entity"].get("topic", "") for m in memories if m["entity"].get("topic")})
-        qa_set(state.user_id, request, memory_text, old_memory, old_topic, topics)
-    _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
-    memory_high = high_score >= 0.7 and not _time_sensitive
+        qa_set(state.user_id, context_query, memory_text, old_memory, old_topic, topics,
+               score=high_score)
+    _time_sensitive = any(w in request for w in (
+        "最新", "今年", "最近", "现在", "现状", "当前", "进展", "今天", "今晚",
+        "明天", "明晚", "后天", "本周", "实时", "几点", "能看到", str(date.today().year)))
+    memory_high = high_score >= 0.92 and not _time_sensitive
 
     logger.info("%s load_memory %.2fs（L1 %s，L2 命中 %d 条）",
                 timing_prefix(*state_ids(state)), time.monotonic() - t0,
@@ -791,6 +807,7 @@ def load_memory_node(state: AgentState) -> dict:
         "old_topic": old_topic,
         "memory_hits": memory_hits,
         "memory_high": memory_high,
+        "memory_revision": revision,
     }
 
 
@@ -930,7 +947,8 @@ class _PlanStop(AgentMiddleware):
 
     @staticmethod
     def _decision(state):
-        return {"jump_to": "end"} if state.get("plan") else None
+        records = _read_transcript(state.get("messages") or [])
+        return {"jump_to": "end"} if state.get("plan") or records else None
 
 
 _TEAM_EXPERTS = {
@@ -1096,14 +1114,44 @@ class JevFastPath(AgentMiddleware):
         }])
 
 
+class _NormalizeDispatch(AgentMiddleware):
+    """将同一次响应的多专家交接规范成先声明计划再并行执行。"""
+
+    def after_model(self, state, runtime):
+        messages = state.get("messages") or []
+        if not messages:
+            return None
+        message = messages[-1]
+        calls = getattr(message, "tool_calls", None) or []
+        transfers = [c for c in calls if c.get("name") in _TOOL_TO_WORKER]
+        plans = [c for c in calls if c.get("name") == "declare_parts"]
+        refusal = [c for c in transfers if c["name"] == "transfer_to_safety_guard"]
+        if refusal:
+            selected = refusal[:1]
+        elif plans:
+            selected = plans[:1]
+        elif len(transfers) > 1:
+            parts = [{"worker": _TOOL_TO_WORKER[c["name"]],
+                      "task": (c.get("args") or {}).get("task", "")}
+                     for c in transfers[:MAX_SUBTASKS]]
+            selected = [{"name": "declare_parts", "args": {"parts": parts},
+                         "id": uuid.uuid4().hex, "type": "tool_call"}]
+        else:
+            return None
+        return {"messages": [message.model_copy(update={"tool_calls": selected, "content": ""})]}
+
+    async def aafter_model(self, state, runtime):
+        return self.after_model(state, runtime)
+
+
 def _build_team_graph():
-    """构建总指挥 —— 一个**已编译**的 `create_agent` 图。"""
+    """构建总指挥，单专家完成后不再调用模型收尾。"""
     return create_agent(
         model=_build_llm(thinking=False),
         tools=[declare_parts] + [_worker_tool(n, _TEAM_EXPERTS[n]) for n in _TEAM_WORKERS],
         system_prompt=_SUPERVISOR_PROMPT,
         state_schema=TeamState,
-        middleware=[_SupervisorContext(), JevFastPath(), _PlanStop(),
+        middleware=[_SupervisorContext(), JevFastPath(), _PlanStop(), _NormalizeDispatch(),
                     make_model_log("supervisor")],
         name="supervisor",
     )
@@ -1282,39 +1330,87 @@ async def _synthesize(state: AgentState, parts: list[str]) -> str:
 
 
 def route_after_compose(state: AgentState) -> str:
-    """答案组装完之后的去向：过不过评审、沉不沉淀。"""
+    """仅显式启用在线评审时等待评审，其余回答直接安排后台处理。"""
     if state.next == "refuse":
         return END
-    if _current_route(state) in ("research", "teach", "person"):
-        return "memory_postprocess" if _use_memory_agent(state) else "reviewer"
-    return "memory_postprocess"
+    if (settings.online_review and not _use_memory_agent(state)
+            and _current_route(state) in ("research", "teach", "person")):
+        return "reviewer"
+    return "postprocess"
+
+
+_postprocess_tasks: set[asyncio.Task] = set()
+_postprocess_gate = asyncio.Semaphore(1)
+
+
+async def _postprocess(state: AgentState) -> None:
+    """在有界后台队列中提取画像并沉淀有来源的知识。"""
+    try:
+        async with _postprocess_gate:
+            if not _MEMORY_PERSIST:
+                return
+            async with asyncio.timeout(settings.answer_deadline_seconds):
+                changes = await memory_postprocess_node(state)
+                state = state.model_copy(update=changes)
+                await asyncio.to_thread(profile_updater_node, state)
+                if state.save_type in ("new", "update") and harvest_sources(state.answer):
+                    from starforge.sources.memory import save_research
+                    topic = state.old_topic if state.save_type == "update" else state.topic
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(_memory_write_pool, partial(
+                        save_research, topic or derive_topic(state.answer, state.request),
+                        state.answer, sources=harvest_sources(state.answer), user_id=state.user_id,
+                        expected_generation=state.memory_revision,
+                    ))
+    except Exception:
+        logger.exception("后台记忆处理失败（不影响已完成回答）")
+
+
+async def postprocess_node(state: AgentState) -> dict:
+    """安排有界后台任务，队列满时跳过而不拖延回答。"""
+    if not _MEMORY_PERSIST:
+        return {}
+    if len(_postprocess_tasks) >= settings.background_queue_size:
+        logger.warning("后台记忆队列已满，本轮跳过")
+        return {}
+    task = asyncio.create_task(_postprocess(state.model_copy(deep=True)), context=contextvars.Context())
+    _postprocess_tasks.add(task)
+    task.add_done_callback(_postprocess_tasks.discard)
+    return {}
+
+
+async def close_background_tasks() -> None:
+    """关闭时取消未完成的后台协程。"""
+    tasks = list(_postprocess_tasks)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 
 _async_checkpointer = None
 
 
+_checkpoint_lock = asyncio.Lock()
+
+
 async def _get_async_checkpointer():
-    """进程级单例：异步 AsyncRedisSaver（带 TTL）。失败回退 InMemorySaver。"""
+    """初始化完成后才发布 checkpointer，失败时回退内存。"""
     global _async_checkpointer
     if _async_checkpointer is None:
-        try:
-            _async_checkpointer = AsyncRedisSaver(
-                redis_url=settings.redis_url,
-                ttl={
-                    "default_ttl": settings.checkpoint_ttl_minutes,
-                    "refresh_on_read": True,
-                },
-            )
-            await _async_checkpointer.setup()
-            logger.info(
-                "会话 checkpoint 已持久化(异步, Redis): %s（TTL %d 天）",
-                settings.redis_url,
-                settings.checkpoint_ttl_minutes // (24 * 60),
-            )
-        except Exception as exc:
-            logger.warning("Redis checkpoint 不可用，回退内存 InMemorySaver: %s", exc)
-            _async_checkpointer = InMemorySaver()
+        async with _checkpoint_lock:
+            if _async_checkpointer is None:
+                try:
+                    cp = AsyncRedisSaver(
+                        redis_url=settings.redis_url,
+                        ttl={"default_ttl": settings.checkpoint_ttl_minutes, "refresh_on_read": True},
+                    )
+                    await cp.setup()
+                    _async_checkpointer = cp
+                    logger.info("会话 checkpoint 已启用 Redis 持久化")
+                except Exception as exc:
+                    logger.warning("Redis checkpoint 不可用，回退内存: %s", exc)
+                    _async_checkpointer = InMemorySaver()
     return _async_checkpointer
 
 
@@ -1385,10 +1481,7 @@ def _build_graph() -> StateGraph:
     graph.add_node("team", team_node)
     graph.add_node("compose", compose_node)
     graph.add_node("reviewer", reviewer_node)
-    graph.add_node("memory_postprocess", memory_postprocess_node)
-    graph.add_node("profile_updater", profile_updater_node)
-    graph.add_node("memory_creator", memory_creator_node)
-    graph.add_node("memory_updater", memory_updater_node)
+    graph.add_node("postprocess", postprocess_node)
     graph.add_edge(START, "begin_turn")
     graph.add_edge("begin_turn", "summarize")
     graph.add_edge("summarize", "safety_gate")
@@ -1402,17 +1495,10 @@ def _build_graph() -> StateGraph:
     graph.add_conditional_edges(
         "compose",
         route_after_compose,
-        {END: END, "reviewer": "reviewer", "memory_postprocess": "memory_postprocess"},
+        {END: END, "reviewer": "reviewer", "postprocess": "postprocess"},
     )
-    graph.add_edge("reviewer", "memory_postprocess")
-    graph.add_edge("memory_postprocess", "profile_updater")
-    graph.add_conditional_edges(
-        "profile_updater",
-        route_after_memory_postprocess,
-        {"new": "memory_creator", "update": "memory_updater", END: END},
-    )
-    graph.add_edge("memory_creator", END)
-    graph.add_edge("memory_updater", END)
+    graph.add_edge("reviewer", "postprocess")
+    graph.add_edge("postprocess", END)
     return graph
 
 
@@ -1464,7 +1550,7 @@ def _tool_summary(name: str, content: str, ok: bool) -> str:
     return "完成"
 
 
-async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
+async def stream_answer(request: str, thread_id: str = "web-1", graph=None, history=None):
     """流式输出各专家的最终回答（async generator，供 SSE 端点用）。"""
 
     t0 = time.monotonic()
@@ -1505,9 +1591,14 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         return _t_tool_span.pop(key, 0)
     yield {"status": "正在分析你的问题…"}
     request_id = uuid.uuid4().hex
+    turn_input = {"request": request, "user_id": user_id,
+                  "request_id": request_id, "thread_id": thread_id}
+    if history is not None:
+        turn_input.update(summary="", conversation=Overwrite([
+            f"{'用户' if m.role == 'user' else '助手'}：{m.content}" for m in history
+        ]))
     async for event in graph.astream(
-        {"request": request, "user_id": user_id,
-         "request_id": request_id, "thread_id": thread_id},
+        turn_input,
         config=config,
         stream_mode=["messages", "custom"],
         subgraphs=True,
@@ -1524,7 +1615,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 elif kind == "tool_result":
                     content = (payload or {}).get("content") or ""
                     ok = not is_failure(content)
-                    _k = str(path[0]) if path else ""
+                    _k = repr(tuple(path))
                     _t_start = _t_tool.get(_k)
                     if _t_start is not None:
                         _ms = int((time.monotonic() - _t_start) * 1000)
@@ -1541,7 +1632,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             msg = inner[0]
             meta = inner[1] if len(inner) > 1 else {}
 
-            _key = str(path[0]) if path else ""
+            _key = repr(tuple(path))
             _um = getattr(msg, "usage_metadata", None)
             if _um and _um.get("input_tokens") and not (
                 "memory_creator" in _key or "memory_updater" in _key
@@ -1610,16 +1701,17 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     _mark_ttft()
                     yield {"delta": c}
         except Exception:
-            continue
+            logger.exception("无法处理流式事件")
+            raise
     for _k in list(_t_tool_span):
         _span = _take_tool_span(_k)
         if _span:
             yield {"tool_time": _span}
     try:
         _final = (await graph.aget_state(config)).values or {}
-    except Exception as exc:
-        logger.warning("读取评审结果失败（评语将不展示）: %s", exc)
-        _final = {}
+    except Exception:
+        logger.exception("无法读取最终回答状态")
+        raise
 
     # 有些答案不是在 worker 的消息流里产生的（总指挥直接回答、多部分合成、空回答兜底）。
     # 这些路径没有 delta 可转发，必须在收尾时把最终答案补发一次，否则前端只会显示空白。
@@ -1632,6 +1724,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:
         yield {"delta": _tail}
+    final_answer = format_review(str(_final.get("answer") or ""),
+                                 _final.get("review_comment", ""), bool(_final.get("review_pass")))
+    yield {"done": True, "answer": final_answer, "request_id": request_id}
 
     logger.info("[stream][request=%s][thread=%s] 本轮结束：服务端首字 %s / 整轮 %.2fs",
                 request_id, safe_thread(thread_id),

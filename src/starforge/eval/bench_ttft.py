@@ -94,9 +94,11 @@ def ask(base: str, question: str, thread_id: str, timeout: float = 120.0):
         return (t0 and None), time.monotonic() - t0, "error"
     wall = time.monotonic() - t0
     has_delta, has_error = sse_flags(lines)
+    if has_error:
+        return ttft, wall, "error"
     if has_delta:
         return ttft, wall, "ok"
-    return None, wall, "error" if has_error else "no_delta"
+    return None, wall, "no_delta"
 
 
 _LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")

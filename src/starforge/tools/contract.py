@@ -14,7 +14,7 @@ def tool_failure(kind: str, exc: Exception | str, hint: str = "") -> str:
 
 def is_failure(content: str) -> bool:
     """工具结果是否为失败。只认本模块的哨兵——所有工具都走 tool_failure。"""
-    return (content or "").lstrip().startswith(FAILURE_PREFIX)
+    return (content or "").lstrip().startswith((FAILURE_PREFIX, "[安全拦截]"))
 
 
 

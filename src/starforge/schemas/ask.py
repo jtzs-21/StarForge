@@ -1,9 +1,17 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
+class HistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=50000)
+
+
 class AskRequest(BaseModel):
-    request: str = Field(..., description="用户问题")
-    thread_id: str = Field("web", description="会话 id（同 id 挂接历史上下文，换 id 开新会话）")
+    request: str = Field(..., min_length=1, max_length=20000, description="用户问题")
+    thread_id: str = Field("web", min_length=1, max_length=128, description="会话 id")
+    history: list[HistoryMessage] | None = Field(None, max_length=50)
 
 
 class AskResponse(BaseModel):

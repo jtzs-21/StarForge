@@ -77,12 +77,8 @@ def test_switch_is_reversible(fake_redis):
     assert C.qa_get("u1", "问题") is not None, "L1 没恢复"
 
 
-def test_cache_scans_pass_an_explicit_count(fake_redis):
-    """两处缓存查询的 `scan_iter` **必须显式带 count**。"""
-    fake_redis.store["semantic:x"] = '{"emb": [1.0, 0.0], "result": "命中内容"}'
+def test_cache_hot_path_does_not_scan(fake_redis):
+    """查询缓存只做精确读取，不扫描其他条目。"""
     C.semantic_get("你好")
-    assert fake_redis.last_count is not None, "semantic_get 的 scan 没带 count"
-
-    fake_redis.last_count = None
     C.qa_get("u1", "你好")
-    assert fake_redis.last_count is not None, "qa_get 的 scan 没带 count"
+    assert fake_redis.last_count is None

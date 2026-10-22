@@ -93,7 +93,10 @@ class FallbackProvider(SearchProvider):
         errors = []
         for p in self._providers:
             try:
-                return p.search(query, max_results=max_results)
+                result = p.search(query, max_results=max_results)
+                if result:
+                    return result
+                errors.append(f"{type(p).__name__}: 无结果")
             except Exception as exc:
                 errors.append(f"{type(p).__name__}: {exc}")
         raise RuntimeError("所有搜索 provider 均失败；" + "；".join(errors))

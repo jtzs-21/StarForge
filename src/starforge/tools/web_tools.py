@@ -11,7 +11,8 @@ from langchain_core.tools import tool
 from starforge.core.cache import semantic_get, semantic_set
 from starforge.config import settings
 from starforge.tools.contract import tool_failure, wrap_untrusted
-from starforge.tools.fetch import fetch_text, fetch_via_cloud, is_quota_error
+from starforge.tools.fetch import UnsafeURL, fetch_text, fetch_via_cloud, is_quota_error
+from functools import lru_cache
 
 logger = logging.getLogger(__name__)
 from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
@@ -29,6 +30,12 @@ def _query_lock(query: str) -> threading.Lock:
         return _query_locks.setdefault(query, threading.Lock())
 
 
+@lru_cache(maxsize=8)
+def _provider(builder, key: str):
+    """复用配置相同的搜索提供商。"""
+    return builder(key)
+
+
 @tool
 def search_web(query: str) -> str:
     """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。"""
@@ -36,14 +43,18 @@ def search_web(query: str) -> str:
         cached = semantic_get(query)
         if cached is not None:
             return wrap_untrusted(cached, "search")
-        provider = FallbackProvider([
-            FirecrawlProvider(settings.firecrawl_api_key),
-            TavilyProvider(settings.tavily_api_key),
-            BochaProvider(settings.bocha_api_key),
-        ])
         try:
-            results = provider.search(query)
-            text = "\n".join(f"- {r.title}: {r.url}\n{r.content}" for r in results)
+            providers = []
+            for builder, key in ((FirecrawlProvider, settings.firecrawl_api_key),
+                                 (TavilyProvider, settings.tavily_api_key),
+                                 (BochaProvider, settings.bocha_api_key)):
+                if key:
+                    try:
+                        providers.append(_provider(builder, key))
+                    except Exception:
+                        logger.warning("搜索提供商初始化失败：%s", builder.__name__)
+            results = FallbackProvider(providers).search(query)
+            text = "\n".join(f"- {r.title}: {r.url}\n{r.content[:2500]}" for r in results)[:18000]
             semantic_set(query, text, ttl=3600)
             return wrap_untrusted(text, "search")
         except Exception as exc:
@@ -106,6 +117,8 @@ def fetch_web_page(url: str) -> str:
     if not _local_is_dead(host):
         try:
             return wrap_untrusted(fetch_text(url), "page", url=url)
+        except UnsafeURL as exc:
+            return tool_failure("抓取安全检查", exc)
         except Exception as exc:
             local_error = exc
             if isinstance(exc, httpx.TransportError):

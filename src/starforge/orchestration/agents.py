@@ -1,6 +1,7 @@
 """专家 Agent 定义：create_agent 创建 + agent 构建函数。"""
 
 import httpx
+from functools import lru_cache
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain_deepseek import ChatDeepSeek
@@ -16,20 +17,30 @@ from starforge.tools.observe_tools import observe_sky, suggest_tonight
 from starforge.tools.web_tools import fetch_web_page, search_web
 
 
+@lru_cache(maxsize=1)
+def _model_clients():
+    """复用同步与异步模型连接池。"""
+    return httpx.Client(trust_env=False), httpx.AsyncClient(trust_env=False)
+
+
 def _build_llm(thinking: bool = True) -> ChatDeepSeek:
     """构建 LLM。`thinking=False` 关掉思考模式。"""
     extra = {} if thinking else {"extra_body": {"thinking": {"type": "disabled"}}}
     return ChatDeepSeek(
         model=settings.deepseek_model,
         api_key=settings.deepseek_api_key,
+        base_url=settings.deepseek_base_url,
+        max_retries=1,
         temperature=0.3,
+        max_tokens=settings.llm_max_output_tokens,
         timeout=httpx.Timeout(
             connect=settings.llm_timeout_connect,
             read=settings.llm_timeout_read,
             write=settings.llm_timeout_read,
             pool=settings.llm_timeout_connect,
         ),
-        http_client=httpx.Client(trust_env=False),
+        http_client=_model_clients()[0],
+        http_async_client=_model_clients()[1],
         **extra,
     )
 

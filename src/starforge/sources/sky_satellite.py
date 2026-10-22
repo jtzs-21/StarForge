@@ -4,6 +4,7 @@ import logging
 import time
 
 import httpx
+import numpy as np
 from skyfield.api import EarthSatellite, load, wgs84
 
 logger = logging.getLogger("starforge")
@@ -82,12 +83,11 @@ def scan(satellite: EarthSatellite, lat: float, lon: float, start, hours_ahead: 
     passes: list[dict] = []
     current: list[tuple] = []
 
-    for index in range(count + 1):
-        moment = start + (index * step_seconds) / 86400.0
-        alt, az, distance = difference.at(moment).altaz()
-        altitude = alt.degrees
+    moments = start + np.arange(count + 1) * step_seconds / 86400.0
+    alt, az, distance = difference.at(moments).altaz()
+    for index, altitude in enumerate(alt.degrees):
         if altitude >= min_alt:
-            current.append((moment, altitude, az.degrees, distance.km))
+            current.append((moments[index], float(altitude), float(az.degrees[index]), float(distance.km[index])))
         elif current:
             passes.append(_summarize(current))
             current = []

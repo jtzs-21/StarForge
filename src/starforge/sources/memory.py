@@ -30,6 +30,23 @@ USER_ID = settings.user_id
 
 _mem: Memory | None = None
 _mem_lock = threading.Lock()
+_mutation_lock = threading.RLock()
+
+
+def memory_generation() -> int:
+    """读取持久化记忆版本，旧版本缓存与后台写入不得跨版本复用。"""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(DB_PATH)) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS memory_revision (scope TEXT PRIMARY KEY, version INTEGER NOT NULL)")
+        row = conn.execute("SELECT version FROM memory_revision WHERE scope = ?", (COLLECTION,)).fetchone()
+        return int(row[0]) if row else 0
+
+
+def _advance_generation() -> None:
+    version = memory_generation() + 1
+    with sqlite3.connect(str(DB_PATH)) as conn:
+        conn.execute("REPLACE INTO memory_revision VALUES (?, ?)", (COLLECTION, version))
+
 
 
 _ensured: set[str] = set()
@@ -83,6 +100,10 @@ def _get_memory() -> Memory:
                     },
                 },
             })
+            if hasattr(getattr(_mem, "llm", None), "client"):
+                _mem.llm.client = _mem.llm.client.with_options(
+                    timeout=min(settings.llm_timeout_read, 30.0), max_retries=0,
+                )
             _mem.embedding_model.embed = lambda text, *_a, **_k: _embed(text)
             _mem.embedding_model.embed_batch = lambda texts, *_a, **_k: [_embed(t) for t in texts]
     return _mem
@@ -119,9 +140,19 @@ _EXTRACT_INSTRUCTIONS = f"""请遵守以下规则（与上面的抽取要求冲�
 
 
 def save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
-                  infer: bool = True, user_id: str = USER_ID) -> int:
-    """存研究结论（L2 场景块），返回实际写入条数。"""
-    texts = content if isinstance(content, list) else split_text(content)
+                  infer: bool = True, user_id: str = USER_ID,
+                  expected_generation: int | None = None) -> int:
+    """串行写入知识，删除后拒绝来自旧版本的后台任务。"""
+    with _mutation_lock:
+        if expected_generation is not None and expected_generation != memory_generation():
+            return 0
+        return _save_research(topic, content, sources, infer, user_id)
+
+
+def _save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
+                   infer: bool = True, user_id: str = USER_ID) -> int:
+    """存研究结论，返回实际新增和更新条数。"""
+    texts = content if isinstance(content, list) else split_text(content, chunk_size=3000, chunk_overlap=0)
     mem = _get_memory()
     written = 0
     for raw in texts:
@@ -149,14 +180,8 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
                     infer=infer,
                     prompt=_EXTRACT_INSTRUCTIONS,
                 )
-                if not (result or {}).get("results"):
-                    result = mem.add(
-                        text,
-                        user_id=user_id,
-                        metadata={"topic": topic},
-                        infer=False,
-                    )
-                written += len((result or {}).get("results") or [])
+                written += sum(1 for item in (result or {}).get("results", [])
+                               if item.get("event") in ("ADD", "UPDATE"))
                 break
             except Exception as exc:
                 if attempt == 2:
@@ -165,12 +190,7 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
                 logger.warning("记忆写入第%d次失败，2秒后重试: %s", attempt + 1, exc)
                 time.sleep(2)
 
-    try:
-        mem.vector_store.client.flush(COLLECTION)
-    except Exception as exc:
-        logger.warning("记忆 flush 失败（数据已写入，不影响正确性）: %s", exc)
-
-    if sources:
+    if sources and written:
         try:
             save_topic_sources(topic, sources)
         except Exception as exc:
@@ -214,28 +234,20 @@ def search_research(
     user_id: str = USER_ID,
 ) -> list[dict]:
     """按语义相似度返回相关记忆。"""
-    key = f"mem:{user_id}:{query}:{limit}:{include_old}:{min_score}"
+    key = f"mem:{memory_generation()}:{user_id}:{query}:{limit}:{include_old}:{min_score}"
     cached = cache_get(key)
     if cached is not None:
         return cached
 
-    mem = _get_memory()
-    for attempt in range(3):
-        try:
-            hits = mem.search(
-                query,
-                top_k=max(limit * 3, 10),
-                filters={"user_id": user_id},
-                explain=True,
-            )
-            results = hits.get("results", []) if isinstance(hits, dict) else (hits or [])
-            break
-        except Exception as exc:
-            if attempt == 2:
-                logger.warning("记忆检索失败（重试3次仍失败），降级为无记忆: %s", exc)
-                return []
-            logger.warning("记忆检索第%d次失败，2秒后重试: %s", attempt + 1, exc)
-            time.sleep(2)
+    try:
+        mem = _get_memory()
+        hits = mem.search(
+            query, top_k=max(limit * 3, 10), filters={"user_id": user_id}, explain=True,
+        )
+        results = hits.get("results", []) if isinstance(hits, dict) else (hits or [])
+    except Exception as exc:
+        logger.warning("记忆检索不可用，降级为无记忆: %s", exc)
+        return []
 
     out = []
     for h in results:
@@ -281,12 +293,15 @@ def _topic_filter(topic: str) -> str:
 
 
 def delete_research(topic: str) -> int:
-    """删除指定主题的记忆与它的来源，返回删除条数。"""
-    delete_topic_sources(topic)
-    client = store.get_client()
-    if not client.has_collection(COLLECTION):
-        return 0
-    return store.delete_by_expr(client, COLLECTION, _topic_filter(topic))
+    """串行删除主题，推进版本并失效所有相关检索缓存。"""
+    with _mutation_lock:
+        client = store.get_client()
+        deleted = (store.delete_by_expr(client, COLLECTION, _topic_filter(topic))
+                   if client.has_collection(COLLECTION) else 0)
+        _advance_generation()
+        delete_topic_sources(topic)
+        invalidate_qa_for_topic(topic)
+        return deleted
 
 
 

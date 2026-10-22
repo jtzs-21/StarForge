@@ -1,58 +1,114 @@
+"""受地址、跳转、体积与时间预算约束的网页抓取。"""
+
+import ipaddress
 import logging
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 
 import httpx
 import trafilatura
 
 from starforge.config import settings
+from starforge.middleware.safety import _check_url
 
 logger = logging.getLogger(__name__)
+MAX_PAGE_BYTES = 2_000_000
+MAX_TEXT_CHARS = 24000
+MAX_REDIRECTS = 5
+_dns_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fetch-dns")
+
+
+class UnsafeURL(ValueError):
+    """URL 或其解析目标不允许访问。"""
+
+
+def public_target(url: str, timeout: float = 3.0) -> tuple[httpx.URL, str]:
+    """校验所有解析地址并返回固定连接 IP 与原 Host。"""
+    reason = _check_url(url)
+    if reason:
+        raise UnsafeURL(reason)
+    parsed = httpx.URL(url)
+    if parsed.username or parsed.password:
+        raise UnsafeURL("URL 不允许包含用户凭据")
+    lookup = _dns_pool.submit(socket.getaddrinfo, parsed.host,
+                              parsed.port or (443 if parsed.scheme == 'https' else 80),
+                              type=socket.SOCK_STREAM)
+    try:
+        addresses = lookup.result(timeout=max(0.01, timeout))
+    except FutureTimeout:
+        lookup.cancel()
+        raise httpx.ConnectTimeout("DNS 解析超时") from None
+    ips = [item[4][0] for item in addresses]
+    if not ips or any(not ipaddress.ip_address(ip).is_global for ip in ips):
+        raise UnsafeURL("URL 解析到非公开地址")
+    host = parsed.netloc.decode('ascii')
+    return parsed.copy_with(host=ips[0]), host
 
 
 def extract_text_from_html(html: str) -> str:
+    """从 HTML 中提取有界正文。"""
     text = trafilatura.extract(html)
     if not text:
         raise ValueError("无法从 HTML 中提取正文")
-    return text.strip()
+    return text.strip()[:MAX_TEXT_CHARS]
 
 
 def fetch_text(url: str, timeout: float | None = None) -> str:
-    """抓取网页正文；timeout 默认 settings.fetch_timeout，连接阶段另受 fetch_connect_timeout 限时。"""
-    read = timeout if timeout is not None else settings.fetch_timeout
-    connect = min(settings.fetch_connect_timeout, read)
-    resp = httpx.get(
-        url,
-        timeout=httpx.Timeout(connect=connect, read=read, write=read, pool=connect),
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        },
-        follow_redirects=True,
-    )
-    resp.raise_for_status()
-    return extract_text_from_html(resp.text)
+    """逐跳验证并固定连接地址，读取有界正文。"""
+    budget = timeout if timeout is not None else settings.fetch_timeout
+    deadline = time.monotonic() + budget
+    with httpx.Client(trust_env=False, follow_redirects=False,
+                      limits=httpx.Limits(max_keepalive_connections=0)) as client:
+        for _ in range(MAX_REDIRECTS + 1):
+            pinned, host = public_target(url, timeout=min(settings.fetch_connect_timeout,
+                                                          max(0.01, deadline - time.monotonic())))
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise httpx.ReadTimeout("网页抓取超过总时间预算")
+            limits = httpx.Timeout(left, connect=min(settings.fetch_connect_timeout, left))
+            with client.stream("GET", pinned, timeout=limits,
+                               headers={"Host": host, "User-Agent": "StarForge/1.0", "Accept-Encoding": "identity"},
+                               extensions={"sni_hostname": httpx.URL(url).host}) as resp:
+                if resp.is_redirect:
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise ValueError("重定向缺少目标地址")
+                    url = str(httpx.URL(url).join(location))
+                    continue
+                resp.raise_for_status()
+                if int(resp.headers.get("content-length", "0")) > MAX_PAGE_BYTES:
+                    raise ValueError("网页体积过大")
+                body = bytearray()
+                for chunk in resp.iter_bytes():
+                    if time.monotonic() > deadline:
+                        raise httpx.ReadTimeout("网页抓取超过总时间预算")
+                    body.extend(chunk)
+                    if len(body) > MAX_PAGE_BYTES:
+                        raise ValueError("网页体积过大")
+                return extract_text_from_html(body.decode(resp.encoding or "utf-8", errors="replace"))
+    raise ValueError("网页重定向次数过多")
 
 
 _QUOTA_MARKERS = ("payment required", "insufficient credits", "out of credits")
 
 
 def is_quota_error(exc: Exception | str) -> bool:
-    """这个服务端抓取失败是"没额度"（而不是"这个 URL 抓不到"）吗。"""
+    """判断云抓取错误是否为额度不足。"""
     return any(m in str(exc).lower() for m in _QUOTA_MARKERS)
 
 
 def fetch_via_cloud(url: str) -> str:
-    """用 Firecrawl 的**服务端**抓取拿正文（本地抓不动时的兜底）。"""
+    """校验初始目标后交给云服务抓取，返回有界正文。"""
     from firecrawl import Firecrawl
-
+    public_target(url)
     if not settings.firecrawl_api_key:
         raise RuntimeError("未配置 firecrawl_api_key，无法走服务端抓取")
     doc = Firecrawl(api_key=settings.firecrawl_api_key).scrape(
-        url,
-        formats=["markdown"],
-        only_main_content=True,
+        url, formats=["markdown"], only_main_content=True,
         timeout=settings.fetch_cloud_timeout_ms,
     )
     text = (getattr(doc, "markdown", None) or "").strip()
     if not text:
         raise ValueError("服务端抓取返回空正文")
-    return text
+    return text[:MAX_TEXT_CHARS]

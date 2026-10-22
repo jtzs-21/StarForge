@@ -24,7 +24,11 @@ async def lifespan(app: FastAPI):
         logger.warning("[config] %s", warning)
     from starforge.sources.memory import COLLECTION
     logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
-    yield
+    try:
+        yield
+    finally:
+        from starforge.orchestration.multiagent import close_background_tasks
+        await close_background_tasks()
 
 
 app = FastAPI(title="StarForge API", lifespan=lifespan)
@@ -93,5 +97,5 @@ def index():
             "<p>请在 <code>web/</code> 目录执行：<code>npm install && npm run build</code></p>",
             status_code=503,
         )
-    html = page.read_text(encoding="utf-8").replace("__API_TOKEN__", settings.api_token)
+    html = page.read_text(encoding="utf-8").replace("__API_TOKEN__", "")
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})

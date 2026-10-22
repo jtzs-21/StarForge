@@ -58,12 +58,12 @@ def test_gate_verdict_still_feeds_the_route(monkeypatch):
     ) == "team"
 
 
-def test_memory_failure_fails_fast_without_waiting_for_the_llm(monkeypatch):
-    """记忆立即失败 → 节点**尽快**抛错，不陪 LLM 判定等满几秒。"""
+def test_memory_failure_degrades_without_canceling_safety(monkeypatch):
+    """记忆失败不取消安全检查，安全判定仍然有效。"""
 
     class SlowLLM:
         async def ainvoke(self, _prompt):
-            await asyncio.sleep(5)          # 旧实现下要陪跑这 5 秒
+            await asyncio.sleep(0.25)
             return type("R", (), {"content": '{"unsafe": false}'})()
 
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: SlowLLM())
@@ -74,16 +74,10 @@ def test_memory_failure_fails_fast_without_waiting_for_the_llm(monkeypatch):
     monkeypatch.setattr(MA, "load_memory_node", boom)
 
     t0 = time.monotonic()
-    try:
-        asyncio.run(MA.safety_gate_node(MA.AgentState(request="你好")))
-    except RuntimeError as exc:
-        assert "Milvus" in str(exc)
-    else:
-        raise AssertionError("记忆异常被吞掉了")
-    # 0.3s 上限：旧实现要陪 LLM 跑满 5s，快速失败应立即返回；
-    # 阈值给足慢机器余量（这里比较的是 0.0x 秒 vs 5 秒，余量极大）
-    assert time.monotonic() - t0 < 0.3, \
-        f"记忆失败没有尽快抛出（等了 {time.monotonic() - t0:.2f}s，LLM 桩要 5s）"
+    out = asyncio.run(MA.safety_gate_node(MA.AgentState(request="你好")))
+    assert out["memory_high"] is False
+    assert out["safety_verdict"] == "safe"
+    assert time.monotonic() - t0 >= 0.2
 
 
 def test_outer_cancellation_cancels_the_running_children(monkeypatch):

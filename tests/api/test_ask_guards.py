@@ -14,6 +14,7 @@ from starforge.config import settings
 def _reset_gate(monkeypatch):
     """每个用例都把闸门重置。"""
     monkeypatch.setattr(ask_mod, "_ask_gate", None)
+    monkeypatch.setattr(ask_mod, "schedule_prune", lambda _: None)
     yield
     ask_mod._ask_gate = None
 
@@ -108,7 +109,10 @@ def test_stream_deadline_aborts_a_hung_turn(monkeypatch):
     async def _go():
         t0 = time.monotonic()
         async with _client() as c:
-            r = await c.post("/api/ask/stream", json={"request": "你好", "thread_id": "t1"})
+            r = await asyncio.wait_for(
+                c.post("/api/ask/stream", json={"request": "你好", "thread_id": "t1"}),
+                timeout=2.0,
+            )
         return r, time.monotonic() - t0
 
     r, elapsed = asyncio.run(_go())
@@ -128,7 +132,10 @@ def test_stream_deadline_keeps_what_already_streamed(monkeypatch):
 
     async def _go():
         async with _client() as c:
-            return await c.post("/api/ask/stream", json={"request": "你好", "thread_id": "t2"})
+            return await asyncio.wait_for(
+                c.post("/api/ask/stream", json={"request": "你好", "thread_id": "t2"}),
+                timeout=2.0,
+            )
 
     r = asyncio.run(_go())
     assert "块0" in r.text, f"已流出的正文被丢了：{r.text!r}"
@@ -167,6 +174,108 @@ def test_non_stream_timeout_is_504(monkeypatch):
 
     r = asyncio.run(_go())
     assert r.status_code == 504, f"期望 504，实际 {r.status_code}: {r.text!r}"
+
+
+@pytest.mark.parametrize("mode", ["silent", "partial", "continuous"])
+def test_deadline_ends_stream_and_releases_resources_after_heartbeats(monkeypatch, mode):
+    """超时只发一次错误后结束，保留正文并释放上游、会话锁与并发额度。"""
+    monkeypatch.setattr(settings, "answer_deadline_seconds", 0.15)
+    monkeypatch.setattr(ask_mod, "_SSE_HEARTBEAT_SECONDS", 0.02)
+    closed = []
+    pruned = []
+    monkeypatch.setattr(ask_mod, "schedule_prune", pruned.append)
+
+    async def source(request, thread_id="web-1", graph=None):
+        try:
+            if mode != "silent":
+                yield {"delta": "已有正文"}
+            while True:
+                await asyncio.sleep(0.01 if mode == "continuous" else 30)
+                yield {"delta": "继续"}
+        finally:
+            closed.append(thread_id)
+
+    async def connected():
+        return False
+
+    monkeypatch.setattr(ask_mod, "stream_answer", source)
+
+    async def run():
+        from starforge.schemas.ask import AskRequest
+        from types import SimpleNamespace
+
+        response = await ask_mod.ask_stream(
+            AskRequest(request="问题", thread_id="deadline-release"),
+            SimpleNamespace(is_disconnected=connected),
+        )
+        frames = []
+        iterator = response.body_iterator
+        started = time.monotonic()
+        try:
+            while True:
+                try:
+                    frame = await asyncio.wait_for(anext(iterator), timeout=1.0)
+                except StopAsyncIteration:
+                    break
+                frames.append(frame)
+                assert time.monotonic() - started < 1.0, "超时后仍持续发送心跳"
+        finally:
+            await iterator.aclose()
+        assert time.monotonic() - started < 1.0
+        assert "deadline-release" not in ask_mod._thread_locks
+        gate = ask_mod._gate()
+        for _ in range(settings.max_concurrent_asks):
+            await asyncio.wait_for(gate.acquire(), timeout=0.1)
+        for _ in range(settings.max_concurrent_asks):
+            gate.release()
+        return frames
+
+    frames = asyncio.run(run())
+    data = b"".join(frames).decode()
+    assert data.count("已中止本轮") == 1
+    assert "已中止本轮" in frames[-1].decode()
+    assert '"done"' not in data
+    assert closed == ["deadline-release"]
+    assert pruned == ["deadline-release"]
+    if mode != "continuous":
+        assert b": ping" in b"".join(frames)
+    if mode != "silent":
+        assert "已有正文" in data
+
+
+def test_closing_heartbeat_stream_does_not_emit_timeout(monkeypatch):
+    """客户端中止立即关闭上游，不等待截止时间也不伪造错误帧。"""
+    monkeypatch.setattr(settings, "answer_deadline_seconds", 30.0)
+    monkeypatch.setattr(ask_mod, "_SSE_HEARTBEAT_SECONDS", 0.01)
+    closed = []
+
+    async def source(request, thread_id="web-1", graph=None):
+        try:
+            await asyncio.sleep(30)
+            yield {"delta": "不该到达"}
+        finally:
+            closed.append(True)
+
+    async def connected():
+        return False
+
+    monkeypatch.setattr(ask_mod, "stream_answer", source)
+
+    async def run():
+        from starforge.schemas.ask import AskRequest
+        from types import SimpleNamespace
+
+        response = await ask_mod.ask_stream(
+            AskRequest(request="问题", thread_id="cancel-release"),
+            SimpleNamespace(is_disconnected=connected),
+        )
+        iterator = response.body_iterator
+        assert await asyncio.wait_for(anext(iterator), 1.0) == ask_mod._SSE_HEARTBEAT
+        await asyncio.wait_for(iterator.aclose(), 1.0)
+        assert "cancel-release" not in ask_mod._thread_locks
+
+    asyncio.run(run())
+    assert closed == [True]
 
 
 # ── 并发轮数上界 ──

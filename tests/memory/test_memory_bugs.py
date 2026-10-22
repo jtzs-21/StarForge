@@ -105,7 +105,7 @@ def test_search_retries_before_giving_up(monkeypatch):
     M = _search_patch(monkeypatch, fake)
     monkeypatch.setattr(M.time, "sleep", lambda _s: None)   # 别真等 4 秒
     assert M.search_research("木星大红斑", user_id="u1") == []
-    assert len(fake.calls) == 3, f"应当重试 3 次，实际 {len(fake.calls)} 次"
+    assert len(fake.calls) == 1, f"热路径只检索一次，实际 {len(fake.calls)} 次"
 
 def test_search_degrades_to_empty_when_mem0_raises(monkeypatch):
     """检索层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。"""

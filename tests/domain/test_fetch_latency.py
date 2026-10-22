@@ -32,6 +32,18 @@ def _clean_state(monkeypatch):
     """本地失败备忘录是模块级状态，用例之间必须互不影响。"""
     web_tools._local_dead_hosts.clear()
 
+    class Client:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def stream(self, method, url, **kwargs):
+            return fetch_mod.httpx.get(url, **kwargs)
+
+    monkeypatch.setattr(fetch_mod.httpx, "Client", lambda **kwargs: Client())
+    monkeypatch.setattr(fetch_mod, "public_target",
+                        lambda url, timeout=3: (httpx.URL(url), httpx.URL(url).host))
+
     def _no_cloud(url):
         raise RuntimeError("单测不打真实服务端")
 
@@ -52,7 +64,7 @@ def test_connect_timeout_is_much_shorter_than_read(monkeypatch):
     t = rec.timeout
     assert isinstance(t, httpx.Timeout), t
     assert t.connect == settings.fetch_connect_timeout, t.connect
-    assert t.read == settings.fetch_timeout, t.read
+    assert 0 < t.read <= settings.fetch_timeout, t.read
     assert t.connect < t.read, "连接超时不该等于或大于读取超时"
 
 
@@ -63,7 +75,7 @@ def test_explicit_timeout_still_bounds_both(monkeypatch):
     with pytest.raises(Exception):
         fetch_mod.fetch_text("https://example.com", timeout=1.0)
     assert rec.timeout.connect <= 1.0, rec.timeout
-    assert rec.timeout.read == 1.0, rec.timeout
+    assert 0 < rec.timeout.read <= 1.0, rec.timeout
 
 
 # ── 服务端兜底：本地连不上时改走另一条网络路径 ────────────────────────────

@@ -350,7 +350,7 @@ class _ScriptedChat(BaseChatModel):
         text = self._text(messages)
         self.prompts.append(text)
         if "你是 StarForge 的安全门" in text:
-            self.gate_prompts.append(text)
+            self.gate_prompts.append("\n".join(str(m.content) for m in messages))
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.gate))])
         if _SUP_MARK in text:
             i = min(self.calls, len(self.script) - 1)

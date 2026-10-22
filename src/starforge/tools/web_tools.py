@@ -3,6 +3,7 @@
 import logging
 import threading
 import time
+import zlib
 from urllib.parse import urlparse
 
 import httpx
@@ -11,23 +12,22 @@ from langchain_core.tools import tool
 from starforge.core.cache import semantic_get, semantic_set
 from starforge.config import settings
 from starforge.tools.contract import tool_failure, wrap_untrusted
-from starforge.tools.fetch import UnsafeURL, fetch_text, fetch_via_cloud, is_quota_error
+from starforge.tools.fetch import DNSBusy, UnsafeURL, fetch_text, fetch_via_cloud, is_quota_error
 from functools import lru_cache
 
 logger = logging.getLogger(__name__)
 from starforge.tools.search import BochaProvider, FallbackProvider, FirecrawlProvider, TavilyProvider
 
-_query_locks: dict[str, threading.Lock] = {}
+_query_locks: dict[int, threading.Lock] = {}
 _query_locks_guard = threading.Lock()
 _MAX_QUERY_LOCKS = 256
 
 
 def _query_lock(query: str) -> threading.Lock:
+    """使用固定数量的分段锁，不驱逐正在被等待的查询锁。"""
+    index = zlib.crc32(query.encode("utf-8")) % _MAX_QUERY_LOCKS
     with _query_locks_guard:
-        if len(_query_locks) >= _MAX_QUERY_LOCKS:
-            for k in [k for k, v in _query_locks.items() if not v.locked()]:
-                del _query_locks[k]
-        return _query_locks.setdefault(query, threading.Lock())
+        return _query_locks.setdefault(index, threading.Lock())
 
 
 @lru_cache(maxsize=8)
@@ -90,6 +90,8 @@ def _mark_local_dead(host: str) -> None:
             now = time.monotonic()
             for k in [k for k, v in _local_dead_hosts.items() if v < now]:
                 del _local_dead_hosts[k]
+            if len(_local_dead_hosts) >= _MAX_FAILED:
+                del _local_dead_hosts[min(_local_dead_hosts, key=_local_dead_hosts.get)]
         _local_dead_hosts[host] = time.monotonic() + _FAILED_TTL
 
 
@@ -117,6 +119,8 @@ def fetch_web_page(url: str) -> str:
     if not _local_is_dead(host):
         try:
             return wrap_untrusted(fetch_text(url), "page", url=url)
+        except DNSBusy as exc:
+            return tool_failure("抓取容量", exc, "可改用已有搜索摘要。")
         except UnsafeURL as exc:
             return tool_failure("抓取安全检查", exc)
         except Exception as exc:

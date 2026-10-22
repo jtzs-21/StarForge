@@ -1,12 +1,12 @@
 """NASA 数据工具（LangChain @tool 定义）：每日天文图 + 近地天体。"""
 
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from langchain_core.tools import tool
 
 from starforge.core.cache import cache_get, cache_set
-from starforge.sources.nasa import apod, neo_browse
+from starforge.sources.nasa import apod, neo_browse, neo_feed
 from starforge.tools.contract import tool_failure
 
 
@@ -28,16 +28,18 @@ def nasa_apod(date: str = "") -> str:
 
 
 @tool
-def nasa_neo(limit: int = 5) -> str:
-    """获取近地天体（小行星）的结构化数据：名称、直径、是否危险。结果缓存 24 小时。"""
+def nasa_neo(limit: int = 5, start_date: str = "", end_date: str = "") -> str:
+    """按 UTC 日期查询接近事件，默认 UTC 今天，最多七天；危险分类不等于撞击风险。"""
     limit = max(1, min(int(limit), 20))
-    key = f"nasa:neo:{limit}"
+    start = start_date or datetime.now(timezone.utc).date().isoformat()
+    end = end_date or start
+    key = f"nasa:neo:feed:v2:{start}:{end}:{limit}"
     cached = cache_get(key)
     if cached is not None:
         return cached
     try:
-        text = neo_browse(limit)
+        text = neo_feed(start, end, limit)
     except Exception as exc:
-        return tool_failure("NASA 近地天体获取", exc, "请稍后重试或改用搜索。")
-    cache_set(key, text, ttl=86400)
+        return tool_failure("NASA 近地天体获取", exc, "请稍后重试或改用搜索，不要把目录数据当成今天的接近事件。")
+    cache_set(key, text, ttl=900)
     return text

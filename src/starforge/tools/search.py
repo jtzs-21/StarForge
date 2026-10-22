@@ -1,4 +1,5 @@
 import httpx
+import time
 from pydantic import BaseModel
 from firecrawl import Firecrawl
 from tavily import TavilyClient
@@ -24,7 +25,7 @@ class TavilyProvider(SearchProvider):
 
     def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
         resp = self._client.search(
-            query=query, max_results=max_results, search_depth="basic"
+            query=query, max_results=max_results, search_depth="basic", timeout=15
         )
         return [
             SearchResult(
@@ -38,7 +39,7 @@ class FirecrawlProvider(SearchProvider):
     """用 Firecrawl 搜索（返回标题/URL/描述）。"""
 
     def __init__(self, api_key: str):
-        self._client = Firecrawl(api_key=api_key)
+        self._client = Firecrawl(api_key=api_key, timeout=20, max_retries=0)
 
     def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
         resp = self._client.search(query, limit=max_results)
@@ -92,11 +93,15 @@ class FallbackProvider(SearchProvider):
     def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
         errors = []
         for p in self._providers:
+            if getattr(p, "_retry_at", 0.0) > time.monotonic():
+                errors.append(f"{type(p).__name__}: 暂时不可用")
+                continue
             try:
                 result = p.search(query, max_results=max_results)
                 if result:
                     return result
                 errors.append(f"{type(p).__name__}: 无结果")
             except Exception as exc:
+                p._retry_at = time.monotonic() + 30.0
                 errors.append(f"{type(p).__name__}: {exc}")
         raise RuntimeError("所有搜索 provider 均失败；" + "；".join(errors))

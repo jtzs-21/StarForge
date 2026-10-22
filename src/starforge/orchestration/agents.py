@@ -3,7 +3,8 @@
 import httpx
 from functools import lru_cache
 from langchain.agents import create_agent
-from langchain.agents.middleware import ToolCallLimitMiddleware
+from langchain.agents.middleware import AgentMiddleware, ToolCallLimitMiddleware
+from langchain_core.messages import ToolMessage
 from langchain_deepseek import ChatDeepSeek
 
 from starforge.config import settings
@@ -21,6 +22,19 @@ from starforge.tools.web_tools import fetch_web_page, search_web
 def _model_clients():
     """复用同步与异步模型连接池。"""
     return httpx.Client(trust_env=False), httpx.AsyncClient(trust_env=False)
+
+
+async def close_model_clients() -> None:
+    """关闭已创建的模型连接池，下一次应用启动重新构建专家。"""
+    if _model_clients.cache_info().currsize:
+        sync, asynchronous = _model_clients()
+        try:
+            sync.close()
+        finally:
+            try:
+                await asynchronous.aclose()
+            finally:
+                _model_clients.cache_clear()
 
 
 def _build_llm(thinking: bool = True) -> ChatDeepSeek:
@@ -77,24 +91,50 @@ SEARCH_VARIANT_FORBIDDEN = (
 )
 
 _RESEARCH_MEMORY_NOTE = (
-    "长期记忆已充分覆盖该主题，直接基于长期记忆组织回答，不要联网搜索；"
-    "来源一律标注'长期记忆'或省略。禁止编造任何具体来源"
-    "（如'XX大学档案''XX媒体'等），记忆库里没有的具体来源绝不虚构。"
+    "长期记忆与当前主题高度相关，可先复用其中已覆盖的事实；"
+    "记忆缺少用户要求的细节、原始来源或涉及实时信息时，仍应使用搜索或抓取工具核实。"
+    "有原始链接时引用链接；没有时明确说明属于历史记忆，禁止编造来源。"
 )
 _TEACH_MEMORY_FLOW = (
-    "0. 长期记忆已充分覆盖这个概念，直接基于记忆讲故事，不要联网搜索。\n"
-    "不要编造来源；来源一律标注'长期记忆'或省略，禁止虚构具体机构/文献/媒体。\n"
+    "0. 可复用相关记忆讲解；不足以覆盖用户问题时仍需搜索。\n"
+    "来源保留原始链接，没有链接则说明来自历史记忆，不得虚构来源。\n"
 )
 _CELEB_MEMORY_FLOW = (
-    "0. 长期记忆已充分覆盖这位人物，直接基于记忆介绍，不要联网搜索。\n"
-    "来源一律标注'长期记忆'或省略，禁止编造任何具体来源"
-    "（如'XX大学档案''XX纪录片'等），记忆库里没有的来源绝不虚构。\n"
+    "0. 可复用记忆中的人物资料；细节、年份或来源不足时仍需搜索核实。\n"
+    "保留已有来源链接，没有来源则说明是历史记忆，不得编造机构或文献。\n"
 )
+
+
+class _FinalAnswerBudget(AgentMiddleware):
+    """工具预算用尽后只允许基于现有结果作答。"""
+
+    def _request(self, request):
+        calls = sum(isinstance(m, ToolMessage) for m in request.messages)
+        messages = list(request.messages)
+        remaining = settings.tool_context_max_chars
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if not isinstance(message, ToolMessage) or not isinstance(message.content, str):
+                continue
+            text = message.content
+            if len(text) > remaining:
+                note = "\n（该条较早资料已因上下文预算截短；未保留的内容不可作为依据。）"
+                messages[index] = message.model_copy(update={"content": text[:remaining] + note})
+            remaining = max(0, remaining - len(text))
+        return request.override(messages=messages,
+                                tools=[] if calls >= settings.max_tools_per_expert else request.tools)
+
+    def wrap_model_call(self, request, handler):
+        return handler(self._request(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(self._request(request))
 
 
 def _build_middleware(enable_search: bool, route: str):
     """构建中间件链。搜索版 agent 加工具调用次数限制（防无限搜索拖慢响应）。"""
-    base = [safety_middleware, tool_monitor, usage_log, make_model_log(route)]
+    base = [ToolCallLimitMiddleware(run_limit=settings.max_tools_per_expert, exit_behavior="continue"),
+            _FinalAnswerBudget(), safety_middleware, tool_monitor, usage_log, make_model_log(route)]
     if not enable_search:
         return base
     return [

@@ -224,7 +224,7 @@ def _plan_smallbody(tgt: Target, location: str | tuple, hours_ahead: int) -> str
     step_hours = 2 if hours_ahead >= 6 else 1
     count = int(hours_ahead // step_hours) + 1
     now_dt = datetime.now(dt_timezone.utc)
-    start = now_dt.replace(minute=0, second=0, microsecond=0)
+    start = now_dt.replace(microsecond=0)
     try:
         rows = query(tgt.canonical, tgt.body_type or "Asteroid", start, count, f"{step_hours}h")
     except SmallBodyUnavailable as exc:
@@ -233,6 +233,8 @@ def _plan_smallbody(tgt: Target, location: str | tuple, hours_ahead: int) -> str
     observer = _earth + wgs84.latlon(lat, lon)
     samples = []
     for row in rows:
+        if not start <= row["time"] <= now_dt + timedelta(hours=hours_ahead):
+            continue
         body = Star(ra_hours=row["ra_hours"], dec_degrees=row["dec_degrees"])
         t = _ts.from_datetime(row["time"])
         alt, az, _ = observer.at(t).observe(body).apparent().altaz()

@@ -76,18 +76,27 @@ def build(catnr: int) -> EarthSatellite:
 
 def scan(satellite: EarthSatellite, lat: float, lon: float, start, hours_ahead: float,
          min_alt: float, step_seconds: float) -> list[dict]:
-    """按固定步长扫描高度角，切出高于 min_alt 的连续区间并取峰值。"""
+    """逐采样筛选高度、地面夜晚和卫星日照，切分连续潜在可见窗口。"""
     observer = wgs84.latlon(lat, lon)
     difference = satellite - observer
     count = int(hours_ahead * 3600 / step_seconds)
-    passes: list[dict] = []
-    current: list[tuple] = []
 
     moments = start + np.arange(count + 1) * step_seconds / 86400.0
     alt, az, distance = difference.at(moments).altaz()
-    for index, altitude in enumerate(alt.degrees):
-        if altitude >= min_alt:
-            current.append((moments[index], float(altitude), float(az.degrees[index]), float(distance.km[index])))
+    from starforge.sources.astronomy import _earth, _eph
+    sunlight = np.asarray(satellite.at(moments).is_sunlit(_eph), dtype=bool)
+    sun_alt = (_earth + observer).at(moments).observe(_eph["sun"]).apparent().altaz()[0].degrees
+    visible = sunlight & (np.asarray(sun_alt) < 0)
+    return _collect_passes(moments, alt.degrees, az.degrees, distance.km, visible, min_alt)
+
+
+def _collect_passes(moments, altitudes, azimuths, distances, visible, min_alt: float) -> list[dict]:
+    """仅把连续满足所有可见条件的采样组成同一窗口。"""
+    passes: list[dict] = []
+    current: list[tuple] = []
+    for index, altitude in enumerate(altitudes):
+        if altitude >= min_alt and visible[index]:
+            current.append((moments[index], float(altitude), float(azimuths[index]), float(distances[index])))
         elif current:
             passes.append(_summarize(current))
             current = []

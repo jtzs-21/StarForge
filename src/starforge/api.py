@@ -23,16 +23,22 @@ async def lifespan(app: FastAPI):
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
     from starforge.sources.memory import COLLECTION
+    from starforge.orchestration.multiagent import prepare_runtime
+    prepare_runtime()
     logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
     try:
         yield
     finally:
-        from starforge.orchestration.multiagent import close_background_tasks
+        from starforge.orchestration.multiagent import close_background_tasks, close_runtime
         from starforge.sources.nasa import close_client
         try:
             await close_background_tasks()
         finally:
-            close_client()
+            try:
+                await close_runtime()
+            finally:
+                ask.reset_runtime()
+                close_client()
 
 
 app = FastAPI(title="StarForge API", lifespan=lifespan)

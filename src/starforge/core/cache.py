@@ -57,24 +57,61 @@ def _get_redis():
     return _r
 
 
+def _redis_failed(client) -> None:
+    """连接运行中失败时也进入冷却，避免每个缓存操作重复超时。"""
+    global _r, _retry_after
+    if client is None:
+        return
+    with _r_lock:
+        if _r is client:
+            _r = None
+            _retry_after = time.monotonic() + 30
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
 def cache_get(key: str):
     """读取 JSON 缓存，故障或未命中返回 None。"""
+    r = None
     try:
         r = _get_redis()
         raw = r.get(key) if r is not None else None
-        return json.loads(raw) if raw is not None else None
     except Exception:
+        _redis_failed(r)
+        return None
+    try:
+        return json.loads(raw) if raw is not None else None
+    except (ValueError, TypeError):
         return None
 
 
 def cache_set(key: str, value, ttl: int) -> None:
     """写入带有效期的 JSON 缓存，故障时忽略。"""
+    r = None
     try:
         r = _get_redis()
         if r is not None:
             r.set(key, json.dumps(value, ensure_ascii=False), ex=ttl)
     except Exception:
-        pass
+        _redis_failed(r)
+
+
+def close_clients() -> None:
+    """关闭缓存和向量客户端并重置进程缓存。"""
+    global _r, _embed_client, _retry_after
+    with _r_lock, _embed_lock:
+        for client in (_r, _embed_client):
+            if client and hasattr(client, "close"):
+                try:
+                    client.close()
+                except Exception:
+                    logger.warning("关闭缓存客户端失败")
+        _r = None
+        _embed_client = None
+        _retry_after = 0.0
+        _embed_cached.cache_clear()
 
 
 def _key_hash(s: str) -> str:

@@ -1,4 +1,5 @@
 from dotenv import load_dotenv
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 load_dotenv()
@@ -35,13 +36,19 @@ class Settings(BaseSettings):
 
     llm_timeout_read: float = 180.0
     llm_timeout_connect: float = 10.0
-    llm_max_output_tokens: int = 8192
+    llm_max_output_tokens: int = Field(8192, gt=0)
+    max_tools_per_expert: int = Field(12, gt=0)
+    tool_context_max_chars: int = Field(48000, gt=0)
 
-    answer_deadline_seconds: float = 300.0
+    answer_deadline_seconds: float = Field(300.0, gt=0, allow_inf_nan=False)
 
-    max_concurrent_asks: int = 8
-    memory_lookup_seconds: float = 2.0
-    background_queue_size: int = 16
+    max_concurrent_asks: int = Field(8, gt=0)
+    max_pending_asks: int = Field(64, gt=0)
+    checkpoint_init_seconds: float = Field(3.0, gt=0, allow_inf_nan=False)
+    memory_lookup_seconds: float = Field(2.0, gt=0, allow_inf_nan=False)
+    route_lookup_seconds: float = Field(4.0, gt=0, allow_inf_nan=False)
+    history_max_chars: int = Field(24000, gt=0)
+    background_queue_size: int = Field(16, gt=0)
     online_review: bool = False
 
     checkpoint_ttl_minutes: int = 30 * 24 * 60

@@ -118,15 +118,76 @@ def apod(date: str = "") -> str:
     )
 
 
+class _NeoMeters(BaseModel):
+    estimated_diameter_max: float = Field(ge=0, allow_inf_nan=False)
+
+
+class _NeoDiameter(BaseModel):
+    meters: _NeoMeters
+
+
+class _NeoApproach(BaseModel):
+    close_approach_date: Date
+    miss_distance: dict[str, str | float] = Field(default_factory=dict)
+
+
+class _NeoData(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=1)
+    estimated_diameter: _NeoDiameter
+    is_potentially_hazardous_asteroid: bool = Field(strict=True)
+    close_approach_data: list[_NeoApproach] = Field(default_factory=list)
+
+
+def _neo_line(item: _NeoData) -> str:
+    return (f"- {item.name}：直径上限约 {item.estimated_diameter.meters.estimated_diameter_max:.0f} 米，"
+            f"潜在危险天体？{'是' if item.is_potentially_hazardous_asteroid else '否'}")
+
+
 def neo_browse(limit: int = 5) -> str:
-    """获取近地天体目录数据，不代表当天接近地球的天体清单。"""
+    """返回近地天体目录，不把目录条目当作当日接近事件。"""
     data = _get_json("/neo/rest/v1/neo/browse", {
         "api_key": settings.nasa_api_key, "page": 0, "size": limit,
     })
+    try:
+        if not isinstance(data, dict) or not isinstance(data.get("near_earth_objects"), list):
+            raise ValueError
+        items = [_NeoData.model_validate(item) for item in data["near_earth_objects"][:limit]]
+    except (ValueError, TypeError):
+        raise ValueError("NASA NEO 目录数据不完整或格式无效") from None
+    return "\n".join(["近地天体目录（不代表今天接近地球）：", *map(_neo_line, items),
+                       "来源：https://api.nasa.gov/neo/rest/v1/neo/browse"])
+
+
+def neo_feed(start_date: str, end_date: str, limit: int = 5) -> str:
+    """查询最多七个日历日的接近事件，标注日期并区分危险分类。"""
+    try:
+        start, end = Date.fromisoformat(start_date), Date.fromisoformat(end_date)
+        if start.isoformat() != start_date or end.isoformat() != end_date or not 0 <= (end - start).days <= 6:
+            raise ValueError
+    except ValueError:
+        raise ValueError("NEO 日期须为 YYYY-MM-DD，结束日不得早于开始日，最多查询七个日历日") from None
+    data = _get_json("/neo/rest/v1/feed", {
+        "api_key": settings.nasa_api_key, "start_date": start_date, "end_date": end_date,
+    })
     lines = []
-    for neo in data["near_earth_objects"]:
-        lines.append(
-            f"- {neo['name']}：直径约 {neo['estimated_diameter']['meters']['estimated_diameter_max']:.0f} 米，"
-            f"危险？{'是' if neo['is_potentially_hazardous_asteroid'] else '否'}"
-        )
-    return "\n".join(lines)
+    try:
+        if not isinstance(data, dict) or not isinstance(data.get("near_earth_objects"), dict):
+            raise ValueError
+        for day, values in sorted(data["near_earth_objects"].items()):
+            if not start <= Date.fromisoformat(day) <= end or not isinstance(values, list):
+                raise ValueError
+            for value in values:
+                item = _NeoData.model_validate(value)
+                if not any(event.close_approach_date.isoformat() == day for event in item.close_approach_data):
+                    raise ValueError
+                if len(lines) < limit:
+                    lines.append(f"{day} {_neo_line(item)}")
+    except (ValueError, TypeError):
+        raise ValueError("NASA NEO 接近事件数据不完整或日期不一致") from None
+    return "\n".join([
+        f"接近地球事件：{start_date} → {end_date}（UTC 日期）",
+        *(lines or ["该日期范围没有返回接近事件。"]),
+        "注意：潜在危险是轨道分类，不表示这次接近会发生撞击；清单按日期展示，并非风险排名。",
+        f"来源：https://api.nasa.gov/neo/rest/v1/feed?start_date={start_date}&end_date={end_date}",
+    ])

@@ -259,6 +259,50 @@ def test_app_shutdown_closes_nasa_even_when_background_cleanup_fails(monkeypatch
     assert calls == ["background", "nasa"]
 
 
+def test_neo_feed_returns_events_for_requested_date(mock_nasa):
+    calls, reply = mock_nasa
+    reply["data"] = {"near_earth_objects": {"2026-10-22": [{
+        "name": "Test asteroid", "estimated_diameter": {"meters": {"estimated_diameter_max": 100}},
+        "is_potentially_hazardous_asteroid": False,
+        "close_approach_data": [{"close_approach_date": "2026-10-22"}],
+    }]}}
+    result = nasa.neo_feed("2026-10-22", "2026-10-22")
+    assert calls[0].url.path == "/neo/rest/v1/feed"
+    assert "2026-10-22" in result and "Test asteroid" in result
+    assert "不表示这次接近会发生撞击" in result
+
+
+@pytest.mark.parametrize("start,end", [("2026-10-22", "2026-10-21"),
+                                       ("2026-10-01", "2026-10-08"),
+                                       ("today", "tomorrow")])
+def test_neo_feed_rejects_invalid_date_budget_before_request(mock_nasa, start, end):
+    calls, _ = mock_nasa
+    with pytest.raises(ValueError, match="NEO 日期"):
+        nasa.neo_feed(start, end)
+    assert not calls
+
+
+def test_neo_feed_rejects_mismatched_event_date(mock_nasa):
+    _, reply = mock_nasa
+    reply["data"] = {"near_earth_objects": {"2026-10-22": [{
+        "name": "Test asteroid", "estimated_diameter": {"meters": {"estimated_diameter_max": 100}},
+        "is_potentially_hazardous_asteroid": False,
+        "close_approach_data": [{"close_approach_date": "2026-10-21"}],
+    }]}}
+    with pytest.raises(ValueError, match="日期不一致"):
+        nasa.neo_feed("2026-10-22", "2026-10-22")
+
+
+def test_neo_tool_uses_feed_not_catalogue(monkeypatch):
+    calls = []
+    monkeypatch.setattr(nasa_tools, "cache_get", lambda _: None)
+    monkeypatch.setattr(nasa_tools, "cache_set", lambda *a, **kw: None)
+    monkeypatch.setattr(nasa_tools, "neo_browse", lambda *a: pytest.fail("不能用目录冒充接近事件"))
+    monkeypatch.setattr(nasa_tools, "neo_feed", lambda *args: calls.append(args) or "接近事件")
+    assert nasa_tools.nasa_neo.invoke({"start_date": "2026-10-22"}) == "接近事件"
+    assert calls == [("2026-10-22", "2026-10-22", 5)]
+
+
 def test_neo_uses_the_same_direct_client(mock_nasa):
     calls, reply = mock_nasa
     reply["data"] = {"near_earth_objects": [{

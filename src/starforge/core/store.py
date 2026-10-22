@@ -28,7 +28,7 @@ def get_client() -> MilvusClient:
         return _client
     with _client_lock:
         if _client is None:
-            _client = MilvusClient(uri=settings.milvus_uri, token="")
+            _client = MilvusClient(uri=settings.milvus_uri, token="", timeout=3.0)
     return _client
 
 

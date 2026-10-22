@@ -144,6 +144,7 @@ def test_nasa_tools_return_sentinel_on_failure(monkeypatch, name):
 
     monkeypatch.setattr(N, "apod", boom)
     monkeypatch.setattr(N, "neo_browse", boom)
+    monkeypatch.setattr(N, "neo_feed", boom)
     monkeypatch.setattr(N, "cache_get", lambda k: None)
     tool = {"nasa_apod": N.nasa_apod, "nasa_neo": N.nasa_neo}[name]
     out = tool.invoke({})

@@ -43,7 +43,11 @@ def main() -> int:
     sys.addaudithook(no_network)
     sys.path.insert(0, str(root / "src"))
     previous = Path.cwd()
-    with tempfile.TemporaryDirectory(prefix="starforge-tests-") as tmp:
+    temp_root = root / ".pytest-tmp"
+    temp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="starforge-tests-", dir=temp_root) as tmp:
+        if not any(arg.startswith("--basetemp") for arg in flags):
+            flags.append("--basetemp=" + str(Path(tmp) / "pytest"))
         os.chdir(tmp)
         try:
             import starforge.sources.memory as memory

@@ -23,6 +23,19 @@ def clear_tle():
     sat_mod._tle_cache.clear()
 
 
+def test_shadow_interrupts_an_otherwise_continuous_pass():
+    passes = sat_mod._collect_passes(
+        list(range(5)), [40] * 5, [180] * 5, [400] * 5,
+        [True, True, False, True, True], 10,
+    )
+    assert [(p["start"], p["end"]) for p in passes] == [(0, 1), (3, 4)]
+
+
+def test_no_sunlit_samples_means_no_visible_pass():
+    assert sat_mod._collect_passes([0, 1], [60, 70], [180, 180], [400, 400],
+                                   [False, False], 10) == []
+
+
 def test_chinese_and_english_names_map_to_norad_number():
     """「国际空间站」「ISS」必须是同一颗；不是卫星的返回 None。"""
     assert catnr_of("国际空间站") == 25544

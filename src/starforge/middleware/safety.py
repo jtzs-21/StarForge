@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langgraph.prebuilt.tool_node import ToolCallRequest
+from starforge.core.redact import redact
 
 logger = logging.getLogger("starforge")
 
@@ -62,7 +63,7 @@ def _check_url(url: str) -> str | None:
 
 def blocked_message(reason: str, tool_call_id: str) -> ToolMessage:
     """构造"被拦截"的 ToolMessage。"""
-    return ToolMessage(content=f"[安全拦截] {reason}", tool_call_id=tool_call_id)
+    return ToolMessage(content=f"[安全拦截] {redact(reason)}", tool_call_id=tool_call_id)
 
 
 class _SafetyMiddleware(AgentMiddleware):
@@ -87,29 +88,35 @@ class _SafetyMiddleware(AgentMiddleware):
         args = request.tool_call.get("args", {})
         content = result.content if hasattr(result, "content") else str(result)
         logger.info("[audit] %s | args=%s → %.2fs → %s...",
-                    tool_name, str(args)[:100], elapsed, str(content)[:80])
+                    tool_name, redact(args, single_line=True)[:100], elapsed,
+                    redact(content, single_line=True)[:80])
 
     def _blocked(self, request: ToolCallRequest) -> ToolMessage | None:
         tool_name, reason = self._pre(request)
         if not reason:
             return None
         logger.warning("[safety] 拦截 %s | %s", tool_name, reason)
-        return blocked_message(reason, request.tool_call["id"])
+        message = blocked_message(reason, request.tool_call["id"])
+        from starforge.middleware.logger import emit_progress
+        emit_progress({"progress": "tool_result", "name": tool_name,
+                       "tool_call_id": request.tool_call["id"], "ok": False,
+                       "content": message.content})
+        return message
 
     def wrap_tool_call(self, request, handler):
         if (blocked := self._blocked(request)) is not None:
             return blocked
-        t0 = time.time()
+        t0 = time.perf_counter()
         result = handler(request)
-        self._audit(request, result, time.time() - t0)
+        self._audit(request, result, time.perf_counter() - t0)
         return result
 
     async def awrap_tool_call(self, request, handler):
         if (blocked := self._blocked(request)) is not None:
             return blocked
-        t0 = time.time()
+        t0 = time.perf_counter()
         result = await handler(request)
-        self._audit(request, result, time.time() - t0)
+        self._audit(request, result, time.perf_counter() - t0)
         return result
 
 

@@ -24,6 +24,14 @@ _ask_gate = None
 _thread_locks: dict[str, tuple[asyncio.Lock, int]] = {}
 
 
+def reset_runtime() -> None:
+    """应用关闭后丢弃图和事件循环绑定的并发闸。"""
+    global _multiagent, _ask_gate, _init_lock
+    _multiagent = None
+    _ask_gate = None
+    _init_lock = asyncio.Lock()
+
+
 async def _get_multiagent():
     """懒加载并复用唯一的异步图。"""
     global _multiagent
@@ -37,6 +45,8 @@ async def _get_multiagent():
 @asynccontextmanager
 async def _session_guard(thread_id: str):
     """串行化同会话的写入，并在最后一个等待者离开时回收锁。"""
+    if sum(count for _, count in _thread_locks.values()) >= settings.max_pending_asks:
+        raise HTTPException(status_code=429, detail="服务繁忙，请稍后重试")
     lock, count = _thread_locks.get(thread_id, (asyncio.Lock(), 0))
     _thread_locks[thread_id] = (lock, count + 1)
     try:
@@ -164,6 +174,8 @@ async def ask_stream(req: AskRequest, request: Request):
                 yield _sse(event) if isinstance(event, dict) else event
         except TimeoutError:
             yield _sse({"error": "回答超时，已中止本轮"})
+        except HTTPException as exc:
+            yield _sse({"error": str(exc.detail)})
         except Exception:
             logger.exception("回答流异常")
             yield _sse({"error": "回答服务暂时不可用，请重试"})

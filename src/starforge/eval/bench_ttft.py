@@ -54,10 +54,12 @@ def frame_kind(line: str) -> str | None:
         return None
     if not isinstance(obj, dict):
         return None
-    if "delta" in obj:
-        return "delta"
     if "error" in obj:
         return "error"
+    if obj.get("done") is True and isinstance(obj.get("answer"), str):
+        return "done"
+    if isinstance(obj.get("delta"), str) and obj["delta"]:
+        return "delta"
     return None
 
 
@@ -79,7 +81,7 @@ def ask(base: str, question: str, thread_id: str, timeout: float = 120.0):
     ttft = None
     lines: list[str] = []
     try:
-        with httpx.Client(timeout=timeout) as client:
+        with httpx.Client(timeout=timeout, trust_env=False) as client:
             with client.stream(
                 "POST", f"{base}/api/ask/stream",
                 json={"request": question, "thread_id": thread_id},
@@ -90,11 +92,11 @@ def ask(base: str, question: str, thread_id: str, timeout: float = 120.0):
                     if ttft is None and frame_kind(line) == "delta":
                         ttft = time.monotonic() - t0
     except Exception:
-        has_delta, _ = sse_flags(lines)
-        return (t0 and None), time.monotonic() - t0, "error"
+        return ttft, time.monotonic() - t0, "error"
     wall = time.monotonic() - t0
     has_delta, has_error = sse_flags(lines)
-    if has_error:
+    completed = any(frame_kind(line) == "done" for line in lines)
+    if has_error or not completed:
         return ttft, wall, "error"
     if has_delta:
         return ttft, wall, "ok"

@@ -4,7 +4,8 @@ import ipaddress
 import logging
 import socket
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import TimeoutError as FutureTimeout
+from starforge.core.executor import BoundedExecutor, BusyExecutor
 
 import httpx
 import trafilatura
@@ -16,7 +17,11 @@ logger = logging.getLogger(__name__)
 MAX_PAGE_BYTES = 2_000_000
 MAX_TEXT_CHARS = 24000
 MAX_REDIRECTS = 5
-_dns_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fetch-dns")
+_dns_pool = BoundedExecutor(2, name="fetch-dns")
+
+
+class DNSBusy(httpx.ConnectTimeout):
+    """DNS 容量不足，不代表目标主机不可达。"""
 
 
 class UnsafeURL(ValueError):
@@ -31,9 +36,12 @@ def public_target(url: str, timeout: float = 3.0) -> tuple[httpx.URL, str]:
     parsed = httpx.URL(url)
     if parsed.username or parsed.password:
         raise UnsafeURL("URL 不允许包含用户凭据")
-    lookup = _dns_pool.submit(socket.getaddrinfo, parsed.host,
-                              parsed.port or (443 if parsed.scheme == 'https' else 80),
-                              type=socket.SOCK_STREAM)
+    try:
+        lookup = _dns_pool.submit(socket.getaddrinfo, parsed.host,
+                                  parsed.port or (443 if parsed.scheme == 'https' else 80),
+                                  type=socket.SOCK_STREAM)
+    except BusyExecutor:
+        raise DNSBusy("DNS 查询容量已满，请稍后重试") from None
     try:
         addresses = lookup.result(timeout=max(0.01, timeout))
     except FutureTimeout:
@@ -104,7 +112,8 @@ def fetch_via_cloud(url: str) -> str:
     public_target(url)
     if not settings.firecrawl_api_key:
         raise RuntimeError("未配置 firecrawl_api_key，无法走服务端抓取")
-    doc = Firecrawl(api_key=settings.firecrawl_api_key).scrape(
+    doc = Firecrawl(api_key=settings.firecrawl_api_key,
+                    timeout=settings.fetch_cloud_timeout_ms / 1000 + 5, max_retries=0).scrape(
         url, formats=["markdown"], only_main_content=True,
         timeout=settings.fetch_cloud_timeout_ms,
     )

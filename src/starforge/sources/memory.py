@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -33,22 +34,34 @@ _mem: Memory | None = None
 _mem_lock = threading.Lock()
 _mutation_lock = threading.RLock()
 _profile_schema_lock = threading.Lock()
-_PROFILE_SCHEMA_VERSION = 1
+_PROFILE_SCHEMA_VERSION = 2
 
 
-def memory_generation() -> int:
-    """读取持久化记忆版本，旧版本缓存与后台写入不得跨版本复用。"""
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(str(DB_PATH))) as conn, conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS memory_revision (scope TEXT PRIMARY KEY, version INTEGER NOT NULL)")
-        row = conn.execute("SELECT version FROM memory_revision WHERE scope = ?", (COLLECTION,)).fetchone()
+def _generation(scope: str) -> int:
+    """读取已初始化数据库中的指定版本。"""
+    with closing(_get_profile_db()) as conn:
+        row = conn.execute("SELECT version FROM memory_revision WHERE scope = ?", (scope,)).fetchone()
         return int(row[0]) if row else 0
 
 
-def _advance_generation() -> None:
-    version = memory_generation() + 1
-    with closing(sqlite3.connect(str(DB_PATH))) as conn, conn:
-        conn.execute("REPLACE INTO memory_revision VALUES (?, ?)", (COLLECTION, version))
+def memory_generation() -> int:
+    """读取知识删除版本，供旧后台任务校验。"""
+    return _generation(COLLECTION)
+
+
+def memory_cache_generation() -> int:
+    """读取知识写入版本，隔离变更前仍在返回的缓存结果。"""
+    return _generation(COLLECTION + ":cache")
+
+
+def _advance_generation(scope: str | None = None) -> None:
+    """在写事务中原子推进版本，不做跨连接的先读后写。"""
+    with closing(_get_profile_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            INSERT INTO memory_revision (scope, version) VALUES (?, 1)
+            ON CONFLICT(scope) DO UPDATE SET version = version + 1
+        """, (scope or COLLECTION,))
 
 
 
@@ -149,7 +162,10 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
     with _mutation_lock:
         if expected_generation is not None and expected_generation != memory_generation():
             return 0
-        return _save_research(topic, content, sources, infer, user_id)
+        written = _save_research(topic, content, sources, infer, user_id)
+        if written:
+            _advance_generation(COLLECTION + ":cache")
+        return written
 
 
 def _save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
@@ -220,7 +236,7 @@ DECAY_RATE = 0.02
 
 def _age_days(created_at: str | None) -> float:
     """把 Mem0 的 created_at 字符串转成"距今多少天"。"""
-    if not created_at:
+    if not isinstance(created_at, str) or not created_at:
         return 0.0
     try:
         dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
@@ -237,7 +253,12 @@ def search_research(
     user_id: str = USER_ID,
 ) -> list[dict]:
     """按语义相似度返回相关记忆。"""
-    key = f"mem:{memory_generation()}:{user_id}:{query}:{limit}:{include_old}:{min_score}"
+    try:
+        version = (memory_generation(), memory_cache_generation())
+    except Exception:
+        logger.warning("记忆版本不可用，本轮跳过长期记忆")
+        return []
+    key = f"mem:{COLLECTION}:{version}:{user_id}:{query}:{limit}:{include_old}:{min_score}"
     cached = cache_get(key)
     if cached is not None:
         return cached
@@ -257,8 +278,11 @@ def search_research(
         if not isinstance(h, dict):
             continue
         meta = h.get("metadata") or {}
-        semantic = (h.get("score_details") or {}).get("semantic_score", h.get("score", 0))
-        if semantic < min_score:
+        try:
+            semantic = float((h.get("score_details") or {}).get("semantic_score", h.get("score", 0)))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(semantic) or semantic < min_score:
             continue
         age = _age_days(h.get("created_at") or meta.get("created_at"))
         if age > DECAY_DAYS and not include_old:
@@ -276,6 +300,10 @@ def search_research(
         })
     out.sort(key=lambda x: x["score"], reverse=True)
     result = out[:limit]
+    for hit in result:
+        entity = hit["entity"]
+        if entity["topic"] and not entity["sources"]:
+            entity["sources"] = load_topic_sources(entity["topic"])[0]
     cache_set(key, result, ttl=60)
     return result
 
@@ -334,6 +362,14 @@ def _get_profile_db() -> sqlite3.Connection:
                             CREATE TABLE IF NOT EXISTS profile_revision (
                                 user_id TEXT PRIMARY KEY,
                                 version INTEGER NOT NULL
+                            )
+                        """)
+                        conn.execute("CREATE TABLE IF NOT EXISTS memory_revision (scope TEXT PRIMARY KEY, version INTEGER NOT NULL)")
+                        conn.execute("""
+                            CREATE TABLE IF NOT EXISTS topic_sources (
+                                scope TEXT NOT NULL, topic TEXT NOT NULL,
+                                sources TEXT NOT NULL DEFAULT '[]', updated_at REAL NOT NULL DEFAULT 0,
+                                PRIMARY KEY (scope, topic)
                             )
                         """)
                         conn.execute(f"PRAGMA user_version = {_PROFILE_SCHEMA_VERSION}")
@@ -395,44 +431,37 @@ def delete_profile(key: str, user_id: str = USER_ID) -> int:
 
 
 def _get_topic_db() -> sqlite3.Connection:
-    """主题来源表（与 user_profile 同库，避免再多一个 db 文件）。"""
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS topic_sources (
-            scope      TEXT NOT NULL,
-            topic      TEXT NOT NULL,
-            sources    TEXT NOT NULL DEFAULT '[]',
-            updated_at REAL NOT NULL DEFAULT 0,
-            PRIMARY KEY (scope, topic)
-        )
-    """)
-    return conn
+    """复用统一的本地 schema 初始化，返回主题来源连接。"""
+    return _get_profile_db()
 
 
 def save_topic_sources(topic: str, sources: list[str], scope: str | None = None) -> None:
     """写入主题来源。"""
     if not sources:
         return
-    conn = _get_topic_db()
-    try:
+    with closing(_get_topic_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute("SELECT sources FROM topic_sources WHERE scope = ? AND topic = ?",
+                                (scope or COLLECTION, topic)).fetchone()
+        try:
+            old = json.loads(existing[0]) if existing else []
+        except (ValueError, TypeError):
+            old = []
+        combined = list(dict.fromkeys([*(old if isinstance(old, list) else []), *sources]))
         conn.execute(
             "REPLACE INTO topic_sources (scope, topic, sources, updated_at) VALUES (?, ?, ?, ?)",
-            (scope or COLLECTION, topic, json.dumps(sources, ensure_ascii=False), time.time()),
+            (scope or COLLECTION, topic, json.dumps(combined, ensure_ascii=False), time.time()),
         )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def load_topic_sources(topic: str, scope: str | None = None) -> tuple[list[str], float]:
     """读主题来源，返回 `(sources, updated_at)`，没有则 `([], 0.0)`。"""
     try:
-        conn = _get_topic_db()
-        row = conn.execute(
-            "SELECT sources, updated_at FROM topic_sources WHERE scope = ? AND topic = ?",
-            (scope or COLLECTION, topic),
-        ).fetchone()
-        conn.close()
+        with closing(_get_topic_db()) as conn:
+            row = conn.execute(
+                "SELECT sources, updated_at FROM topic_sources WHERE scope = ? AND topic = ?",
+                (scope or COLLECTION, topic),
+            ).fetchone()
     except Exception as exc:
         logger.warning("主题来源读取失败（降级为空）: %s", exc)
         return [], 0.0

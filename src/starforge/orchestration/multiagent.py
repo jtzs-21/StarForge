@@ -216,7 +216,7 @@ def _own_messages(messages: list) -> list:
 
 
 def _memory_variant(state) -> bool:
-    """判断是否优先复用相关记忆，工具仍可用于补证。"""
+    """这一轮该不该用「记忆回答版」（无搜索工具 + 记忆版提示词）。"""
     if not _hist_field(state, "memory_high"):
         return False
     return declared_parts(_hist_field(state, "messages") or []) <= 1
@@ -636,6 +636,10 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
 
 async def memory_postprocess_node(state: AgentState) -> dict:
     """记忆后处理：LLM 判断是新增、更新还是跳过。"""
+    if _use_memory_agent(state):
+        # 本轮答案就是复用记忆写出来的，再沉淀一次只会把已有内容重复提交给 mem0
+        # （日志里的「抽取无新增条目」就是这么来的）。b301982 曾删掉这个短路。
+        return {"save_type": "skip", "profiles": []}
     llm = _build_llm(thinking=False)
     old_text = state.old_memory
 

@@ -103,6 +103,9 @@ export function emptyStats(): UsageStats {
  * - error：异常，追加到正文末尾。
  */
 export interface StreamFrame {
+  done?: boolean
+  answer?: string
+  request_id?: string
   status?: string
   delta?: string
   /**

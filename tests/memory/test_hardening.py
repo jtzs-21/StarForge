@@ -23,15 +23,44 @@ def test_memory_initialization_failure_is_optional(monkeypatch):
     assert M.search_research("木星") == []
 
 
-def test_mem0_noop_does_not_fall_back_to_raw_insert(monkeypatch):
+def test_mem0_empty_results_falls_back_to_raw_insert(monkeypatch):
+    """抽不到东西就 infer=False 原文入库（b301982 之前的既有做法，后被删掉）。
+
+    现场指纹：灶神星首次提问却一条没存进去，日志只有
+    `Error parsing extraction response: Expecting ',' delimiter` +
+    「抽取无新增条目——判定为重复或已存在」——mem0 抽到坏 JSON 只返回空
+    results，被当成「重复」静默丢弃。
+    """
     calls = []
+
     class Memory:
         def add(self, text, **kwargs):
             calls.append(kwargs)
-            return {"results": []}
+            if kwargs.get("infer") is not False:
+                return {"results": []}
+            return {"results": [{"id": "1", "memory": text, "event": "ADD"}]}
+
     monkeypatch.setattr(M, "_get_memory", lambda: Memory())
-    assert M.save_research("木星", "木星大红斑是一种巨型反气旋风暴。") == 0
-    assert len(calls) == 1 and calls[0]["infer"] is True
+    assert M.save_research("灶神星", "灶神星是主小行星带中质量第二大的天体。") == 1
+    assert [c["infer"] for c in calls] == [True, False], \
+        f"空 results 应降级 infer=False 原文入库，实际 {[(c['infer']) for c in calls]}"
+
+
+def test_extracted_result_does_not_fall_back(monkeypatch):
+    """抽到东西就正常入库，不得再原文补一份（否则同一段存两遍）。"""
+    calls = []
+
+    class Memory:
+        def add(self, text, **kwargs):
+            calls.append(kwargs)
+            if kwargs.get("infer") is False:
+                raise AssertionError("已抽出条目，不应再降级原文入库")
+            return {"results": [{"id": "1", "memory": "灶神星是矮行星候选体", "event": "ADD"}]}
+
+    monkeypatch.setattr(M, "_get_memory", lambda: Memory())
+    assert M.save_research("灶神星", "灶神星是主小行星带中质量第二大的天体。") == 1
+    assert [c["infer"] for c in calls] == [True]
+
 
 
 def test_memory_counts_only_add_and_update_events(monkeypatch):

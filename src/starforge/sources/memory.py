@@ -168,6 +168,11 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
         return written
 
 
+def _count_events(result) -> int:
+    return sum(1 for item in (result or {}).get("results", [])
+               if item.get("event") in ("ADD", "UPDATE"))
+
+
 def _save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
                    infer: bool = True, user_id: str = USER_ID) -> int:
     """存研究结论，返回实际新增和更新条数。"""
@@ -199,9 +204,20 @@ def _save_research(topic: str, content: str | list[str], sources: list[str] | No
                     infer=infer,
                     prompt=_EXTRACT_INSTRUCTIONS,
                 )
-                added = sum(1 for item in (result or {}).get("results", [])
-                            if item.get("event") in ("ADD", "UPDATE"))
-                if infer and added == 0:
+                added = _count_events(result)
+                if infer and not (result or {}).get("results"):
+                    # 抽不到东西就绕过抽取，原文直接入库。b301982 曾把这段兜底删掉，
+                    # 于是 mem0 抽到坏 JSON（只 logger.error 后返回空 results）时知识被
+                    # 当成「重复」静默丢弃——实测「灶神星」首次提问一条都没存进去。
+                    result = mem.add(text, user_id=user_id, metadata={"topic": topic}, infer=False)
+                    added = _count_events(result)
+                    if added:
+                        logger.info("记忆沉淀：抽取无产出，已原文入库（主题「%s」，%d 字 → %d 条）",
+                                    topic, len(text), added)
+                    else:
+                        logger.info("记忆沉淀：抽取无新增条目（主题「%s」，%d 字）——判定为重复或已存在",
+                                    topic, len(text))
+                elif infer and added == 0:
                     logger.info("记忆沉淀：抽取无新增条目（主题「%s」，%d 字）——判定为重复或已存在",
                                 topic, len(text))
                 written += added

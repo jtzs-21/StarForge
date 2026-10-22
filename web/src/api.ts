@@ -18,7 +18,9 @@ async function checked(resp: Response): Promise<Response> {
 
 async function getJson<T>(url: string): Promise<T> {
   const resp = await checked(await fetch(url, { headers: authHeaders() }))
-  return await resp.json() as T
+  const data = await resp.json() as T & { error?: string | null }
+  if (data && typeof data === 'object' && data.error) throw new Error(String(data.error))
+  return data
 }
 
 export function parseFrame(block: string): StreamFrame | null {
@@ -28,6 +30,28 @@ export function parseFrame(block: string): StreamFrame | null {
   const frame: unknown = JSON.parse(data)
   if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
     throw new Error('服务器返回了无效的流式事件')
+  }
+  const obj = frame as Record<string, unknown>
+  for (const key of ['status', 'delta', 'thinking', 'notice', 'reset', 'error', 'answer', 'request_id']) {
+    if (key in obj && typeof obj[key] !== 'string') throw new Error('流式事件字段类型错误：' + key)
+  }
+  if ('done' in obj && (obj.done !== true || typeof obj.answer !== 'string')) {
+    throw new Error('服务器缺少有效的最终回答')
+  }
+  const finiteNumber = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0
+  if ('tool_time' in obj && !finiteNumber(obj.tool_time)) throw new Error('工具耗时字段无效')
+  if ('usage' in obj) {
+    const u = obj.usage as Record<string, unknown> | null
+    if (!u || typeof u !== 'object' || !['input', 'output', 'gen_ms'].every(k => finiteNumber(u[k]))) {
+      throw new Error('模型用量字段无效')
+    }
+  }
+  if ('tool_result' in obj) {
+    const t = obj.tool_result as Record<string, unknown> | null
+    if (!t || typeof t !== 'object' || typeof t.ok !== 'boolean'
+      || !['name', 'label', 'summary'].every(k => typeof t[k] === 'string')) {
+      throw new Error('工具结果字段无效')
+    }
   }
   return frame as StreamFrame
 }
@@ -56,6 +80,7 @@ export async function* askStream(
       buf += done ? decoder.decode() : decoder.decode(value, { stream: true })
       let boundary: RegExpExecArray | null
       while ((boundary = /\r?\n\r?\n/.exec(buf))) {
+        if (boundary.index > 4_000_000) throw new Error('流式事件过大')
         const frame = parseFrame(buf.slice(0, boundary.index))
         buf = buf.slice(boundary.index + boundary[0].length)
         if (!frame) continue
@@ -65,7 +90,10 @@ export async function* askStream(
         if (completed || failed) return
       }
       if (buf.length > 4_000_000) throw new Error('流式事件过大')
-      if (done) break
+      if (done) {
+        if (buf.trim()) throw new Error('连接提前结束，最后一条事件不完整')
+        break
+      }
     }
     if (!completed && !failed) throw new Error('连接提前结束，回答可能不完整，请重试')
   } finally {

@@ -86,6 +86,67 @@ test('delete failures and access token are checked explicitly', async () => {
   sessionStorage.removeItem('starforge_api_token')
 })
 
+test('stream protocol rejects wrong field types and fake completion', () => {
+  for (const frame of [
+    { delta: {} }, { done: 'yes', answer: 'bad' }, { done: true },
+    { usage: { input: -1, output: 1, gen_ms: 1 } },
+    { tool_time: '100' }, { tool_result: { ok: 'false' } },
+  ]) assert.throws(() => api.parseFrame('data: ' + JSON.stringify(frame)))
+})
+
+test('memory service errors are not displayed as an empty library', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ memory_count: -1, error: 'memory offline' })
+  try { await assert.rejects(api.memoryApi.count(), /memory offline/) }
+  finally { globalThis.fetch = original }
+})
+
+function makeStore(overrides = {}) {
+  globalThis.localStorage = storage()
+  globalThis.sessionStorage = storage()
+  return load('store.ts', {
+    vue: { reactive: x => x, computed: fn => ({ get value() { return fn() } }) },
+    './types': load('types.ts'),
+    './api': { deleteThread: async () => {}, threadsExist: async () => ({}), ...overrides },
+  })
+}
+
+test('new question after failure sends only successful history pairs', async () => {
+  const calls = []
+  const store = makeStore({ async *askStream(text, id, signal, history) {
+    calls.push(history)
+    yield { done: true, answer: '完成' }
+  } })
+  store.curSession().messages = [
+    { role: 'user', content: '成功问题' }, { role: 'assistant', content: '成功答案' },
+    { role: 'user', content: '失败问题' }, { role: 'assistant', content: '半份', error: 'timeout' },
+  ]
+  await store.ask('新的问题')
+  assert.deepEqual(calls[0], [
+    { role: 'user', content: '成功问题' }, { role: 'assistant', content: '成功答案' },
+  ])
+})
+
+test('active session cannot be deleted before stopping generation', async () => {
+  let resume
+  const blocked = new Promise(resolve => { resume = resolve })
+  let deletes = 0
+  const store = makeStore({
+    deleteThread: async () => { deletes++ },
+    async *askStream() {
+      yield { delta: '正在回答' }
+      await blocked
+      yield { done: true, answer: '完成' }
+    },
+  })
+  const running = store.ask('q')
+  try {
+    await assert.rejects(store.removeSession(store.curSession().id), /请先停止/)
+    assert.equal(deletes, 0)
+  } finally { resume(); await running }
+  assert.equal(store.curSession().messages.at(-1).content, '完成')
+})
+
 test('regeneration sends the history prefix and uses canonical done text', async () => {
   globalThis.localStorage = storage()
   globalThis.sessionStorage = storage()

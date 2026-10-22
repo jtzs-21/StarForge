@@ -78,8 +78,11 @@ function persist(): void {
   // 裁剪只发生在 persist 里，而 persist 不在流式过程中调用，
   // 所以不会打乱流式期间用到的 messages[idx] 下标。
   for (const s of state.sessions) {
+    if (state.streaming && s.id === state.streamingThreadId) continue
     if (s.messages.length > MAX_SESSION_MESSAGES) {
-      s.messages.splice(0, s.messages.length - MAX_SESSION_MESSAGES)
+      let excess = s.messages.length - MAX_SESSION_MESSAGES
+      while (excess < s.messages.length && s.messages[excess].role !== 'user') excess++
+      s.messages.splice(0, excess)
     }
   }
   try {
@@ -143,6 +146,9 @@ export async function removeSession(id: string): Promise<void> {
   // 「界面里没有、后端还记得」的孤儿会话。
   //
   // 现在失败会抛出去，调用方负责提示；本地状态不动，会话还在列表里，可以重试。
+  if (state.streaming && state.streamingThreadId === id) {
+    throw new Error('请先停止该会话的生成，再删除会话')
+  }
   await deleteThread(id)
   state.sessions = state.sessions.filter(x => x.id !== id)
   persist()
@@ -197,6 +203,17 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
 
   abortC = new AbortController()
   try {
+    const prefix = history ?? s.messages.slice(0, idx - 1)
+    if (history !== undefined || prefix.some(m => m.error || m.stopped)) {
+      history = []
+      for (let i = 0; i + 1 < prefix.length; i++) {
+        const user = prefix[i], assistant = prefix[i + 1]
+        if (user.role === 'user' && assistant.role === 'assistant' && !assistant.error && !assistant.stopped) {
+          history.push(user, assistant)
+          i++
+        }
+      }
+    }
     for await (const f of askStream(text, s.id, abortC.signal,
       history?.map(({ role, content }) => ({ role, content })))) {
       if (f.done) {

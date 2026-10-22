@@ -187,22 +187,22 @@ async def _assert_edges():
 
     g = await build_multiagent(checkpointer=InMemorySaver())
     edges = [(e.source, e.target) for e in g.get_graph().edges]
-    assert [t for s, t in edges if s == "reviewer"] == ["postprocess"]
-    assert {t for s, t in edges if s == "postprocess"} == {"__end__"}
+    # 评审只出建议、不打回 —— 重跑会让研究员重新联网，且被否决那轮的正文已经流出去了
+    assert [t for s, t in edges if s == "reviewer"] == ["memory_postprocess"]
+    assert {t for s, t in edges if s == "memory_postprocess"} == {"profile_updater"}
     # 评审标准按路由分流：observe/data/chat 不过评审，直接沉淀
     from starforge.orchestration.multiagent import AgentState, route_after_compose
     for route in ("observe", "data", "chat"):
         s = AgentState(request="x", next=route)
-        assert route_after_compose(s) == "postprocess", f"{route} 不该接评审"
+        assert route_after_compose(s) == "memory_postprocess", f"{route} 不该接评审"
     for route in ("research", "teach", "person"):
         s = AgentState(request="x", next=route)
-        from starforge.config import settings
-        assert route_after_compose(s) == ("reviewer" if settings.online_review else "postprocess")
+        assert route_after_compose(s) == "reviewer", f"{route} 应接评审"
     # 拒绝不沉淀记忆
     assert route_after_compose(AgentState(request="x", next="refuse")) == "__end__"
     # 记忆高置信命中 → 跳过评审（评审要求真实依据，而记忆版报告本就不该联网取证）
     assert route_after_compose(AgentState(request="x", next="research",
-                                          memory_high=True)) == "postprocess"
+                                          memory_high=True)) == "memory_postprocess"
 
 
 def test_teach_and_person_go_through_reviewer():
@@ -221,7 +221,9 @@ async def _assert_team_edges():
     # 五个专家 + 闲聊 + 守门员都只在团队子图里，**不再是主图节点**
     for name in _TEAM_WORKERS:
         assert name not in nodes, f"{name} 不该再是主图节点"
-    assert {"team", "compose", "reviewer", "postprocess", "summarize", "begin_turn"} <= nodes, sorted(nodes)
+    assert {"team", "compose", "reviewer", "memory_postprocess",
+            "profile_updater", "summarize",
+            "begin_turn"} <= nodes, sorted(nodes)
     edges = [(e.source, e.target) for e in g.get_graph().edges]
     # 主链路：整句安全门 → team → 组装 → 决定过不过评审。
     # 安全门必须在 team **之前**：整句判定要绕开拆解（见 safety_gate_node 的说明）。
@@ -231,7 +233,7 @@ async def _assert_team_edges():
     assert {t for s, t in edges if s == "safety_gate"} == {"refuse", "team"}
     assert ("refuse", "__end__") in edges, "拒绝必须直接结束，不沉淀记忆"
     assert ("team", "compose") in edges
-    assert {t for s, t in edges if s == "compose"} == {"__end__", "reviewer", "postprocess"}
+    assert {t for s, t in edges if s == "compose"} == {"__end__", "reviewer", "memory_postprocess"}
 
 
 def test_team_subgraph_is_wired_and_experts_are_workers():

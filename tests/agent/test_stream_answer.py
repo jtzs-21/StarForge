@@ -343,7 +343,7 @@ def test_memory_subagent_usage_is_not_billed_to_the_answer():
     """记忆子 Agent 的用量是后台沉淀的开销，不该算进这次回答。"""
     m = _Msg(usage_metadata=_USAGE)
     events = asyncio.run(_collect([
-        (("memory_creator:run-1",), "messages", (m, {})),
+        (("memory_creator:run-1",), (m, {})),
         _usage_event(**_USAGE),
     ]))
     assert len([ev for ev in events if ev.get("usage")]) == 1, "记忆子 Agent 的用量被算进来了"

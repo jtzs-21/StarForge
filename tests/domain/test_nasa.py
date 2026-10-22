@@ -221,29 +221,34 @@ def test_nasa_client_disables_environment_proxy_and_is_closed(monkeypatch):
         nasa._client.cache_clear()
 
 
-@pytest.mark.parametrize("background_fails", [False, True])
-def test_app_shutdown_closes_nasa_even_when_background_cleanup_fails(monkeypatch, background_fails):
+@pytest.mark.parametrize("warm_cancel_fails", [False, True])
+def test_app_shutdown_closes_nasa_even_when_background_cleanup_fails(monkeypatch, warm_cancel_fails):
+    """关闭时必须释放 NASA 连接池，前面的清理动作失败也不能挡掉。"""
     import asyncio
     from starforge.api import app, lifespan
-    from starforge.orchestration import multiagent
+    import starforge.api as api_mod
 
     calls = []
     monkeypatch.setattr(type(settings), "validate_web", lambda _: [])
-    async def cleanup():
-        calls.append("background")
-        if background_fails:
-            raise RuntimeError("cleanup error")
-    monkeypatch.setattr(multiagent, "close_background_tasks", cleanup)
+
+    class FakeTask:
+        done = staticmethod(lambda: False)
+
+        @staticmethod
+        def cancel():
+            calls.append("warm")
+            if warm_cancel_fails:
+                raise RuntimeError("cleanup error")
+
     monkeypatch.setattr(nasa, "close_client", lambda: calls.append("nasa"))
+
     async def run():
         async with lifespan(app):
             assert calls == []
-    if background_fails:
-        with pytest.raises(RuntimeError, match="cleanup error"):
-            asyncio.run(run())
-    else:
-        asyncio.run(run())
-    assert calls == ["background", "nasa"]
+            api_mod._warm_task = FakeTask()
+
+    asyncio.run(run())          # 清理动作抛错也应被吞掉，不让它挡住后续释放
+    assert calls == ["warm", "nasa"]
 
 
 def test_neo_feed_returns_events_for_requested_date(mock_nasa):

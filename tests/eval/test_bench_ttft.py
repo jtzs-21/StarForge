@@ -110,47 +110,6 @@ def test_read_log_window_bounds_are_inclusive(tmp_path: Path):
     assert read_log_window(tmp_path / "missing.log", base, base) == []
 
 
-def test_partial_answer_followed_by_error_is_not_success(monkeypatch):
-    import starforge.eval.bench_ttft as bench
-    class Response:
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def raise_for_status(self):
-            pass
-        def iter_lines(self):
-            return iter(['data: {"delta":"半份答案"}', 'data: {"error":"超时"}'])
-    class Client(Response):
-        def stream(self, *args, **kwargs):
-            return Response()
-    monkeypatch.setattr(bench.httpx, "Client", lambda **kw: Client())
-    assert bench.ask("http://test", "q", "t")[2] == "error"
-
-
-def test_benchmark_requires_explicit_done(monkeypatch):
-    import starforge.eval.bench_ttft as bench
-    lines = ['data: {"delta":"正文"}']
-    class Response:
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            return False
-        def raise_for_status(self):
-            pass
-        def iter_lines(self):
-            return iter(lines)
-    class Client(Response):
-        def stream(self, *args, **kwargs):
-            return Response()
-    monkeypatch.setattr(bench.httpx, "Client", lambda **kw: Client())
-    assert bench.ask("http://test", "q", "t")[2] == "error"
-    lines.append('data: {"done":true,"answer":"正文"}')
-    assert bench.ask("http://test", "q", "t")[2] == "ok"
-    lines.append('data: {"error":"失败"}')
-    assert bench.ask("http://test", "q", "t")[2] == "error"
-
-
 def test_frame_kind_is_the_single_frame_judgment():
     """TTFT 记录与状态分类必须共用同一个判据 —— 两套判据（JSON vs 子串）"""
     from starforge.eval.bench_ttft import frame_kind

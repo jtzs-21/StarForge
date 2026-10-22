@@ -1,7 +1,7 @@
 import { computed, reactive } from 'vue'
 import { askStream, deleteThread, threadsExist } from './api'
 import { emptyStats } from './types'
-import type { Message, Session, ToolResult } from './types'
+import type { Session, ToolResult } from './types'
 
 const LS_KEY = 'starforge_sessions'
 const THREAD_KEY = 'starforge_thread'
@@ -33,7 +33,6 @@ export const state = reactive({
     const s = mkId(); sessionStorage.setItem(THREAD_KEY, s); return s
   })(),
   streaming: false,
-  streamingThreadId: '',
   stopped: false,
   /** 当前这一轮是否已经收到过正文（没收够之前显示状态行而不是空气泡） */
   hasContent: false,
@@ -78,11 +77,8 @@ function persist(): void {
   // 裁剪只发生在 persist 里，而 persist 不在流式过程中调用，
   // 所以不会打乱流式期间用到的 messages[idx] 下标。
   for (const s of state.sessions) {
-    if (state.streaming && s.id === state.streamingThreadId) continue
     if (s.messages.length > MAX_SESSION_MESSAGES) {
-      let excess = s.messages.length - MAX_SESSION_MESSAGES
-      while (excess < s.messages.length && s.messages[excess].role !== 'user') excess++
-      s.messages.splice(0, excess)
+      s.messages.splice(0, s.messages.length - MAX_SESSION_MESSAGES)
     }
   }
   try {
@@ -146,9 +142,6 @@ export async function removeSession(id: string): Promise<void> {
   // 「界面里没有、后端还记得」的孤儿会话。
   //
   // 现在失败会抛出去，调用方负责提示；本地状态不动，会话还在列表里，可以重试。
-  if (state.streaming && state.streamingThreadId === id) {
-    throw new Error('请先停止该会话的生成，再删除会话')
-  }
   await deleteThread(id)
   state.sessions = state.sessions.filter(x => x.id !== id)
   persist()
@@ -162,7 +155,7 @@ export async function removeSession(id: string): Promise<void> {
  *
  * `appendUser=false` 用于重试：那条用户消息已经在会话里了，不能再加一条。
  */
-export async function ask(text: string, appendUser = true, history?: Message[]): Promise<void> {
+export async function ask(text: string, appendUser = true): Promise<void> {
   if (state.streaming) return
   const s = curSession()
 
@@ -173,8 +166,6 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
   }
 
   state.streaming = true
-  state.streamingThreadId = s.id
-  let completed = false
   state.stopped = false
   state.hasContent = false
   state.status = '正在分析你的问题…'
@@ -192,38 +183,10 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
   // 直接改本地原始对象不会触发视图更新（reactive 是 Proxy，不追踪原对象）。
   const idx = s.messages.length
   s.messages.push({ role: 'assistant', content: '', ts: Date.now() })
-  let pendingText = ''
-  let renderTimer: ReturnType<typeof setTimeout> | undefined
-  function flushText(): void {
-    if (renderTimer !== undefined) clearTimeout(renderTimer)
-    renderTimer = undefined
-    if (pendingText) s.messages[idx].content += pendingText
-    pendingText = ''
-  }
 
   abortC = new AbortController()
   try {
-    const prefix = history ?? s.messages.slice(0, idx - 1)
-    if (history !== undefined || prefix.some(m => m.error || m.stopped)) {
-      history = []
-      for (let i = 0; i + 1 < prefix.length; i++) {
-        const user = prefix[i], assistant = prefix[i + 1]
-        if (user.role === 'user' && assistant.role === 'assistant' && !assistant.error && !assistant.stopped) {
-          history.push(user, assistant)
-          i++
-        }
-      }
-    }
-    for await (const f of askStream(text, s.id, abortC.signal,
-      history?.map(({ role, content }) => ({ role, content })))) {
-      if (f.done) {
-        flushText()
-        if (typeof f.answer !== 'string') throw new Error('服务器缺少最终回答')
-        s.messages[idx].content = f.answer
-        state.hasContent = true
-        completed = true
-        continue
-      }
+    for await (const f of askStream(text, s.id, abortC.signal)) {
       // 用量是**已经花掉的钱**，即使这一版正文随后被 reset 作废，账也已经记下 ——
       // 作废重规划是真实成本，抹掉它等于把重试的代价藏起来。
       if (f.usage) {
@@ -234,7 +197,6 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
         continue
       }
       if (f.reset) {
-        flushText()
         // 重规划：上一版作废。清空已显示的内容、工具行与思考，从零重来。
         s.messages[idx].content = ''
         state.toolLines = []
@@ -248,8 +210,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
           st.ttftN++
         }
         state.hasContent = true
-        pendingText += f.delta
-        if (renderTimer === undefined) renderTimer = setTimeout(flushText, 32)
+        s.messages[idx].content += f.delta
       } else if (f.notice) {
         // notice 描述的是**这条回答本身**（不是进度），所以随消息一起持久化 ———
         // 但存进独立的字段而不是拼进正文：见 types.ts 里 Message.notice 的说明。
@@ -293,9 +254,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
       s.messages[idx].error = (e as Error).message
     }
   } finally {
-    flushText()
     state.streaming = false
-    state.streamingThreadId = ''
     state.stopped = false
     state.hasContent = false
     state.status = ''
@@ -304,7 +263,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
     s.ts = Date.now()
     // 这一轮成功到达后端 → 检查点已重新写上，"上下文已过期"不再成立，撤掉标记。
     // 出错时**保留**：请求可能根本没发出去，后端那份上下文仍然是空的。
-    if (completed && !s.messages[idx]?.error) state.expired[s.id] = false
+    if (!s.messages[idx]?.error) state.expired[s.id] = false
     persist()
   }
 }
@@ -364,11 +323,10 @@ export async function regenerate(idx: number): Promise<void> {
   const ui = lastUserAtOrBefore(s, idx)
   if (ui < 0) return
   const text = s.messages[ui].content
-  const history = s.messages.slice(0, ui)
   s.messages.splice(ui + 1)   // 只保留到这条问题
   s.ts = Date.now()
   persist()
-  await ask(text, false, history)
+  await ask(text, false)
 }
 
 /**
@@ -382,11 +340,10 @@ export async function editAndResend(idx: number, text: string): Promise<void> {
   const s = curSession()
   const at = Math.min(idx, s.messages.length - 1)
   if (at < 0 || s.messages[at]?.role !== 'user') return
-  const history = s.messages.slice(0, at)
   s.messages.splice(at)
   s.ts = Date.now()
   persist()
-  await ask(text, true, history)
+  await ask(text, true)
 }
 
 /**
@@ -447,8 +404,7 @@ export function isExpired(s: Session): boolean {
 export async function refreshExpiry(): Promise<void> {
   const ids = state.sessions.map(s => s.id)
   if (!ids.length) return
-  let exists: Record<string, boolean>
-  try { exists = await threadsExist(ids) } catch { return }
+  const exists = await threadsExist(ids)
   for (const id of ids) {
     if (id in exists) state.expired[id] = !exists[id]
   }

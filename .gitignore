@@ -5,8 +5,6 @@ build/
 dist/
 wheels/
 *.egg-info
-.pytest_cache/
-.pytest-tmp/
 
 # Virtual environments
 .venv
@@ -33,3 +31,6 @@ _mem_backup.json
 web/node_modules/
 web/dist/
 web/.smoke/
+
+# pytest --basetemp 产物（本机 Temp 目录无权限时用）
+.pytest-tmp/

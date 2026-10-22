@@ -54,13 +54,9 @@ async function openTopic(topic: string) {
 
 async function removeTopic(topic: string) {
   if (!confirm(`删除主题「${topic}」下的全部记忆？不可恢复。`)) return
-  try {
-    await memoryApi.deleteTopic(topic)
-    opened.value = null
-    await refresh()
-  } catch (e) {
-    error.value = (e as Error).message
-  }
+  await memoryApi.deleteTopic(topic)
+  opened.value = null
+  await refresh()
 }
 
 async function removeProfile(p: MemoryProfile) {

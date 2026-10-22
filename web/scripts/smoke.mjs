@@ -124,14 +124,6 @@ async function installStreamStub(page, frames = DEFAULT_FRAMES, delay = 200) {
               }
             })
           }
-          if (!frames.some(f => f.error || f.done) && !signal?.aborted) {
-            let answer = ''
-            for (const frame of frames) {
-              if (frame.reset) answer = ''
-              if (frame.delta) answer += frame.delta
-            }
-            c.enqueue(enc.encode('data: ' + JSON.stringify({ done: true, answer }) + SEP))
-          }
           c.close()
         },
       })

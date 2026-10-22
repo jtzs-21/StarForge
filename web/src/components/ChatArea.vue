@@ -15,7 +15,6 @@ const emit = defineEmits<{ (e: 'toggle-sidebar'): void }>()
 const scroller = ref<HTMLElement | null>(null)
 
 const messages = computed<Message[]>(() => curSession().messages)
-const streamingHere = computed(() => state.streaming && state.streamingThreadId === curSession().id)
 const shortId = computed(() => curSession().id.slice(0, 8))
 
 /**
@@ -40,7 +39,7 @@ interface Row { m: Message; i: number }
 const rows = computed<Row[]>(() => {
   const list = messages.value
   let n = list.length
-  if (streamingHere.value && !state.hasContent) {
+  if (state.streaming && !state.hasContent) {
     const last = list[n - 1]
     if (last && last.role === 'assistant' && !last.content) n -= 1
   }
@@ -196,6 +195,18 @@ function fill(q: string): void {
   state.draft = q
 }
 
+/**
+ * 内容一变就贴到底。
+ *
+ * 用 watch + nextTick 而不是在模板里调 scroll：渲染期间读 scrollHeight
+ * 会强制同步布局（layout thrashing）。deep 是必需的——流式时是往同一
+ * 个 message 对象里累加 content，不 deep 就监听不到。
+ */
+watch(messages, async () => {
+  await nextTick()
+  const el = scroller.value
+  if (el) el.scrollTop = el.scrollHeight
+}, { deep: true })
 </script>
 
 <template>
@@ -260,7 +271,7 @@ function fill(q: string): void {
           :message="row.m"
           :index="row.i"
           :print-target="state.printIdx === row.i"
-          :streaming="streamingHere && row.m.role === 'assistant' && row.i === rows[rows.length - 1].i"
+          :streaming="state.streaming && row.m.role === 'assistant' && row.i === rows[rows.length - 1].i"
           @copy="onCopy"
           @regen="regenerate"
           @resend="editAndResend"
@@ -269,7 +280,7 @@ function fill(q: string): void {
         />
 
         <!-- 正文到达前先显示思考态：避免用户对着空气泡等十几秒 -->
-        <div v-if="streamingHere && !state.hasContent" class="chat-thinking">
+        <div v-if="state.streaming && !state.hasContent" class="chat-thinking">
           <div class="chat-thinking-avatar" aria-hidden="true">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="9" />

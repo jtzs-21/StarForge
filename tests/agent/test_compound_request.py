@@ -170,11 +170,11 @@ def _declare(parts):
     return MA.declare_parts.func(parts=parts, tool_call_id="d1")
 
 
-def test_declare_parts_rejects_excess_without_silently_dropping_tasks():
-    """超额计划必须重新规划，不能只执行前几个部分。"""
+def test_declare_parts_clamps_to_max_subtasks():
+    """模型幻觉出十几个部分时夹到上限：这个数是流式层压不压制的开关，越界会让它抖。"""
     plan = [{"worker": "researcher", "task": f"任务{i}"} for i in range(9)]
-    result = _declare(plan)
-    assert isinstance(result, str) and "不能截断" in result
+    cmd = _declare(plan)
+    assert len(cmd.update["plan"]) == MA.MAX_SUBTASKS, cmd.update["plan"]
     assert MA.declared_parts([_declared(99)]) == MA.MAX_SUBTASKS
 
 
@@ -197,10 +197,11 @@ def test_declare_parts_falls_back_instead_of_erroring_on_a_bad_plan():
     assert isinstance(_declare([{"worker": "researcher", "task": ""}]), str)
     assert isinstance(_declare([{"worker": "researcher", "task": "只有一个"}]),
                       str), "只有一个合法部分时不该发车"
-    result = _declare([{"worker": "researcher", "task": "甲"},
-                       {"worker": "不存在", "task": "乙"},
-                       {"worker": "observer", "task": "丙"}])
-    assert isinstance(result, str) and "不要省略任务" in result
+    # 三个里坏一个 → 剩两个仍能发车
+    cmd = _declare([{"worker": "researcher", "task": "甲"},
+                    {"worker": "不存在", "task": "乙"},
+                    {"worker": "observer", "task": "丙"}])
+    assert [p["worker"] for p in cmd.update["plan"]] == ["researcher", "observer"]
 
 
 # ── 合成 ──────────────────────────────────────────────────────────────────
@@ -349,7 +350,7 @@ class _ScriptedChat(BaseChatModel):
         text = self._text(messages)
         self.prompts.append(text)
         if "你是 StarForge 的安全门" in text:
-            self.gate_prompts.append("\n".join(str(m.content) for m in messages))
+            self.gate_prompts.append(text)
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.gate))])
         if _SUP_MARK in text:
             i = min(self.calls, len(self.script) - 1)

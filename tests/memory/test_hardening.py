@@ -82,3 +82,31 @@ def test_count_uses_aggregate_not_truncated_rows():
             assert "limit" not in kwargs
             return [{"count(*)": 20000}]
     assert M.store.count(Client()) == 20000
+
+
+def test_expired_memory_is_demoted_not_dropped(monkeypatch):
+    """超期记忆只降权、不丢弃。
+
+    硬过滤（`age > 30 and not include_old: continue`）会让「黑洞怎么形成」这类
+    稳定知识永久不可见 —— 实测库里 25 条黑洞记忆全部被挡在门外，问答只能联网。
+    """
+    from datetime import date, timedelta
+
+    old = (date.today() - timedelta(days=90)).isoformat()
+
+    class Memory:
+        def search(self, *args, **kwargs):
+            return {"results": [{
+                "memory": "黑洞形成的核心是引力战胜一切支撑力的必然结局。",
+                "metadata": {"topic": "黑洞的形成机制", "created_at": old},
+                "score_details": {"semantic_score": 0.9},
+            }]}
+
+    monkeypatch.setattr(M, "_get_memory", lambda: Memory())
+    monkeypatch.setattr(M, "cache_get", lambda _: None)
+    monkeypatch.setattr(M, "cache_set", lambda *a, **kw: None)
+    monkeypatch.setattr(M, "load_topic_sources", lambda _: ([], None))
+
+    hits = M.search_research("黑洞怎么形成", min_score=0.75)
+    assert len(hits) == 1, "超期记忆被直接丢弃了"
+    assert 0 < hits[0]["score"] < 0.9, "超期记忆没有被降权"

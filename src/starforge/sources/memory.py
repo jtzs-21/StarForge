@@ -199,8 +199,12 @@ def _save_research(topic: str, content: str | list[str], sources: list[str] | No
                     infer=infer,
                     prompt=_EXTRACT_INSTRUCTIONS,
                 )
-                written += sum(1 for item in (result or {}).get("results", [])
-                               if item.get("event") in ("ADD", "UPDATE"))
+                added = sum(1 for item in (result or {}).get("results", [])
+                            if item.get("event") in ("ADD", "UPDATE"))
+                if infer and added == 0:
+                    logger.info("记忆沉淀：抽取无新增条目（主题「%s」，%d 字）——判定为重复或已存在",
+                                topic, len(text))
+                written += added
                 break
             except Exception as exc:
                 if attempt == 2:
@@ -240,16 +244,20 @@ def _age_days(created_at: str | None) -> float:
         return 0.0
     try:
         dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-        return (datetime.now(timezone.utc) - dt).total_seconds() / 86400
     except (ValueError, TypeError):
         return 0.0
+    if dt.tzinfo is None:
+        # 「2026-07-25」这种不带时区的值，直接和 UTC 相减会抛 TypeError，
+        # 被上面的 except 吞掉后返回 0 —— 等于这类记录的时间衰减从未生效。
+        dt = dt.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400)
 
 
 def search_research(
     query: str,
     limit: int = 5,
     include_old: bool = False,
-    min_score: float = 0.75,
+    min_score: float = 0.70,
     user_id: str = USER_ID,
 ) -> list[dict]:
     """按语义相似度返回相关记忆。"""
@@ -286,8 +294,8 @@ def search_research(
             continue
         age = _age_days(h.get("created_at") or meta.get("created_at"))
         if age > DECAY_DAYS and not include_old:
-            continue
-        if age > DECAY_DAYS:
+            # 超期记忆只降权、不丢弃。硬过滤会让「黑洞怎么形成」这类稳定知识永久不可见
+            # （实测 25 条黑洞记忆全部被 30 天衰减挡在门外），而天文事实不会过期。
             semantic *= (1 - DECAY_RATE) ** (age - DECAY_DAYS)
         out.append({
             "entity": {

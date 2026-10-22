@@ -356,7 +356,9 @@ class _TeamContext(AgentMiddleware):
         messages = [SystemMessage(content=UNTRUSTED_NOTE), *self._prefix_fn(state, memory)]
         if self._own_messages:
             messages.extend(_own_messages(list(request.messages)))
-        return request.override(messages=messages, tools=request.tools)
+        # 记忆模式直接清空工具：b301982 曾改成始终保留 tools，于是「高置信记忆」退化成
+        # 只在提示词里劝「别搜」，模型照样搜。物理上不给工具才是真正的零工具 agent。
+        return request.override(messages=messages, tools=[] if memory else request.tools)
 
     def wrap_model_call(self, request, handler):
         return handler(self._rewrite(request))
@@ -676,6 +678,9 @@ async def memory_postprocess_node(state: AgentState) -> dict:
     if save_type == "skip":
         logger.info("[memory] 决策不沉淀（%s）：%s", state.next,
                     str(data.get("reason") or "").strip() or "未给理由")
+    else:
+        logger.info("[memory] 决策沉淀（%s，主题「%s」）：%s", save_type, topic,
+                    str(data.get("reason") or "").strip() or "未给理由")
     return {
         "save_type": save_type,
         "topic": topic,
@@ -817,9 +822,9 @@ def load_memory_node(state: AgentState) -> dict:
         high_score = float(cached.get("score") or 0.0)
     else:
         _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
-        memories = search_research(request, include_old=_asks_old, min_score=0.75, user_id=state.user_id)
+        memories = search_research(request, include_old=_asks_old, min_score=0.70, user_id=state.user_id)
         if not memories and any(w in request for w in ("问过", "记得", "回忆", "以前", "之前", "有没", "是否")):
-            memories = search_research(request, min_score=0.75, include_old=True, user_id=state.user_id)
+            memories = search_research(request, min_score=0.70, include_old=True, user_id=state.user_id)
         memory_text = "\n".join(_memory_excerpt(m["entity"]) for m in memories) if memories else ""
         old = memories[0]["entity"] if memories else {}
         old_memory, old_topic, memory_hits = old.get("text", ""), old.get("topic", ""), len(memories)
@@ -843,7 +848,10 @@ def load_memory_node(state: AgentState) -> dict:
     _time_sensitive = any(w in request for w in (
         "最新", "今年", "最近", "现在", "现状", "当前", "进展", "今天", "今晚",
         "明天", "明晚", "后天", "本周", "实时", "几点", "能看到", str(date.today().year)))
-    memory_high = high_score >= 0.92 and not _time_sensitive
+    # 回到 8132e8b / 15376d7 的原始判定：命中记忆（≥0.7）就走记忆版 agent，
+    # 只有时效词才强制联网。b301982 曾把门槛提到 0.92（提交说明未提及），
+    # 导致 0.83 的强相关内容也被判「未充分覆盖」而联网。
+    memory_high = high_score >= 0.7 and not _time_sensitive
 
     logger.info("%s load_memory %.2fs（L1 %s，L2 命中 %d 条）",
                 timing_prefix(*state_ids(state)), time.monotonic() - t0,

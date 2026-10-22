@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,12 +32,14 @@ USER_ID = settings.user_id
 _mem: Memory | None = None
 _mem_lock = threading.Lock()
 _mutation_lock = threading.RLock()
+_profile_schema_lock = threading.Lock()
+_PROFILE_SCHEMA_VERSION = 1
 
 
 def memory_generation() -> int:
     """读取持久化记忆版本，旧版本缓存与后台写入不得跨版本复用。"""
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with closing(sqlite3.connect(str(DB_PATH))) as conn, conn:
         conn.execute("CREATE TABLE IF NOT EXISTS memory_revision (scope TEXT PRIMARY KEY, version INTEGER NOT NULL)")
         row = conn.execute("SELECT version FROM memory_revision WHERE scope = ?", (COLLECTION,)).fetchone()
         return int(row[0]) if row else 0
@@ -44,7 +47,7 @@ def memory_generation() -> int:
 
 def _advance_generation() -> None:
     version = memory_generation() + 1
-    with sqlite3.connect(str(DB_PATH)) as conn:
+    with closing(sqlite3.connect(str(DB_PATH))) as conn, conn:
         conn.execute("REPLACE INTO memory_revision VALUES (?, ?)", (COLLECTION, version))
 
 
@@ -306,54 +309,88 @@ def delete_research(topic: str) -> int:
 
 
 def _get_profile_db() -> sqlite3.Connection:
-    """获取画像库连接（user_profile 表）。"""
-    conn = sqlite3.connect(str(DB_PATH))
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS user_profile (
-            user_id TEXT NOT NULL,
-            key TEXT NOT NULL,
-            value TEXT,
-            updated_at REAL,
-            PRIMARY KEY (user_id, key)
+    """串行首次建库并事务化迁移，热态连接只检查持久化版本。"""
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with _profile_schema_lock:
+        conn = sqlite3.connect(str(DB_PATH))
+        try:
+            if conn.execute("PRAGMA user_version").fetchone()[0] < _PROFILE_SCHEMA_VERSION:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if conn.execute("PRAGMA user_version").fetchone()[0] < _PROFILE_SCHEMA_VERSION:
+                        conn.execute("""
+                            CREATE TABLE IF NOT EXISTS user_profile (
+                                user_id TEXT NOT NULL,
+                                key TEXT NOT NULL,
+                                value TEXT,
+                                updated_at REAL,
+                                PRIMARY KEY (user_id, key)
+                            )
+                        """)
+                        cols = [r[1] for r in conn.execute("PRAGMA table_info(user_profile)").fetchall()]
+                        if "user_id" not in cols:
+                            conn.execute("ALTER TABLE user_profile ADD COLUMN user_id TEXT DEFAULT 'starforge'")
+                        conn.execute("""
+                            CREATE TABLE IF NOT EXISTS profile_revision (
+                                user_id TEXT PRIMARY KEY,
+                                version INTEGER NOT NULL
+                            )
+                        """)
+                        conn.execute(f"PRAGMA user_version = {_PROFILE_SCHEMA_VERSION}")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+
+def _profile_revision(conn: sqlite3.Connection, user_id: str) -> int:
+    """读取同一连接上的用户画像删除版本。"""
+    row = conn.execute("SELECT version FROM profile_revision WHERE user_id = ?", (user_id,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def profile_generation(user_id: str = USER_ID) -> int:
+    """获取用户画像删除版本，供本轮后台任务捕获。"""
+    with closing(_get_profile_db()) as conn:
+        return _profile_revision(conn, user_id)
+
+
+def save_profile(key: str, value: str, user_id: str = USER_ID,
+                 expected_revision: int | None = None) -> bool:
+    """事务内校验删除版本并保存画像，拒绝旧后台任务时返回 False。"""
+    with closing(_get_profile_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if expected_revision is not None and expected_revision != _profile_revision(conn, user_id):
+            return False
+        conn.execute(
+            "REPLACE INTO user_profile (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+            (user_id, key, value, time.time()),
         )
-    """)
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(user_profile)").fetchall()]
-    if "user_id" not in cols:
-        conn.execute("ALTER TABLE user_profile ADD COLUMN user_id TEXT DEFAULT 'starforge'")
-    return conn
-
-
-def save_profile(key: str, value: str, user_id: str = USER_ID) -> None:
-    """存一条用户画像（如家乡/兴趣）。"""
-    conn = _get_profile_db()
-    conn.execute(
-        "REPLACE INTO user_profile (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
-        (user_id, key, value, time.time()),
-    )
-    conn.commit()
-    conn.close()
+        return True
 
 
 def load_profiles(user_id: str = USER_ID) -> list[dict]:
     """返回全部用户画像，如 [{"key": "家乡", "value": "武汉"}, ...]。"""
-    conn = _get_profile_db()
-    rows = conn.execute(
-        "SELECT key, value FROM user_profile WHERE user_id = ?", (user_id,)
-    ).fetchall()
-    conn.close()
+    with closing(_get_profile_db()) as conn:
+        rows = conn.execute(
+            "SELECT key, value FROM user_profile WHERE user_id = ?", (user_id,)
+        ).fetchall()
     return [{"key": r[0], "value": r[1]} for r in rows]
 
 
 def delete_profile(key: str, user_id: str = USER_ID) -> int:
-    """删掉一条用户画像，返回删除行数（0 = 这个 key 本来就不在）。"""
-    conn = _get_profile_db()
-    cur = conn.execute(
-        "DELETE FROM user_profile WHERE user_id = ? AND key = ?", (user_id, key)
-    )
-    conn.commit()
-    n = cur.rowcount
-    conn.close()
-    return n
+    """原子删除画像并推进用户版本，阻止删除前的后台任务回写。"""
+    with closing(_get_profile_db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        cur = conn.execute(
+            "DELETE FROM user_profile WHERE user_id = ? AND key = ?", (user_id, key)
+        )
+        deleted = cur.rowcount
+        conn.execute("""
+            INSERT INTO profile_revision (user_id, version) VALUES (?, 1)
+            ON CONFLICT(user_id) DO UPDATE SET version = version + 1
+        """, (user_id,))
+        return deleted
 
 
 

@@ -12,16 +12,17 @@ from starforge.tools.contract import tool_failure
 
 @tool
 def nasa_apod(date: str = "") -> str:
-    """获取 NASA 每日天文图片（APOD）的标题、说明和链接。结果缓存 24 小时。"""
+    """获取 NASA APOD 的图片或视频、说明和来源，按业务日期缓存 24 小时。"""
     resolved_date = date or datetime.now(ZoneInfo("America/New_York")).date().isoformat()
-    key = f"nasa:apod:v2:{resolved_date}"
+    key = f"nasa:apod:v4:{resolved_date}"
     cached = cache_get(key)
     if cached is not None:
         return cached
     try:
         text = apod(resolved_date)
     except Exception as exc:
-        return tool_failure("NASA APOD 获取", exc, "请稍后重试或改用搜索。")
+        return tool_failure("NASA APOD 获取", exc,
+                            "本次未取得可核实的 APOD，不要把站点模板或占位图当作该日期内容。可稍后重试或改用搜索。")
     cache_set(key, text, ttl=86400)
     return text
 

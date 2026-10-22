@@ -67,6 +67,7 @@ from starforge.sources.memory import (
     save_topic_sources,
     search_research,
     memory_generation,
+    profile_generation,
 )
 from starforge.core.textutil import extract_json
 from starforge.tools.calendar_tools import get_date_info
@@ -92,6 +93,7 @@ class AgentState(BaseModel):
     old_topic: str = ""
     memory_high: bool = False
     memory_revision: int = 0
+    profile_revision: int = -1
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
     subtasks: list[dict] = Field(default_factory=list)
     subtask_answers: list[str] = Field(default_factory=list)
@@ -120,6 +122,12 @@ class TeamState(LibraryAgentState):
 def begin_turn_node(state: AgentState) -> dict:
     """每轮开始时集中重置按轮通道。"""
     revision = -1
+    profile_revision = -1
+    if _MEMORY_PERSIST:
+        try:
+            profile_revision = profile_generation(state.user_id)
+        except Exception:
+            logger.warning("画像版本不可用，本轮不保存画像", exc_info=True)
     return {
         "next": "",
         "answer": "",
@@ -134,6 +142,7 @@ def begin_turn_node(state: AgentState) -> dict:
         "route_hint": {},
         "safety_verdict": "",
         "memory_revision": revision,
+        "profile_revision": profile_revision,
     }
 
 
@@ -712,9 +721,12 @@ def profile_updater_node(state: AgentState) -> dict:
     """用户画像（L3）：每轮末尾落库。"""
     if not _MEMORY_PERSIST:
         return {}
+    if state.profile_revision < 0:
+        return {}
     for p in state.profiles:
         if isinstance(p, dict) and p.get("key") and p.get("value"):
-            save_profile(p["key"], p["value"], user_id=state.user_id)
+            save_profile(p["key"], p["value"], user_id=state.user_id,
+                         expected_revision=state.profile_revision)
     return {}
 
 

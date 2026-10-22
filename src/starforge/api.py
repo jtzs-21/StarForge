@@ -28,7 +28,11 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         from starforge.orchestration.multiagent import close_background_tasks
-        await close_background_tasks()
+        from starforge.sources.nasa import close_client
+        try:
+            await close_background_tasks()
+        finally:
+            close_client()
 
 
 app = FastAPI(title="StarForge API", lifespan=lifespan)

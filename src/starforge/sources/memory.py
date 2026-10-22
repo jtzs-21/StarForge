@@ -176,7 +176,7 @@ def _count_events(result) -> int:
 def _save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
                    infer: bool = True, user_id: str = USER_ID) -> int:
     """存研究结论，返回实际新增和更新条数。"""
-    texts = content if isinstance(content, list) else split_text(content, chunk_size=3000, chunk_overlap=0)
+    texts = content if isinstance(content, list) else split_text(content)
     mem = _get_memory()
     written = 0
     for raw in texts:

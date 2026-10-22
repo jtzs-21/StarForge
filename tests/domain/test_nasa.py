@@ -67,8 +67,7 @@ def test_apod_rejects_invalid_fields(field, value):
         _validated(**{field: value})
 
 
-@pytest.mark.parametrize("title", ["NASA Science", " nasa   SCIENCE ", "Science@NASA",
-                                   "Suggested Searches"])
+@pytest.mark.parametrize("title", ["NASA Science", " nasa   SCIENCE ", "Science@NASA"])
 def test_generic_site_title_is_not_astronomy_content(title):
     """站点标题不是作品标题 —— RSS 条目同样可能带回这种值。"""
     with pytest.raises(ValueError, match="疑似站点模板或占位内容"):

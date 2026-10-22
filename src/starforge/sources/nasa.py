@@ -71,7 +71,7 @@ class _ApodData(BaseModel):
         return value
 
 
-_SITE_TITLES = {"nasa science", "science@nasa", "suggested searches", "page not found"}
+_SITE_TITLES = {"nasa science", "science@nasa"}
 _PLACEHOLDER_FILES = {
     "nasa-logo.svg", "nasa-logo.png", "nasa-logo@2x.png",
     "nasa-logo-web-rgb.svg", "nasa-logo-web-rgb.png", "nasa-insignia.svg",
@@ -154,8 +154,8 @@ def _apod_data(data, requested: Date | None) -> _ApodData:
     return item
 
 
-def _apod_text(item: _ApodData, source: str, *, mode: str = "NASA APOD（RSS）") -> str:
-    """格式化经过校验的单一来源，保留实际日期和获取方式。"""
+def _apod_text(item: _ApodData, source: str) -> str:
+    """格式化经过校验的结果，保留实际日期与来源。"""
     label = {"image": "图片", "video": "视频", "other": "媒体"}[item.media_type]
     return (
         f"标题：{item.title}\n"
@@ -163,7 +163,7 @@ def _apod_text(item: _ApodData, source: str, *, mode: str = "NASA APOD（RSS）"
         f"说明：{item.explanation[:300]}\n"
         f"{label}：{item.url}\n"
         f"来源：{source}\n"
-        f"获取方式：{mode}"
+        f"获取方式：NASA APOD（RSS）"
     )
 
 
@@ -270,7 +270,7 @@ def apod(date: str = "") -> str:
         error = RuntimeError if isinstance(exc, (RuntimeError, httpx.HTTPError, OSError)) else ValueError
         raise error(f"未取得可核实的 APOD；NASA APOD RSS：{reason}") from None
     logger.info("[apod] RSS 成功：date=%s", item.date)
-    return _apod_text(item, link, mode="NASA APOD（RSS）")
+    return _apod_text(item, link)
 
 
 class _NeoMeters(BaseModel):

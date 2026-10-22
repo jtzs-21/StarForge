@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { ref } from 'vue'
 import ChatArea from './components/ChatArea.vue'
 import ConversationList from './components/ConversationList.vue'
 import MemoryModal from './components/MemoryModal.vue'
@@ -9,16 +9,6 @@ import { initMotion } from './motion'
 import { refreshExpiry } from './store'
 
 const showMemory = ref(false)
-const showAuth = ref(false)
-const token = ref(sessionStorage.getItem('starforge_api_token') || '')
-function openAuth(): void { showAuth.value = true }
-function saveToken(): void {
-  sessionStorage.setItem('starforge_api_token', token.value.trim())
-  showAuth.value = false
-  void refreshExpiry()
-}
-window.addEventListener('starforge-auth-required', openAuth)
-onBeforeUnmount(() => window.removeEventListener('starforge-auth-required', openAuth))
 // 窄屏下侧栏默认收起，由聊天区标题栏的按钮唤出
 const sidebarOpen = ref(false)
 
@@ -42,14 +32,6 @@ void refreshExpiry()
   <!-- 提示条同理放在布局之外：它是 fixed 定位元素，跟 .app-layout 做兄弟才靠 z-index
        （150 > 1）稳当地浮在上面。 -->
   <MotionNotice />
-  <button class="token-settings" @click="showAuth = !showAuth">访问令牌</button>
-  <form v-if="showAuth" class="token-form" @submit.prevent="saveToken">
-    <label for="api-token">服务端访问令牌（仅存当前标签页）</label>
-    <input id="api-token" v-model="token" type="password" autocomplete="off" />
-    <button type="submit">保存</button>
-    <button type="button" @click="token = ''; saveToken()">清除</button>
-    <button type="button" @click="showAuth = false">取消</button>
-  </form>
 
   <div class="app-layout">
     <ConversationList
@@ -65,16 +47,3 @@ void refreshExpiry()
        200 > 150 的次序才真的成立。 -->
   <MemoryModal v-if="showMemory" @close="showMemory = false" />
 </template>
-
-<style scoped>
-.token-settings { position: fixed; top: 12px; right: 16px; z-index: 160; }
-.token-form { position: fixed; top: 48px; right: 16px; z-index: 200; display: flex;
-  flex-wrap: wrap; gap: 8px; padding: 16px; max-width: min(360px, 90vw);
-  background: var(--color-assistant-bubble); color: var(--color-text);
-  border: 1px solid var(--color-border); border-radius: 12px; }
-.token-form label { width: 100%; }
-.token-form input { width: 100%; padding: 8px; color: var(--color-text);
-  background: var(--color-bg); border: 1px solid var(--color-border); }
-.token-form button, .token-settings { padding: 6px 10px; border: 1px solid var(--color-border);
-  border-radius: 6px; background: var(--color-assistant-bubble); color: var(--color-text); }
-</style>

@@ -11,6 +11,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "typesafe/jev-1.14"
 DEFAULT_TIMEOUT = 4.0
+# 端点没有默认值：不配就不发请求，总指挥走原路径。写死的默认地址只会在换环境时
+# 变成一条静默失败的网络调用（官方域在部分地区直接 451）。
 URL_ENV = "JEV_API_URL"
 MODEL_ENV = "JEV_MODEL"
 TIMEOUT_ENV = "JEV_TIMEOUT"

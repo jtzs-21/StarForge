@@ -16,9 +16,7 @@ class _FakeMem:
 
     def add(self, text, user_id=None, metadata=None, infer=True, prompt=None):
         self._sink.append({"text": text, "metadata": dict(metadata or {}), "infer": infer})
-        # mem0 2.0 的 add 会带 event（实测只有 "ADD"，infer 合并不走这里）；
-        # save_research 按 ADD/UPDATE 计数，缺这个字段会让写入条数恒为 0。
-        return {"results": [{"id": f"id{len(self._sink)}", "memory": text, "event": "ADD"}]}
+        return {"results": [{"id": f"id{len(self._sink)}", "memory": text}]}
 
 def _patch(monkeypatch, tmp_path, *, rows=None):
     """把 mem0 / Milvus / DB 都换掉。返回一个会收集写入的列表。"""

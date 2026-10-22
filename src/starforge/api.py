@@ -45,27 +45,22 @@ async def lifespan(app: FastAPI):
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
     from starforge.sources.memory import COLLECTION
-    from starforge.orchestration.multiagent import prepare_runtime
-    prepare_runtime()
-    # 持有引用：事件循环不会回收正在跑的任务，但裸 create_task 的结果没人引用，
-    # 静态检查与 CPython 文档都要求显式保存，避免被当成可丢弃对象。
     _warm_task = asyncio.create_task(asyncio.to_thread(_warm_apod))
     logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
     try:
         yield
     finally:
-        from starforge.orchestration.multiagent import close_background_tasks, close_runtime
-        from starforge.sources.nasa import close_client
         try:
-            await close_background_tasks()
-        finally:
-            try:
-                await close_runtime()
-            finally:
-                if _warm_task is not None and not _warm_task.done():
-                    _warm_task.cancel()
-                ask.reset_runtime()
-                close_client()
+            if _warm_task is not None and not _warm_task.done():
+                _warm_task.cancel()
+        except Exception:
+            logger.warning("APOD 预热任务取消失败", exc_info=True)
+        # NASA 的 httpx 连接池必须释放，不能被前面的取消动作挡掉。
+        try:
+            from starforge.sources.nasa import close_client
+            close_client()
+        except Exception:
+            logger.warning("NASA 客户端关闭失败", exc_info=True)
 
 
 app = FastAPI(title="StarForge API", lifespan=lifespan)
@@ -134,5 +129,5 @@ def index():
             "<p>请在 <code>web/</code> 目录执行：<code>npm install && npm run build</code></p>",
             status_code=503,
         )
-    html = page.read_text(encoding="utf-8").replace("__API_TOKEN__", "")
+    html = page.read_text(encoding="utf-8").replace("__API_TOKEN__", settings.api_token)
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})

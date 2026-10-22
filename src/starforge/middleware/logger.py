@@ -5,13 +5,10 @@ import logging.handlers
 import os
 import re
 import time
-import traceback
 from pathlib import Path
 
 from langchain.agents.middleware import AgentMiddleware, AgentState, after_model, before_model
 from langgraph.prebuilt.tool_node import ToolCallRequest
-from starforge.core.redact import redact
-from starforge.tools.contract import is_failure, tool_failure
 
 logger = logging.getLogger("starforge")
 logger.propagate = False
@@ -48,20 +45,6 @@ def state_ids(state) -> tuple[str, str]:
         str(getattr(state, "thread_id", "") or "")
 
 
-class _RedactingFilter(logging.Filter):
-    """在所有输出处理器上脱敏完整消息及异常堆栈。"""
-
-    def filter(self, record):
-        record.msg = redact(record.getMessage(), single_line=True)
-        record.args = ()
-        if record.exc_info:
-            record.exc_text = redact("".join(traceback.format_exception(*record.exc_info)))
-            record.exc_info = None
-        elif record.exc_text:
-            record.exc_text = redact(record.exc_text)
-        return True
-
-
 if not logger.handlers:
     logger.setLevel(logging.INFO)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
@@ -83,10 +66,6 @@ if not logger.handlers:
         pass
 
 
-for _handler in logger.handlers:
-    _handler.addFilter(_RedactingFilter())
-
-
 def emit_progress(event: dict) -> None:
     """往流里推一条**进度事件**（`stream_mode="custom"`）。"""
     try:
@@ -102,51 +81,44 @@ class _ToolMonitor(AgentMiddleware):
     _CONTENT_LIMIT = 2000
 
     def _start(self, request: ToolCallRequest) -> None:
-        emit_progress({"progress": "tool_start", "name": request.tool_call["name"],
-                       "tool_call_id": request.tool_call.get("id", "")})
+        emit_progress({"progress": "tool_start", "name": request.tool_call["name"]})
 
     def _record(self, request: ToolCallRequest, result, elapsed: float) -> None:
         tool_name = request.tool_call["name"]
         content = result.content if hasattr(result, "content") else str(result)
-        preview = redact(content, single_line=True)[:80]
+        preview = str(content)[:80].replace("\n", " ")
         logger.info("[tool] %s | %s → %.2fs → %s...", tool_name,
-                    redact(request.tool_call.get("args", {}), single_line=True)[:100], elapsed, preview)
+                    str(request.tool_call.get("args", {}))[:100], elapsed, preview)
         if _trajectory_recorder is not None:
             _trajectory_recorder.append(
                 (tool_name, dict(request.tool_call.get("args", {})), round(elapsed, 3)))
         emit_progress({"progress": "tool_result", "name": tool_name,
-                       "tool_call_id": request.tool_call.get("id", ""),
-                       "ok": not is_failure(str(content)), "elapsed_ms": int(elapsed * 1000),
                        "content": str(content)[:self._CONTENT_LIMIT]})
 
     def _failed(self, request: ToolCallRequest, exc: Exception) -> None:
         logger.error("[tool] %s | %s 调用异常: %s", request.tool_call["name"],
-                     redact(request.tool_call.get("args", {}), single_line=True)[:100],
-                     redact(exc, single_line=True))
-        emit_progress({"progress": "tool_result", "name": request.tool_call["name"],
-                       "tool_call_id": request.tool_call.get("id", ""), "ok": False,
-                       "content": tool_failure("执行", exc)})
+                     str(request.tool_call.get("args", {}))[:100], exc)
 
     def wrap_tool_call(self, request, handler):
         self._start(request)
-        t0 = time.perf_counter()
+        t0 = time.time()
         try:
             result = handler(request)
         except Exception as exc:
             self._failed(request, exc)
             raise
-        self._record(request, result, time.perf_counter() - t0)
+        self._record(request, result, time.time() - t0)
         return result
 
     async def awrap_tool_call(self, request, handler):
         self._start(request)
-        t0 = time.perf_counter()
+        t0 = time.time()
         try:
             result = await handler(request)
         except Exception as exc:
             self._failed(request, exc)
             raise
-        self._record(request, result, time.perf_counter() - t0)
+        self._record(request, result, time.time() - t0)
         return result
 
 

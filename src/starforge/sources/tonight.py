@@ -20,20 +20,26 @@ PLANET_BONUS = 30.0
 DSO_BONUS = 10.0
 
 
-def _dark_window(lat: float, lon: float, now: datetime) -> tuple[datetime, datetime] | None:
-    """返回未来一天中太阳低于地平线 18° 的连续时段，无暗夜返回 None。"""
+def _dark_window(lat: float, lon: float, now: datetime) -> tuple[datetime, datetime]:
+    """今晚可用的时段：日落后一小时到日出前一小时；没找到就退回未来 6 小时。"""
     topos = wgs84.latlon(lat, lon)
-    twilight = almanac.dark_twilight_day(_eph, topos)
-    t0 = _ts.from_datetime(now)
-    end = now + timedelta(hours=24)
-    times, events = almanac.find_discrete(t0, _ts.from_datetime(end), twilight)
-    start = now if int(twilight(t0)) == 0 else None
+    # 从 24 小时前开始找，才能把「已经入夜」的这一段也算进来（否则午夜后会退回 6 小时兜底）。
+    t0 = _ts.from_datetime(now - timedelta(hours=24))
+    t1 = _ts.from_datetime(now + timedelta(hours=24))
+    times, events = almanac.find_discrete(t0, t1, almanac.sunrise_sunset(_eph, topos))
+    sunset = None
     for t, event in zip(times, events):
         if event == 0:
-            start = t.utc_datetime()
-        elif start is not None:
-            return start, t.utc_datetime()
-    return (start, end) if start is not None else None
+            sunset = t.utc_datetime()
+            continue
+        if sunset is None:
+            continue
+        start = max(sunset + timedelta(minutes=60), now)
+        end = t.utc_datetime() - timedelta(minutes=60)
+        if end > start:
+            return start, end
+        sunset = None
+    return now, now + timedelta(hours=6)
 
 
 
@@ -112,13 +118,8 @@ def recommend(location: str | tuple = "北京", limit: int = 6) -> dict:
     """返回今晚值得看的若干目标，按「高度 + 亮度 + 类型 - 月光干扰」排序。"""
     lat, lon, tz = _resolve_place(location)
     now = datetime.now(timezone.utc)
-    window = _dark_window(lat, lon, now)
+    start, end = _dark_window(lat, lon, now)
     offset = _utc_offset(tz, lon, now)
-    if window is None:
-        return {"window": None, "offset": offset, "moon": {}, "items": [],
-                "reason": "未来 24 小时内没有天文暗夜，不推荐暗夜观测目标。"}
-    start, end = window
-    limit = max(1, min(int(limit), 12))
 
     moments, slot = [], start
     while slot <= end:
@@ -199,16 +200,16 @@ def recommend(location: str | tuple = "北京", limit: int = 6) -> dict:
 def format_tonight(location: str, result: dict) -> str:
     """把推荐结果排成给人看的几行（时间换算到当地）。"""
     items = result.get("items") or []
-    if not items:
-        return f"{location}：{result.get('reason') or '今晚没有算得出合适目标。'}"
     start, end = result["window"]
     offset = timedelta(seconds=result.get("offset", 0))
     moon = result.get("moon") or {}
+    if not items:
+        return f"{location}：今晚没有算得出合适目标。"
     illum = moon.get("illum", 0.0)
     kind_text = {"planet": "太阳系", "dso": "深空", "star": "恒星"}
     lines = [
         f"今晚（{location}）可用时段：{start + offset:%m-%d %H:%M} → {end + offset:%m-%d %H:%M}"
-        f"（当地时间，太阳低于地平线 18° 的天文暗夜）",
+        f"（当地时间，已扣掉晨昏蒙影）",
         f"月相：月照 {illum:.0%}" + ("，暗弱天体受影响" if illum > 0.5 else "，适合看暗天体"),
         "",
     ]

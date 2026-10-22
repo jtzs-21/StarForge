@@ -1,136 +1,126 @@
 import type {
-  MemoryCount, MemoryProfiles, MemoryTopics, Message, StreamFrame, TopicDetail,
+  MemoryCount, MemoryProfiles, MemoryTopics, StreamFrame, TopicDetail,
 } from './types'
 
+/**
+ * 所有请求的鉴权头。服务端未配置 API_TOKEN 时 <meta> 为空，等同不鉴权。
+ * 收口在这里，避免每个调用点各写一遍。
+ */
 export function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  const token = sessionStorage.getItem('starforge_api_token') || ''
-  return token ? { ...extra, Authorization: 'Bearer ' + token } : { ...extra }
+  const h: Record<string, string> = { ...extra }
+  const meta = document.querySelector('meta[name="api-token"]') as HTMLMetaElement | null
+  if (meta?.content) h.Authorization = 'Bearer ' + meta.content
+  return h
 }
 
-async function checked(resp: Response): Promise<Response> {
-  if (resp.status === 401) {
-    window.dispatchEvent(new Event('starforge-auth-required'))
-    throw new Error('请先设置访问令牌，再重试')
-  }
-  if (!resp.ok) throw new Error(`请求失败 ${resp.status}`)
-  return resp
-}
-
+/** JSON 请求。失败抛错，由调用方决定怎么提示。 */
 async function getJson<T>(url: string): Promise<T> {
-  const resp = await checked(await fetch(url, { headers: authHeaders() }))
-  const data = await resp.json() as T & { error?: string | null }
-  if (data && typeof data === 'object' && data.error) throw new Error(String(data.error))
-  return data
+  const resp = await fetch(url, { headers: authHeaders() })
+  if (!resp.ok) throw new Error(`请求失败 ${resp.status}`)
+  return (await resp.json()) as T
 }
 
-export function parseFrame(block: string): StreamFrame | null {
-  const data = block.split(/\r?\n/).filter(l => l.startsWith('data:'))
-    .map(l => l.slice(5).replace(/^ /, '')).join('\n')
-  if (!data) return null
-  const frame: unknown = JSON.parse(data)
-  if (!frame || typeof frame !== 'object' || Array.isArray(frame)) {
-    throw new Error('服务器返回了无效的流式事件')
-  }
-  const obj = frame as Record<string, unknown>
-  for (const key of ['status', 'delta', 'thinking', 'notice', 'reset', 'error', 'answer', 'request_id']) {
-    if (key in obj && typeof obj[key] !== 'string') throw new Error('流式事件字段类型错误：' + key)
-  }
-  if ('done' in obj && (obj.done !== true || typeof obj.answer !== 'string')) {
-    throw new Error('服务器缺少有效的最终回答')
-  }
-  const finiteNumber = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0
-  if ('tool_time' in obj && !finiteNumber(obj.tool_time)) throw new Error('工具耗时字段无效')
-  if ('usage' in obj) {
-    const u = obj.usage as Record<string, unknown> | null
-    if (!u || typeof u !== 'object' || !['input', 'output', 'gen_ms'].every(k => finiteNumber(u[k]))) {
-      throw new Error('模型用量字段无效')
-    }
-  }
-  if ('tool_result' in obj) {
-    const t = obj.tool_result as Record<string, unknown> | null
-    if (!t || typeof t !== 'object' || typeof t.ok !== 'boolean'
-      || !['name', 'label', 'summary'].every(k => typeof t[k] === 'string')) {
-      throw new Error('工具结果字段无效')
-    }
-  }
-  return frame as StreamFrame
-}
+// ── 问答 ──────────────────────────────────────────────────────────────────
 
+/**
+ * 流式提问。逐帧 yield，调用方负责累加 delta。
+ *
+ * 手写 SSE 解析（而不是 EventSource）：接口是 POST，EventSource 只支持 GET。
+ * 帧以空行分隔，每帧内可能有多行 data:。
+ */
 export async function* askStream(
   request: string,
   threadId: string,
   signal: AbortSignal,
-  history?: Pick<Message, 'role' | 'content'>[],
 ): AsyncGenerator<StreamFrame> {
-  const resp = await checked(await fetch('/api/ask/stream', {
+  const resp = await fetch('/api/ask/stream', {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ request, thread_id: threadId, ...(history !== undefined ? { history } : {}) }),
+    body: JSON.stringify({ request, thread_id: threadId }),
     signal,
-  }))
-  if (!resp.body) throw new Error('服务器没有返回数据流')
+  })
+  if (!resp.ok || !resp.body) throw new Error('请求失败 ' + resp.status)
+
   const reader = resp.body.getReader()
   const decoder = new TextDecoder()
   let buf = ''
-  let completed = false
-  let failed = false
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      buf += done ? decoder.decode() : decoder.decode(value, { stream: true })
-      let boundary: RegExpExecArray | null
-      while ((boundary = /\r?\n\r?\n/.exec(buf))) {
-        if (boundary.index > 4_000_000) throw new Error('流式事件过大')
-        const frame = parseFrame(buf.slice(0, boundary.index))
-        buf = buf.slice(boundary.index + boundary[0].length)
-        if (!frame) continue
-        if (frame.error) failed = true
-        if (frame.done) completed = true
-        yield frame
-        if (completed || failed) return
-      }
-      if (buf.length > 4_000_000) throw new Error('流式事件过大')
-      if (done) {
-        if (buf.trim()) throw new Error('连接提前结束，最后一条事件不完整')
-        break
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buf += decoder.decode(value, { stream: true })
+    let idx: number
+    while ((idx = buf.indexOf('\n\n')) >= 0) {
+      const block = buf.slice(0, idx)
+      buf = buf.slice(idx + 2)
+      for (const line of block.split('\n')) {
+        if (!line.startsWith('data:')) continue
+        try {
+          yield JSON.parse(line.slice(5).trim()) as StreamFrame
+        } catch {
+          // 坏帧直接跳过：一条解析失败不该中断整个回答
+        }
       }
     }
-    if (!completed && !failed) throw new Error('连接提前结束，回答可能不完整，请重试')
-  } finally {
-    try { await reader.cancel() } catch { /* 连接可能已关闭。 */ }
-    reader.releaseLock()
   }
 }
 
+/**
+ * 删除某会话的服务端 checkpoint。
+ *
+ * **必须检查 `resp.ok`**：`fetch` 只在网络层失败（断网/DNS）时 reject，
+ * **HTTP 401/500 是正常返回的** —— 不检查的话，鉴权没配上、服务端报错，
+ * 调用方都以为删成功了，而 Redis 里的检查点一个没动。
+ * 这正是"界面删了、服务端还留着"那种孤儿会话的成因。
+ */
+/**
+ * 批量问"这些会话在后端还有上下文吗"（检查点是否因 TTL 到期被清掉）。
+ *
+ * **查不出来时返回空对象**，调用方按"都还在"处理 —— 这个提示是锦上添花，
+ * 不该因为一次网络抖动就把整个会话列表标成过期。
+ */
 export async function threadsExist(ids: string[]): Promise<Record<string, boolean>> {
   if (!ids.length) return {}
-  const resp = await checked(await fetch('/api/ask/threads/exists', {
-    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ thread_ids: ids.slice(0, 100) }),
-  }))
-  const data = await resp.json() as { exists: Record<string, boolean> }
+  const resp = await fetch('/api/ask/threads/exists', {
+    method: 'POST',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ thread_ids: ids.slice(0, 100) }),   // 后端上限 100
+  })
+  if (!resp.ok) return {}
+  const data = (await resp.json()) as { exists: Record<string, boolean> }
   return data.exists ?? {}
 }
 
 export async function deleteThread(id: string): Promise<void> {
-  const resp = await checked(await fetch('/api/ask/threads/' + encodeURIComponent(id), {
+  const resp = await fetch('/api/ask/threads/' + encodeURIComponent(id), {
     method: 'DELETE', headers: authHeaders(),
-  }))
-  const data = await resp.json() as { ok?: boolean }
-  if (data.ok !== true) throw new Error('服务端未能删除会话，请重试')
+  })
+  if (!resp.ok) throw new Error(`服务端删除失败 ${resp.status}`)
 }
 
-async function deleteMemory(url: string): Promise<void> {
-  const resp = await checked(await fetch(url, { method: 'DELETE', headers: authHeaders() }))
-  const data = await resp.json() as { error?: string | null }
-  if (data.error) throw new Error(data.error)
-}
+// ── 记忆库 ────────────────────────────────────────────────────────────────
 
 export const memoryApi = {
   count: () => getJson<MemoryCount>('/api/memory/count'),
   topics: () => getJson<MemoryTopics>('/api/memory/topics'),
   profiles: () => getJson<MemoryProfiles>('/api/memory/profiles'),
   topic: (t: string) => getJson<TopicDetail>('/api/memory/topic/' + encodeURIComponent(t)),
-  deleteTopic: (t: string) => deleteMemory('/api/memory/delete/topic/' + encodeURIComponent(t)),
-  deleteProfile: (k: string) => deleteMemory('/api/memory/delete/profile/' + encodeURIComponent(k)),
+  deleteTopic: async (t: string) => {
+    await fetch('/api/memory/delete/topic/' + encodeURIComponent(t),
+                { method: 'DELETE', headers: authHeaders() })
+  },
+  /**
+   * 删除一条用户画像。
+   *
+   * 照 `deleteThread` 而不是 `deleteTopic`（后者不查 `resp.ok`，失败被无声吞掉）。
+   * 还要多读一层 body：画像删除端点是本 router 既有风格 —— **失败也返回 200 +
+   * `error` 字段**，只查 `resp.ok` 的话，"删失败"和"本来就没有这条"在
+   * 响应里长得一模一样，界面会显示成删成功了。
+   */
+  deleteProfile: async (k: string) => {
+    const resp = await fetch('/api/memory/delete/profile/' + encodeURIComponent(k),
+                             { method: 'DELETE', headers: authHeaders() })
+    if (!resp.ok) throw new Error(`服务端删除失败 ${resp.status}`)
+    const d = (await resp.json()) as { deleted?: number; error?: string | null }
+    if (d.error) throw new Error(String(d.error))
+  },
 }

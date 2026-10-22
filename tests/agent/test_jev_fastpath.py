@@ -210,9 +210,8 @@ def test_classify_off_mode_skips_request(monkeypatch):
 
 # ── 跨轮状态重置（checkpoint 按 thread 持久化，eval 每题独立会话测不出） ────
 
-def test_begin_turn_resets_jev_fields(monkeypatch):
-    """begin_turn 清除上一轮分诊结果，不连接真实画像数据库。"""
-    monkeypatch.setattr(MA, "profile_generation", lambda _: 0)
+def test_begin_turn_resets_jev_fields():
+    """begin_turn 必须清 route_hint/safety_verdict（不清会拿上一轮 hint 顶替本轮）。"""""
     state = MA.AgentState(request="第二个问题", route_hint=_hint(),
                            safety_verdict="safe")
     out = MA.begin_turn_node(state)

@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- 显式声明图标：否则浏览器会自动请求 /favicon.ico 并拿到 404（标签页显示空白图标） -->
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<!-- API_TOKEN 开启时由 FastAPI 在返回页面时替换掉这个占位（api.py 的 index()）。
+     开发模式直接跑 vite dev server，占位不会被替换，等于不带鉴权。 -->
+<meta name="api-token" content="__API_TOKEN__">
 <title>StarForge 太空研究 Agent</title>
 </head>
 <body>

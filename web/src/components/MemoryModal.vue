@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { memoryApi } from '../api'
-import type { MemoryProfile, MemoryTopic, StoredMemory } from '../types'
+import type { MemoryHit, MemoryProfile, MemoryTopic, StoredMemory } from '../types'
 
 const emit = defineEmits<{ (e: 'close'): void }>()
 
@@ -18,6 +18,64 @@ interface OpenedTopic {
 
 const opened = ref<OpenedTopic | null>(null)
 const error = ref('')
+
+// ── 搜索 ────────────────────────────────────────────────────────────────
+// 语义检索走后端（能找到「意思相近」的条目），主题列表则本地按名字过滤。
+const query = ref('')
+const hits = ref<MemoryHit[]>([])
+const searching = ref(false)
+const searchError = ref('')
+/** 单调递增序号：只认最后一次输入的响应，避免旧查询的迟到结果覆盖新结果。 */
+let searchSeq = 0
+let debounceTimer: ReturnType<typeof setTimeout> | undefined
+
+const isSearching = computed(() => query.value.trim().length > 0)
+
+/** 名字过滤：查「黑洞」时把黑洞相关主题留下，其余收起。 */
+const filteredTopics = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  if (!q) return topics.value
+  return topics.value.filter(t => (t.topic || '').toLowerCase().includes(q))
+})
+
+function clearSearch() {
+  query.value = ''
+  onQueryInput()
+}
+
+function onQueryInput() {
+  clearTimeout(debounceTimer)
+  const q = query.value.trim()
+  if (!q) {
+    searchSeq++                 // 作废在途请求
+    hits.value = []
+    searchError.value = ''
+    searching.value = false
+    return
+  }
+  // 300ms 防抖：边打字边请求会把 687 条的记忆库打成请求风暴
+  debounceTimer = setTimeout(() => { void runSearch(q) }, 300)
+}
+
+async function runSearch(q: string) {
+  const seq = ++searchSeq
+  searching.value = true
+  searchError.value = ''
+  try {
+    const res = await memoryApi.search(q)
+    if (seq !== searchSeq) return          // 已被更新的输入取代
+    hits.value = res
+  } catch (e) {
+    if (seq !== searchSeq) return
+    searchError.value = (e as Error).message
+    hits.value = []
+  } finally {
+    if (seq === searchSeq) searching.value = false
+  }
+}
+
+onBeforeUnmount(() => clearTimeout(debounceTimer))
+// ── 搜索结束 ────────────────────────────────────────────────────────────
 
 async function refresh() {
   loading.value = true
@@ -137,7 +195,42 @@ onMounted(refresh)
 
         <!-- 概览 -->
         <template v-else>
-          <section class="sec">
+          <!-- 搜索：语义找正文（能命中「意思相近」），主题列表按名字同步过滤 -->
+          <div class="mem-search">
+            <svg class="mem-search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none"
+                 stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" /><path d="M20 20l-3.2-3.2" />
+            </svg>
+            <input
+              v-model="query" class="mem-search-input" type="search"
+              placeholder="搜索记忆内容或主题…" aria-label="搜索记忆"
+              @input="onQueryInput"
+            />
+            <button v-if="query" class="mem-search-clear" title="清空搜索" @click="clearSearch">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                   stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                <path d="M6 6l12 12M18 6L6 18" />
+              </svg>
+            </button>
+          </div>
+
+          <section v-if="isSearching" class="sec">
+            <h3 class="sec-title">匹配的记忆</h3>
+            <p v-if="searching" class="hint">正在搜索…</p>
+            <p v-else-if="searchError" class="hint danger">{{ searchError }}</p>
+            <p v-else-if="!hits.length" class="hint">记忆正文里没有匹配的内容。</p>
+            <template v-else>
+              <article v-for="h in hits" :key="h.topic + ' ' + h.text" class="hit">
+                <button class="hit-topic" :title="'打开主题：' + (h.topic || '（无主题）')"
+                        @click="openTopic(h.topic)">
+                  <span class="hit-topic-name">{{ h.topic || '（无主题）' }}</span>
+                </button>
+                <p class="hit-text">{{ h.text }}</p>
+              </article>
+            </template>
+          </section>
+
+          <section v-if="!isSearching" class="sec">
             <h3 class="sec-title">用户画像</h3>
             <p v-if="!profiles.length" class="hint">
               暂无。用户主动提到家乡／兴趣等持久信息时才记录。
@@ -150,9 +243,10 @@ onMounted(refresh)
           </section>
 
           <section class="sec">
-            <h3 class="sec-title">主题 · 点开查看</h3>
+            <h3 class="sec-title">{{ isSearching ? '主题 · 名字匹配' : '主题 · 点开查看' }}</h3>
             <p v-if="!topics.length" class="hint">记忆库为空。</p>
-            <button v-for="t in topics" :key="t.topic" class="topic" @click="openTopic(t.topic)">
+            <p v-else-if="!filteredTopics.length" class="hint">没有名字匹配的主题。</p>
+            <button v-for="t in filteredTopics" :key="t.topic" class="topic" @click="openTopic(t.topic)">
               <span class="topic-count">{{ t.count }}</span>
               <span class="topic-name">{{ t.topic || '（无主题）' }}</span>
             </button>
@@ -181,6 +275,53 @@ onMounted(refresh)
 
 .hint { font-size: 13px; color: var(--color-text-muted); padding: 10px 0; }
 .hint.danger { color: var(--color-danger); }
+
+/* ── 搜索框 ──
+   吸在弹层顶部：结果和主题列表都会变长，滚下去之后还得能改关键词。 */
+.mem-search {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; align-items: center; gap: 8px;
+  margin: 14px 0 4px; padding: 9px 12px;
+  border: 1px solid var(--color-border); border-radius: var(--radius-md);
+  background: var(--color-surface, var(--color-glass));
+}
+.mem-search:focus-within { border-color: var(--color-accent); }
+.mem-search-icon { color: var(--color-text-muted); flex-shrink: 0; }
+.mem-search-input {
+  flex: 1; min-width: 0; border: none; outline: none; background: none;
+  font-size: 13.5px; color: var(--color-text);
+}
+.mem-search-input::placeholder { color: var(--color-text-muted); }
+/* 去掉 WebKit 自带的搜索框清除钮，用自己那个（与右侧布局一致） */
+.mem-search-input::-webkit-search-cancel-button { display: none; }
+.mem-search-clear {
+  flex-shrink: 0; display: flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; border: none; border-radius: var(--radius-full);
+  background: none; cursor: pointer; color: var(--color-text-muted);
+  transition: background 0.15s, color 0.15s;
+}
+.mem-search-clear:hover { background: var(--color-danger-bg); color: var(--color-danger); }
+
+/* ── 语义命中 ──
+   点主题名进主题详情，正文留在这里可直接读 —— 搜索的目的是「找到那句话」，
+   强制跳转反而多一步。 */
+.hit {
+  padding: 11px 0; border-bottom: 1px solid var(--color-border);
+}
+.hit-topic {
+  border: none; background: none; cursor: pointer; padding: 0;
+  text-align: left; transition: opacity 0.15s;
+}
+.hit-topic:hover { opacity: 0.75; }
+.hit-topic-name {
+  font-size: 11px; font-weight: 700; color: var(--color-accent);
+  background: var(--color-accent-subtle); border-radius: var(--radius-full);
+  padding: 2px 9px;
+}
+.hit-text {
+  margin-top: 7px; font-size: 13.5px; line-height: 1.7; color: var(--color-text);
+  word-break: break-word;
+}
 
 .sec { margin-top: 22px; }
 .sec-title {

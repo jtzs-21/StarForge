@@ -144,6 +144,14 @@ export interface StoredMemory {
   created_at: string
 }
 
+/** 记忆库弹层的语义搜索命中（`POST /api/memory/search`）。 */
+export interface MemoryHit {
+  topic: string
+  text: string
+  sources: string[]
+  semantic_score: number
+}
+
 /**
  * 主题详情。
  *

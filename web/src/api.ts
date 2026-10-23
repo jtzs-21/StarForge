@@ -1,5 +1,5 @@
 import type {
-  MemoryCount, MemoryProfiles, MemoryTopics, Message, StreamFrame, TopicDetail,
+  MemoryCount, MemoryHit, MemoryProfiles, MemoryTopics, Message, StreamFrame, TopicDetail,
 } from './types'
 
 export function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -131,6 +131,17 @@ export const memoryApi = {
   topics: () => getJson<MemoryTopics>('/api/memory/topics'),
   profiles: () => getJson<MemoryProfiles>('/api/memory/profiles'),
   topic: (t: string) => getJson<TopicDetail>('/api/memory/topic/' + encodeURIComponent(t)),
+  /** 语义搜索记忆正文。后端默认已放宽到「找得到」（含超期记忆、阈值 0.3）。 */
+  search: async (query: string, limit = 8): Promise<MemoryHit[]> => {
+    const resp = await checked(await fetch('/api/memory/search', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ query, limit }),
+    }))
+    const data = await resp.json() as { hits?: MemoryHit[]; error?: string | null }
+    if (data.error) throw new Error(String(data.error))
+    return data.hits ?? []
+  },
   deleteTopic: (t: string) => deleteMemory('/api/memory/delete/topic/' + encodeURIComponent(t)),
   deleteProfile: (k: string) => deleteMemory('/api/memory/delete/profile/' + encodeURIComponent(k)),
 }

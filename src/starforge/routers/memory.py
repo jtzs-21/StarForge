@@ -26,9 +26,12 @@ def count():
 
 @router.post("/search", response_model=MemorySearchResponse)
 def search(req: MemorySearchRequest):
-    """按语义检索长期记忆。"""
+    """按语义检索长期记忆（供记忆库弹层搜索用，阈值比问答链路宽松）。"""
     try:
-        hits = search_research(req.query, req.limit)
+        hits = search_research(
+            req.query, req.limit,
+            include_old=req.include_old, min_score=req.min_score,
+        )
         return MemorySearchResponse(hits=[h["entity"] for h in hits])
     except Exception as exc:
         return MemorySearchResponse(hits=[], error=str(exc)[:100])

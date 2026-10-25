@@ -57,9 +57,11 @@ from starforge.middleware.logger import make_model_log, safe_thread, state_ids, 
 from starforge.core.textutil import harvest_sources
 from starforge.sources.memory import (
     load_profiles,
+    memory_generation,
     save_profile,
     save_topic_sources,
     search_research,
+    write_guard,
 )
 from starforge.core.textutil import extract_json
 from starforge.tools.calendar_tools import get_date_info
@@ -84,6 +86,9 @@ class AgentState(BaseModel):
     old_memory: str = ""
     old_topic: str = ""
     memory_high: bool = False
+    # 本轮开始时的知识删除版本；后台沉淀据此判断"主题是不是已经被用户删了"。
+    # -1 = 本轮没拿到版本，不做校验。
+    memory_revision: int = -1
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
     subtasks: list[dict] = Field(default_factory=list)
     subtask_answers: list[str] = Field(default_factory=list)
@@ -110,7 +115,12 @@ class TeamState(LibraryAgentState):
 
 
 def begin_turn_node(state: AgentState) -> dict:
-    """每轮开始时集中重置"按轮"的通道。"""
+    """每轮开始时集中重置"按轮"的通道，并捕获知识删除版本。"""
+    revision = -1
+    try:
+        revision = memory_generation()
+    except Exception:
+        logger.warning("知识版本不可用，本轮后台沉淀不做删除校验", exc_info=True)
     return {
         "next": "",
         "answer": "",
@@ -124,6 +134,7 @@ def begin_turn_node(state: AgentState) -> dict:
         "declared_parts": 0,
         "route_hint": {},
         "safety_verdict": "",
+        "memory_revision": revision,
     }
 
 
@@ -645,8 +656,27 @@ def memory_creator_node(state: AgentState) -> dict:
     return {}
 
 
-def _run_memory_agent(agent, instruction: str, topic: str, answer: str) -> None:
-    """跑记忆 agent（压缩/合并）。落库与"实写条数"日志由 `memory_save` 工具负责。"""
+def _write_generation_of(state: dict) -> int | None:
+    """本轮允许写入基于的删除版本；<0 或缺失 = 没拿到版本，不做校验。"""
+    revision = state.get("memory_revision")
+    return revision if isinstance(revision, int) and revision >= 0 else None
+
+
+def _run_memory_agent(agent, instruction: str, topic: str, answer: str,
+                      *, expected_generation: int | None = None) -> None:
+    """跑记忆 agent（压缩/合并）。落库与"实写条数"日志由 `memory_save` 工具负责。
+
+    版本不符时**连 agent 都不起**：否则只是白烧一次 LLM，工具那道校验照样会拦。
+    """
+    if expected_generation is not None:
+        try:
+            if expected_generation != memory_generation():
+                logger.info("主题已删除，跳过本轮记忆沉淀（主题「%s」，版本 %s → %s）",
+                            topic, expected_generation, memory_generation())
+                return
+        except Exception:
+            logger.warning("知识版本读取失败，本轮不做沉淀（主题「%s」）", topic, exc_info=True)
+            return
     agent.invoke({"messages": [{"role": "user", "content": instruction}]})
     sources = harvest_sources(answer)
     if sources:
@@ -662,11 +692,13 @@ def _memory_creator_worker(state: dict) -> None:
     try:
         answer = state.get("answer", "")
         topic = state.get("topic") or derive_topic(answer, state.get("request", ""))
-        _run_memory_agent(
-            memory_creator_agent,
-            f"请把下面这段内容压缩后存入记忆库，topic 必须填「{topic}」：\n\n{answer}",
-            topic, answer,
-        )
+        expected = _write_generation_of(state)
+        with write_guard(expected):
+            _run_memory_agent(
+                memory_creator_agent,
+                f"请把下面这段内容压缩后存入记忆库，topic 必须填「{topic}」：\n\n{answer}",
+                topic, answer, expected_generation=expected,
+            )
     except Exception as exc:
         logger.warning("记忆创建失败（后台）: %s", exc)
 
@@ -686,13 +718,15 @@ def _memory_updater_worker(state: dict) -> None:
         topic = state.get("old_topic") or state.get("topic") \
             or derive_topic(answer, state.get("request", ""))
         old_text = state.get("old_memory") or "无"
-        _run_memory_agent(
-            memory_updater_agent,
-            f"旧记忆：{old_text}\n\n新内容：{answer}\n\n"
-            f"合并后调用 memory_save 工具存入记忆库。topic 必须填「{topic}」"
-            "——这是旧记忆的主题，禁止另起新主题。",
-            topic, answer,
-        )
+        expected = _write_generation_of(state)
+        with write_guard(expected):
+            _run_memory_agent(
+                memory_updater_agent,
+                f"旧记忆：{old_text}\n\n新内容：{answer}\n\n"
+                f"合并后调用 memory_save 工具存入记忆库。topic 必须填「{topic}」"
+                "——这是旧记忆的主题，禁止另起新主题。",
+                topic, answer, expected_generation=expected,
+            )
     except Exception as exc:
         logger.warning("记忆更新失败（后台）: %s", exc)
 

@@ -1,11 +1,13 @@
 """长期记忆模块 —— mem0 负责写入与检索，直连 Milvus 负责管理查询。"""
 
+import contextvars
 import json
 import logging
 import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,6 +32,9 @@ USER_ID = settings.user_id
 
 _mem: Memory | None = None
 _mem_lock = threading.Lock()
+# 写入与删除共用一把锁：两个后台记忆线程同时写同一主题时不会交错，
+# 删除也不会和写入并发（否则会出现"删到一半又写回来"）。
+_mutation_lock = threading.RLock()
 
 
 _ensured: set[str] = set()
@@ -118,8 +123,109 @@ _EXTRACT_INSTRUCTIONS = f"""请遵守以下规则（与上面的抽取要求冲�
 7. 同一主题下的条目宁少勿多：只保留有长期价值的结论与事实。"""
 
 
+# ── 知识版本：删除之后，删除前启动的后台任务不许把内容写回来 ────────────────
+#
+# 两个版本各管一件事，不能合并：
+#   COLLECTION            删除版本 —— 每删一个主题 +1，供后台任务比对"我抓的版本还作数吗"
+#   COLLECTION + ":cache" 写入版本 —— 每写进一条 +1，进检索缓存键，让旧缓存自然失效
+
+
+def _revision_table(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS memory_revision (
+                        scope TEXT PRIMARY KEY, version INTEGER NOT NULL)""")
+
+
+def _generations() -> tuple[int, int]:
+    """(删除版本, 写入版本)。
+
+    表还没建过 = 还没推进过版本 = (0, 0)，这是正常状态。
+    但**其它 SQLite 错误必须抛出去** —— 把"锁住了"读成 0 会让版本校验误判，
+    合法写入被静默丢弃，比报错更难查。
+    """
+    conn = sqlite3.connect(str(DB_PATH), timeout=2.0)
+    try:
+        rows = conn.execute(
+            "SELECT scope, version FROM memory_revision WHERE scope IN (?, ?)",
+            (COLLECTION, COLLECTION + ":cache")).fetchall()
+        versions = {str(scope): int(v) for scope, v in rows}
+        return versions.get(COLLECTION, 0), versions.get(COLLECTION + ":cache", 0)
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return 0, 0
+        raise
+    finally:
+        conn.close()
+
+
+def memory_generation() -> int:
+    """知识删除版本，供删除前启动的后台任务校验。"""
+    return _generations()[0]
+
+
+def memory_cache_generation() -> int:
+    """知识写入版本，进检索缓存键。"""
+    return _generations()[1]
+
+
+def _advance_generation(scope: str | None = None) -> None:
+    """在同一个事务里原子 +1，不做跨连接的先读后写。"""
+    conn = _get_profile_db()
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""INSERT INTO memory_revision (scope, version) VALUES (?, 1)
+                            ON CONFLICT(scope) DO UPDATE SET version = version + 1""",
+                         (scope or COLLECTION,))
+    finally:
+        conn.close()
+
+
+# 记忆 agent 是通过 `memory_save` 工具落库的，版本号不能让模型当参数传，
+# 所以走上下文变量：worker 调 agent 前 set，工具内部读到后交给 save_research 校验。
+_write_generation: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "starforge_memory_write_generation", default=None)
+
+
+@contextmanager
+def write_guard(generation: int | None):
+    """声明「这次写入是基于哪个删除版本」。None = 不校验（评测、脚本直写）。"""
+    token = _write_generation.set(generation)
+    try:
+        yield
+    finally:
+        _write_generation.reset(token)
+
+
+def _stale(expected: int | None) -> bool:
+    """这次写入是否已经过期 —— 捕获版本之后主题被删过。"""
+    if expected is None:
+        return False
+    return expected != memory_generation()
+
+
 def save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
-                  infer: bool = True, user_id: str = USER_ID) -> int:
+                  infer: bool = True, user_id: str = USER_ID,
+                  expected_generation: int | None = None) -> int:
+    """存研究结论，返回实际写入条数。
+
+    返回 0 有两种含义：没有可沉淀内容，或版本不符（主题已被删除）而放弃。
+    `expected_generation` 缺省时取 `write_guard` 里的版本。
+    """
+    if expected_generation is None:
+        expected_generation = _write_generation.get()
+    with _mutation_lock:
+        if _stale(expected_generation):
+            logger.info("记忆沉淀放弃：主题已删除（捕获版本 %s，当前 %s，主题「%s」）",
+                        expected_generation, memory_generation(), topic)
+            return 0
+        written = _save_research(topic, content, sources, infer, user_id)
+        if written:
+            _advance_generation(COLLECTION + ":cache")
+        return written
+
+
+def _save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
+                   infer: bool = True, user_id: str = USER_ID) -> int:
     """存研究结论（L2 场景块），返回实际写入条数。"""
     texts = content if isinstance(content, list) else split_text(content)
     mem = _get_memory()
@@ -214,7 +320,14 @@ def search_research(
     user_id: str = USER_ID,
 ) -> list[dict]:
     """按语义相似度返回相关记忆。"""
-    key = f"mem:{user_id}:{query}:{limit}:{include_old}:{min_score}"
+    try:
+        deleted_gen, cache_gen = _generations()
+    except Exception:
+        # 读不到版本就不知道缓存里那批结果属于哪一代，宁可不给记忆也不给过期的
+        logger.warning("记忆版本不可用，本轮跳过长期记忆", exc_info=True)
+        return []
+    key = (f"mem:{COLLECTION}:{deleted_gen}:{cache_gen}:{user_id}:"
+           f"{query}:{limit}:{include_old}:{min_score}")
     cached = cache_get(key)
     if cached is not None:
         return cached
@@ -261,6 +374,12 @@ def search_research(
         })
     out.sort(key=lambda x: x["score"], reverse=True)
     result = out[:limit]
+    for hit in result:
+        entity = hit["entity"]
+        # 新记忆的 sources 是主题级的（每条 metadata 里没有这个键），
+        # 在这里按主题补一份；老数据本来就有，不覆盖。
+        if entity["topic"] and not entity["sources"]:
+            entity["sources"] = load_topic_sources(entity["topic"])[0]
     cache_set(key, result, ttl=60)
     return result
 
@@ -281,12 +400,19 @@ def _topic_filter(topic: str) -> str:
 
 
 def delete_research(topic: str) -> int:
-    """删除指定主题的记忆与它的来源，返回删除条数。"""
-    delete_topic_sources(topic)
-    client = store.get_client()
-    if not client.has_collection(COLLECTION):
-        return 0
-    return store.delete_by_expr(client, COLLECTION, _topic_filter(topic))
+    """删除指定主题的记忆与它的来源，返回删除条数。
+
+    顺序不能反：先删记忆、再推进版本、再删来源与缓存。
+    先删来源的话，Milvus 那步一旦失败就留下"有记忆、无来源"的主题。
+    """
+    with _mutation_lock:
+        client = store.get_client()
+        deleted = (store.delete_by_expr(client, COLLECTION, _topic_filter(topic))
+                   if client.has_collection(COLLECTION) else 0)
+        _advance_generation()
+        delete_topic_sources(topic)
+        invalidate_qa_for_topic(topic)
+        return deleted
 
 
 
@@ -305,6 +431,7 @@ def _get_profile_db() -> sqlite3.Connection:
     cols = [r[1] for r in conn.execute("PRAGMA table_info(user_profile)").fetchall()]
     if "user_id" not in cols:
         conn.execute("ALTER TABLE user_profile ADD COLUMN user_id TEXT DEFAULT 'starforge'")
+    _revision_table(conn)
     return conn
 
 
@@ -357,17 +484,36 @@ def _get_topic_db() -> sqlite3.Connection:
     return conn
 
 
-def save_topic_sources(topic: str, sources: list[str], scope: str | None = None) -> None:
-    """写入主题来源。"""
+def save_topic_sources(topic: str, sources: list[str], scope: str | None = None,
+                       expected_generation: int | None = None) -> None:
+    """累积写入主题来源：旧的 + 新的去重，不整表覆盖。
+
+    覆盖的代价：同一主题第二轮回答只列了 3 个 URL，第一轮那 9 个就永远丢了。
+    空列表直接返回 —— 一次没列 URL 的回答不构成"这个主题没有来源"的证据。
+    """
     if not sources:
+        return
+    if expected_generation is None:
+        expected_generation = _write_generation.get()
+    if _stale(expected_generation):
+        logger.info("主题来源放弃写入：主题已删除（主题「%s」）", topic)
         return
     conn = _get_topic_db()
     try:
-        conn.execute(
-            "REPLACE INTO topic_sources (scope, topic, sources, updated_at) VALUES (?, ?, ?, ?)",
-            (scope or COLLECTION, topic, json.dumps(sources, ensure_ascii=False), time.time()),
-        )
-        conn.commit()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT sources FROM topic_sources WHERE scope = ? AND topic = ?",
+                (scope or COLLECTION, topic)).fetchone()
+            try:
+                old = json.loads(row[0]) if row else []
+            except (ValueError, TypeError):
+                old = []
+            combined = list(dict.fromkeys([*(old if isinstance(old, list) else []), *sources]))
+            conn.execute(
+                "REPLACE INTO topic_sources (scope, topic, sources, updated_at) VALUES (?, ?, ?, ?)",
+                (scope or COLLECTION, topic, json.dumps(combined, ensure_ascii=False), time.time()),
+            )
     finally:
         conn.close()
 

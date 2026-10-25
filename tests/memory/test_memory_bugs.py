@@ -143,9 +143,11 @@ def test_search_cache_key_includes_user_id(monkeypatch):
 
 # ── 缺陷 6：delete_research 把 topic 直接拼进 Milvus filter ────────────────
 
-def test_delete_research_escapes_quotes(monkeypatch):
+def test_delete_research_escapes_quotes(monkeypatch, tmp_path):
     """删除的 filter 表达式要转义 topic 里的双引号。"""
     import starforge.sources.memory as M
+    # 删除现在会推进知识版本（写 SQLite），必须指到临时库，不能碰真实数据
+    monkeypatch.setattr(M, "DB_PATH", tmp_path / "mem.db")
     seen = {}
 
     class _Client:

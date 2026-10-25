@@ -303,13 +303,19 @@ DECAY_RATE = 0.02
 
 def _age_days(created_at: str | None) -> float:
     """把 Mem0 的 created_at 字符串转成"距今多少天"。"""
-    if not created_at:
+    if not isinstance(created_at, str) or not created_at:
         return 0.0
     try:
         dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-        return (datetime.now(timezone.utc) - dt).total_seconds() / 86400
     except (ValueError, TypeError):
         return 0.0
+    if dt.tzinfo is None:
+        # 「2026-07-25」这种不带时区的值，与 aware 的 now 相减会抛 TypeError，
+        # 被上面的 except 吞掉后返回 0 —— 这条记录的时间衰减从此从未生效。
+        # 按 UTC 解释（mem0 写的就是 UTC），而不是丢掉这条事实。
+        dt = dt.replace(tzinfo=timezone.utc)
+    # 时钟漂移/上游写错会造出"未来"的时间，负天数会让衰减判定失效，钳到 0。
+    return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400)
 
 
 def search_research(

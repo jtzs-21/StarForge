@@ -164,3 +164,69 @@ def test_delete_research_escapes_quotes(monkeypatch, tmp_path):
     # 表达式里的字面量引号必须被转义/剔除，不能让 topic 内容改变表达式结构
     assert flt.count('"') % 2 == 0, f"引号数不成对，表达式被撑破: {flt}"
     assert "别的东西" not in flt or "\\\"" in flt or "'" in flt, f"topic 逃逸出字面量: {flt}"
+
+
+# ── 缺陷 8：不带时区的 created_at 让时间衰减静默失效 ────────────────────────
+# 「2026-07-25」这种值以前直接与 aware 的 now 相减 → TypeError → 被 except 吞成
+# 0 天 → 超期记忆被当成"刚刚写入"，降权从未生效。
+
+def _iso(days_ago: float, *, naive: bool = False) -> str:
+    from datetime import datetime, timedelta, timezone
+    dt = datetime.now(timezone.utc) - timedelta(days=days_ago)
+    return (dt.replace(tzinfo=None) if naive else dt).isoformat()
+
+
+def test_age_days_accepts_naive_timestamp():
+    """不带时区按 UTC 解释，而不是返回 0（返回 0 等于"刚写入"）。"""
+    import starforge.sources.memory as M
+    age = M._age_days(_iso(3, naive=True))
+    assert 2.5 < age < 3.5, f"不带时区的时间没被按 UTC 解释: {age}"
+
+
+def test_age_days_accepts_z_suffix():
+    import starforge.sources.memory as M
+    age = M._age_days(_iso(2).replace("+00:00", "Z"))
+    assert 1.5 < age < 2.5, age
+
+
+def test_age_days_never_returns_negative():
+    """时钟漂移造出的"未来"时间不能是负数 —— 负天数会让衰减判定整个失效。"""
+    import starforge.sources.memory as M
+    assert M._age_days(_iso(-3)) == 0.0
+
+
+def test_age_days_tolerates_garbage():
+    import starforge.sources.memory as M
+    assert M._age_days("不是时间") == 0.0
+    assert M._age_days(None) == 0.0
+    assert M._age_days(1750000000) == 0.0
+
+
+def test_search_decays_naive_created_at(monkeypatch):
+    """200 天前、时间戳没带时区的记忆必须被降权到阈值以下。
+
+    修复前 age 恒为 0 → 0.9 分原样返回，等于"老记忆永远是新鲜的"。
+    """
+    fake = _FakeMem(results=[{
+        "id": "a", "memory": "老结论", "score": 0.9,
+        "metadata": {"topic": "木星", "created_at": _iso(200, naive=True)},
+        "score_details": {"semantic_score": 0.9},
+    }])
+    M = _search_patch(monkeypatch, fake)
+    monkeypatch.setattr(M, "load_topic_sources", lambda _t: ([], 0.0))
+
+    assert M.search_research("木星大红斑", min_score=0.75, user_id="u1") == []
+
+
+def test_search_keeps_recent_naive_created_at(monkeypatch):
+    """刚刚写入、同样不带时区的记忆不能被误伤。"""
+    fake = _FakeMem(results=[{
+        "id": "a", "memory": "新结论", "score": 0.9,
+        "metadata": {"topic": "木星", "created_at": _iso(1, naive=True)},
+        "score_details": {"semantic_score": 0.9},
+    }])
+    M = _search_patch(monkeypatch, fake)
+    monkeypatch.setattr(M, "load_topic_sources", lambda _t: ([], 0.0))
+
+    out = M.search_research("木星大红斑", min_score=0.75, user_id="u1")
+    assert len(out) == 1 and out[0]["entity"]["text"] == "新结论", out

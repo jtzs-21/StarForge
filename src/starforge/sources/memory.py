@@ -592,9 +592,14 @@ def _row_view(r: dict) -> dict:
     }
 
 
-def list_topics() -> list[dict]:
-    """列出记忆库所有主题及条数（供前端下拉框）。"""
-    rows = store.query_rows(store.get_client(), COLLECTION, limit=16384)
+def list_topics(user_id: str | None = None) -> list[dict]:
+    """列出记忆库所有主题及条数（前端下拉框 / 记忆工具的 `list` 命令）。
+
+    `user_id` 给了就只列这位用户的 —— 工具要按用户隔离，前端是单用户可不传。
+    """
+    # user_id 存在 metadata 里（mem0 的写法），不是顶层字段
+    expr = f'metadata["user_id"] == "{_esc(user_id)}"' if user_id else None
+    rows = store.query_rows(store.get_client(), COLLECTION, expr=expr, limit=16384)
     counts: dict[str, int] = {}
     for r in rows:
         topic = (r.get("metadata") or {}).get("topic", "")
@@ -628,10 +633,12 @@ def _legacy_sources(rows: list[dict]) -> list[str]:
     return list(best)
 
 
-def list_by_topic(topic: str, limit: int = 100) -> dict:
+def list_by_topic(topic: str, limit: int = 100, user_id: str | None = None) -> dict:
     """指定主题下的记忆条目 + 该主题的来源一份。"""
-    rows = store.query_rows(store.get_client(), COLLECTION,
-                            expr=_topic_filter(topic), limit=limit)
+    expr = _topic_filter(topic)
+    if user_id:
+        expr = f'{expr} && metadata["user_id"] == "{_esc(user_id)}"'
+    rows = store.query_rows(store.get_client(), COLLECTION, expr=expr, limit=limit)
 
     memories: list[dict] = []
     newest_at = ""

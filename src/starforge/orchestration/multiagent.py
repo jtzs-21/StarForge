@@ -189,15 +189,17 @@ _MEMORY_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "sf_memory_mode", default=False)
 
 # 记忆版专家**只保留查记忆的工具**：不联网，但能自己往下捞（切片给少了还能补）。
-_MEMORY_TOOL_NAMES = frozenset({"personal_memory_search"})
+_MEMORY_TOOL_NAMES = frozenset({"memory"})
 
 # 本轮记忆的**紧凑切片**（给"总指挥忘了填 context"时兜底用）。
 _MEMORY_SLICE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "sf_memory_slice", default="")
 
 # 兜底只给几条：这不是把记忆倒给专家，而是替总指挥补上"最少该给的那点"。
+# 记忆条目本身是长摘要（单条上千字很常见），所以**不按条截断** —— 截断等于把
+# 关键数值削掉。字符上限只用来防止极端情况，且**永远至少给一条**。
 _FALLBACK_ITEMS = 3
-_FALLBACK_CHARS = 700
+_FALLBACK_CHARS = 4000
 
 
 def _fallback_context(slice_text: str) -> str:
@@ -206,9 +208,9 @@ def _fallback_context(slice_text: str) -> str:
     picked: list[str] = []
     used = 0
     for line in lines[:_FALLBACK_ITEMS]:
-        if used + len(line) > _FALLBACK_CHARS:
+        if picked and used + len(line) > _FALLBACK_CHARS:
             break
-        picked.append(line)
+        picked.append(line)          # 第一条无论多长都要给
         used += len(line)
     return "\n".join(picked)
 
@@ -382,33 +384,6 @@ class _TeamContext(AgentMiddleware):
         return await handler(self._rewrite(request))
 
 
-# 总指挥提示词里的记忆**预算**。实测：15 条大块记忆 = 19k 字符倒进系统提示之后，
-# 模型干脆一条都不往 `context` 里写（传了个空串），专家只能去联网 —— "记忆白读了"。
-# 记忆条目本身是长摘要，所以必须**先截断再给**：宁可给它 8 条 200 字的精选，
-# 也不要给 15 条 1300 字的原文。要更多内容由专家用 `personal_memory_search` 去捞。
-_MEMO_PROMPT_BUDGET = 1600      # 整块记忆最多多少字
-_MEMO_ITEM_CHARS = 200          # 单条最多多少字
-
-
-def _compact_memory(memory: str) -> str:
-    """把长记忆压成"总指挥能真正用起来"的清单（按相关度保留前几条）。"""
-    lines = [ln.strip() for ln in (memory or "").splitlines() if ln.strip()]
-    if not lines:
-        return ""
-    out: list[str] = []
-    used = 0
-    for line in lines:
-        if used >= _MEMO_PROMPT_BUDGET:
-            break
-        body = line if len(line) <= _MEMO_ITEM_CHARS else line[:_MEMO_ITEM_CHARS] + "…"
-        out.append(body)
-        used += len(body)
-    if len(out) < len(lines):
-        out.append(f"（共 {len(lines)} 条，这里只列最相关的前 {len(out)} 条；"
-                   "需要更多内容就让专家调用 `personal_memory_search`）")
-    return "\n".join(out)
-
-
 class _SupervisorContext(AgentMiddleware):
     """给总指挥补上「可用背景」：对话历史 + 长期记忆。
 
@@ -418,9 +393,9 @@ class _SupervisorContext(AgentMiddleware):
     def _rewrite(self, request):
         state = request.state or {}
         history = _history_text(state)
+        # **原样注入，不压缩**：压缩会丢掉条目里的关键数值，总指挥切片时只能给半截。
         memory = ((state.get("memory_text") if isinstance(state, dict)
                    else getattr(state, "memory_text", "")) or "").strip()
-        memory = _compact_memory(memory)
         if not history and not memory:
             return request
         messages = list(request.messages)
@@ -1314,8 +1289,9 @@ _SUPERVISOR_PROMPT = (
     "  - **复合请求要按部分切片**：第 1 部分只给它那几行，不要把全量记忆倒进去 —— "
     "把别部分的记忆塞给它会误导它（比如把观星记录塞给查小行星数据的那位）\n"
     "  - 拿不准某条属于哪个部分，就**别给**：宁可少给，专家还能自己去查\n"
-    "  - 专家手里有 `personal_memory_search`（查个人记忆）；你要的只是用户个人情况"
-    "而手上没有时，在 `task` 里点一句「用户情况不明就先查一下他的个人记忆」\n"
+    "  - 专家手里有 `memory` 工具（先 list 看主题、再 search / view）；"
+    "「可用背景」里没有、但问题可能库里有记录时，在 `task` 里点一句"
+    "「先查一下长期记忆」\n"
     "  - 不要把整段对话原样倒给它 —— 那是没做筛选\n"
     "  - 前一轮专家给出的**关键数值**也要放进 `context`（或写进 `task`），否则它拿不到\n\n"
     "## 专家返回之后\n"
@@ -1419,7 +1395,7 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     # 单例 —— 只能把本轮用户放进上下文，团队跑完立即复位。
     memory_token = set_memory_user(state.user_id)
     memory_mode_token = _MEMORY_MODE.set(_use_memory_agent(state))
-    memory_slice_token = _MEMORY_SLICE.set(_compact_memory(state.memory_text or ""))
+    memory_slice_token = _MEMORY_SLICE.set(state.memory_text or "")
     try:
         result = await _team_graph.ainvoke(
             {

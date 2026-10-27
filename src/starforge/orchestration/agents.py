@@ -10,7 +10,11 @@ from starforge.middleware.logger import make_model_log, tool_monitor, usage_log
 from starforge.middleware.safety import safety_middleware
 from starforge.sources.memory import DURABLE_ONLY_RULE
 from starforge.tools.calendar_tools import get_date_info
-from starforge.tools.memory_tools import memory_save, memory_search
+from starforge.tools.memory_tools import (
+    memory_save,
+    memory_search,
+    personal_memory_search,
+)
 from starforge.tools.nasa_tools import nasa_apod, nasa_neo
 from starforge.tools.observe_tools import observe_sky, suggest_tonight
 from starforge.tools.web_tools import fetch_web_page, search_web
@@ -134,7 +138,7 @@ def build_researcher(*, middleware, state_schema=None, name=None):
     """构建研究员 agent。"""
     return create_agent(
         model=_build_llm(),
-        tools=[search_web, fetch_web_page, get_date_info],
+        tools=[search_web, fetch_web_page, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
         name=name,
@@ -159,7 +163,7 @@ OBSERVER_PROMPT = (
 def build_observer(*, middleware, state_schema=None, name=None):
     return create_agent(
         model=_build_llm(),
-        tools=[observe_sky, suggest_tonight, get_date_info],
+        tools=[observe_sky, suggest_tonight, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
         name=name,
@@ -185,7 +189,7 @@ DATA_RESEARCHER_PROMPT = (
 def build_data_researcher(*, middleware, state_schema=None, name=None):
     return create_agent(
         model=_build_llm(),
-        tools=[nasa_apod, nasa_neo, search_web, get_date_info],
+        tools=[nasa_apod, nasa_neo, search_web, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
         name=name,
@@ -250,7 +254,7 @@ def science_teacher_prompt(enable_search: bool) -> str:
 def build_science_teacher(*, middleware, state_schema=None, name=None):
     return create_agent(
         model=_build_llm(),
-        tools=[search_web, fetch_web_page, get_date_info],
+        tools=[search_web, fetch_web_page, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
         name=name,
@@ -286,7 +290,7 @@ def celebrity_prompt(enable_search: bool) -> str:
 def build_celebrity(*, middleware, state_schema=None, name=None):
     return create_agent(
         model=_build_llm(),
-        tools=[search_web, fetch_web_page, get_date_info],
+        tools=[search_web, fetch_web_page, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
         name=name,

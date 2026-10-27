@@ -5,6 +5,7 @@ import re
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated
 
 from starforge.config import settings
@@ -64,6 +65,7 @@ from starforge.sources.memory import (
 from starforge.core.textutil import extract_json
 from starforge.tools.calendar_tools import get_date_info
 from starforge.tools.contract import is_failure, wrap_untrusted, UNTRUSTED_NOTE
+from starforge.tools.memory_tools import reset_memory_user, set_memory_user
 
 
 class AgentState(BaseModel):
@@ -357,15 +359,33 @@ class _SupervisorContext(AgentMiddleware):
         if not history and not memory:
             return request
         messages = list(request.messages)
-        # 只在首调注入：工具往返后再插消息会破坏 "AI tool_call → Tool" 的相邻约束。
+
+        def _blocks(with_history: bool) -> list[str]:
+            out = []
+            if memory:
+                out.append(f"【与用户相关的记忆/背景（可挑选后放进 context）】\n{memory}")
+            if with_history and history:
+                out.append(history)
+            return out
+
         if any(isinstance(m, ToolMessage) for m in messages):
-            return request
-        blocks = []
-        if memory:
-            blocks.append(f"【与用户相关的记忆/背景（可挑选后放进 context）】\n{memory}")
-        if history:
-            blocks.append(history)
-        note = ("\n\n".join(blocks)
+            # 往返之后不能再**插入**新消息（会破坏 AI tool_call → Tool 的相邻约束）。
+            # 但记忆必须每一轮都在：串行复合题的第二部分也得能按标签切片，
+            # 否则总指挥手上没有料，只能让专家自己补搜或空着。
+            # 做法：并进第一条系统消息，其他消息的位置一律不动；历史不再重复注入
+            # （上一轮已经看过，重复只会让它重复说话）。
+            blocks = _blocks(with_history=False)
+            if not blocks:
+                return request
+            note = ("\n\n".join(blocks)
+                    + "\n\n（以上只用于决定下一步派谁、以及写进专家工具的 `context`。）")
+            head = messages[0] if messages else None
+            if isinstance(head, SystemMessage):
+                merged = SystemMessage(content=f"{head.content}\n\n{note}")
+                return request.override(messages=[merged, *messages[1:]])
+            return request.override(messages=[SystemMessage(content=note), *messages])
+
+        note = ("\n\n".join(_blocks(with_history=True))
                 + "\n\n（以上只用于理解指代、以及决定要不要写进专家工具的 `context`；"
                   "本轮任务仍是最后一条用户消息。）")
         # 放在原有系统提示之后、用户消息之前，保持用户消息在最后。
@@ -793,8 +813,91 @@ async def summarize_node(state: AgentState) -> dict:
 
 
 
+# ── 复合请求的 Query 拆分（记忆检索用）────────────────────────────────────
+# 复合请求用**整句**去检索，向量上只会偏向其中一部分（问到"天文图和小行星"时可能
+# 只召回天文图的记忆），或者召回一堆杂项。这里做一次**确定性**拆分：不调模型、
+# 不花钱、零抖动的固定开销 —— 拆出来的每个子查询各自检索，并发跑。
+
+# 强分隔：句读与多字连接词
+_SPLIT_STRONG = re.compile(
+    r"[，,；;。、\n]|还有|以及|顺便|同时|然后|接下来|另外|再加上")
+# 弱分隔：连词，两侧都够长才敢切（"和平""总和"这类词里也有）
+_SPLIT_WEAK = re.compile(r"和|与")
+_MIN_PART = 4          # 子查询至少 4 个字，太短的切出来只会污染检索
+_MAX_QUERIES = 3       # 再多的部分，记忆检索边际收益已经很低
+
+
+def _split_queries(request: str) -> list[str]:
+    """把请求拆成几个用于检索的子查询。拆不动就退回整句（**永不返回空**）。"""
+    text = (request or "").strip()
+    if not text:
+        return []
+
+    def _clean(parts: list[str]) -> list[str]:
+        out: list[str] = []
+        for part in parts:
+            part = part.strip(" \t　，,。？?！!、；;")
+            # 去掉句首的语气/连接词，让子查询更干净（"先查一下…" → "查一下…"）
+            part = re.sub(r"^(那么|那|然后|接着|再|另外|还有|以及|顺便|同时)+", "", part)
+            part = part.strip()
+            if len(part) >= _MIN_PART and part not in out:
+                out.append(part)
+        return out
+
+    parts = _clean(_SPLIT_STRONG.split(text))
+    if len(parts) < 2:
+        # 强分隔切不动，再试一次弱分隔：只有两侧都够长才采纳
+        weak = [p.strip() for p in _SPLIT_WEAK.split(text)]
+        if len(weak) >= 2 and all(len(p) >= _MIN_PART for p in weak):
+            parts = _clean(weak)
+    if len(parts) < 2:
+        return [text]
+    return parts[:_MAX_QUERIES]
+
+
+def _search_queries(queries: list[str], user_id: str, include_old: bool,
+                    min_score: float) -> list[list[dict]]:
+    """对每个子查询各检索一次；多个时**并发**跑（单查询保持原来的同步路径）。"""
+    def one(query: str) -> list[dict]:
+        return search_research(query, include_old=include_old,
+                               min_score=min_score, user_id=user_id)
+
+    if not queries:
+        return []
+    if len(queries) == 1:
+        return [one(queries[0])]
+
+    with ThreadPoolExecutor(max_workers=len(queries),
+                            thread_name_prefix="memq") as pool:
+        futures = [pool.submit(one, q) for q in queries]
+        out: list[list[dict]] = []
+        for query, fut in zip(queries, futures):
+            try:
+                out.append(fut.result(timeout=20))
+            except Exception:
+                logger.warning("[memory] 子查询「%s」检索失败，跳过", query[:20],
+                               exc_info=True)
+                out.append([])
+        return out
+
+
+def _memory_text_of(rows: list[tuple[str, dict]], multi: bool) -> str:
+    """拼成给总指挥看的记忆块。多路时**每行标出它来自哪个子查询** —— 总指挥据此切片。"""
+    lines: list[str] = []
+    for query, hit in rows:
+        text = (hit["entity"].get("text") or "").strip()
+        if not text:
+            continue
+        lines.append(f"- [{query[:16]}] {text}" if multi else f"- {text}")
+    return "\n".join(lines)
+
+
 def load_memory_node(state: AgentState) -> dict:
-    """统一加载长期记忆：三级缓存 + 联网。"""
+    """统一加载长期记忆：三级缓存 + 联网。
+
+    复合请求会先拆成几个子查询、**并发**各检索一次，再按子查询分组拼起来：
+    整句检索往往只命中其中一部分，而分组之后总指挥才能按部分切片分发。
+    """
     t0 = time.monotonic()
     request = state.request
     cached = qa_get(state.user_id, request)
@@ -806,13 +909,34 @@ def load_memory_node(state: AgentState) -> dict:
         high_score = 0.8
     else:
         _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
-        memories = search_research(request, include_old=_asks_old, min_score=0.75, user_id=state.user_id)
-        if not memories and any(w in request for w in ("问过", "记得", "回忆", "以前", "之前", "有没", "是否")):
-            memories = search_research(request, min_score=0.75, include_old=True, user_id=state.user_id)
-        memory_text = "\n".join(f"- {m['entity'].get('text', '')}" for m in memories) if memories else ""
-        old = memories[0]["entity"] if memories else {}
-        old_memory, old_topic, memory_hits = old.get("text", ""), old.get("topic", ""), len(memories)
-        high_score = memories[0]["entity"].get("semantic_score", memories[0]["score"]) if memories else 0.0
+        queries = _split_queries(request)
+        batches = _search_queries(queries, state.user_id, _asks_old, 0.75)
+        if not any(batches) and any(w in request for w in ("问过", "记得", "回忆", "以前", "之前", "有没", "是否")):
+            batches = _search_queries(queries, state.user_id, True, 0.75)
+
+        # 跨子查询去重：同一条记忆只留一次（归到最先命中它的那个子查询下）
+        seen: set[str] = set()
+        rows: list[tuple[str, dict]] = []
+        for query, hits in zip(queries, batches):
+            for hit in hits:
+                text = (hit["entity"].get("text") or "").strip()
+                key = text[:80]
+                if not text or key in seen:
+                    continue
+                seen.add(key)
+                rows.append((query, hit))
+        rows.sort(key=lambda r: r[1].get("score") or 0, reverse=True)
+
+        multi = len(queries) > 1
+        memory_text = _memory_text_of(rows, multi)
+        old = rows[0][1]["entity"] if rows else {}
+        old_memory, old_topic = old.get("text", ""), old.get("topic", "")
+        memory_hits = len(rows)
+        high_score = (rows[0][1].get("score") or 0.0) if rows else 0.0
+        if multi:
+            logger.info("%s 复合请求拆成 %d 个子查询检索：%s（去重后 %d 条）",
+                        timing_prefix(*state_ids(state)), len(queries),
+                        " | ".join(q[:14] for q in queries), len(rows))
     search_hit, l3 = semantic_get_stats(request)
     logger.info("%s L3 candidates=%d best=%s threshold=%.2f hit=%s nearest=%s%s",
                 timing_prefix(*state_ids(state)), l3["candidates"],
@@ -826,7 +950,8 @@ def load_memory_node(state: AgentState) -> dict:
             + wrap_untrusted(search_hit, "search_cache")
         )
     if not cached and memory_hits:
-        topics = list({m["entity"].get("topic", "") for m in memories if m["entity"].get("topic")})
+        topics = list({hit["entity"].get("topic", "") for _q, hit in rows
+                       if hit["entity"].get("topic")})
         qa_set(state.user_id, request, memory_text, old_memory, old_topic, topics)
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
@@ -1085,6 +1210,12 @@ _SUPERVISOR_PROMPT = (
     "专家**看不到**你和用户的对话、也看不到长期记忆，它只有 `task` 和 `context` 两个入参。\n"
     "  - 下面「可用背景」里如果有跟这一部分相关的记忆/历史结论，"
     "挑**相关的**几行写进 `context`；没有相关的就留空\n"
+    "  - 记忆每行前的 `[某某]` 是它来自哪一路检索的标签，**按标签对号入座**\n"
+    "  - **复合请求要按部分切片**：第 1 部分只给它那几行，不要把全量记忆倒进去 —— "
+    "把别部分的记忆塞给它会误导它（比如把观星记录塞给查小行星数据的那位）\n"
+    "  - 拿不准某条属于哪个部分，就**别给**：宁可少给，专家还能自己去查\n"
+    "  - 专家手里有 `personal_memory_search`（查个人记忆）；你要的只是用户个人情况"
+    "而手上没有时，在 `task` 里点一句「用户情况不明就先查一下他的个人记忆」\n"
     "  - 不要把整段对话原样倒给它 —— 那是没做筛选\n"
     "  - 前一轮专家给出的**关键数值**也要放进 `context`（或写进 `task`），否则它拿不到\n\n"
     "## 专家返回之后\n"
@@ -1184,26 +1315,29 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     if _team_graph is None:
         raise RuntimeError("团队子图未初始化（应先调用 build_multiagent）")
 
-    # 先告诉流式层"这题是不是复合"。串行复合题的第一位专家正文**也不该流** ——
-    # 否则用户先看到一份半成品，收尾时又被合成答案替换。信号来自 JEV 的复合概率；
-    # 判不出来（JEV 不可用）就按单部分处理，退化成"会闪"而不是"整轮没有流式"。
-    result = await _team_graph.ainvoke(
-        {
-            "messages": [{"role": "user", "content": state.request}],
-            "request": state.request,
-            "task": "",
-            "user_id": state.user_id,
-            "request_id": state.request_id,
-            "thread_id": state.thread_id,
-            "memory_text": state.memory_text,
-            "memory_high": state.memory_high,
-            "summary": state.summary,
-            "conversation": list(state.conversation),
-            "route_hint": state.route_hint or {},
-            "safety_verdict": state.safety_verdict,
-        },
-        {**config, "recursion_limit": TEAM_RECURSION_LIMIT},
-    )
+    # 专家手里的 `personal_memory_search` 要按用户隔离，而专家是按名字预先构建的
+    # 单例 —— 只能把本轮用户放进上下文，团队跑完立即复位。
+    memory_token = set_memory_user(state.user_id)
+    try:
+        result = await _team_graph.ainvoke(
+            {
+                "messages": [{"role": "user", "content": state.request}],
+                "request": state.request,
+                "task": "",
+                "user_id": state.user_id,
+                "request_id": state.request_id,
+                "thread_id": state.thread_id,
+                "memory_text": state.memory_text,
+                "memory_high": state.memory_high,
+                "summary": state.summary,
+                "conversation": list(state.conversation),
+                "route_hint": state.route_hint or {},
+                "safety_verdict": state.safety_verdict,
+            },
+            {**config, "recursion_limit": TEAM_RECURSION_LIMIT},
+        )
+    finally:
+        reset_memory_user(memory_token)
     messages = result.get("messages", [])
     records = _read_transcript(messages)
     workers = [r["worker"] for r in records]

@@ -49,10 +49,43 @@ def test_no_history_leaves_request_untouched():
     assert _SupervisorContext()._rewrite(request) is request
 
 
-def test_tool_round_is_left_alone():
-    """工具往返后再插系统消息会破坏 AI tool_call → Tool 的相邻约束，必须原样放过。"""
-    request = _FakeRequest(
-        [HumanMessage(content="帮我查查"), ToolMessage(content="已完成", tool_call_id="call-1")],
-        {"conversation": ["用户：明晚能看到冥王星吗", "助手：要不要我帮你查查土星？"]},
-    )
-    assert _SupervisorContext()._rewrite(request) is request
+def test_tool_round_never_inserts_a_message_in_the_middle():
+    """往返之后**不能插入**新消息（会破坏 AI tool_call → Tool 的相邻约束）。"""
+    from langchain_core.messages import AIMessage
+
+    system = SystemMessage(content="你是总指挥")
+    call = AIMessage(content="", tool_calls=[
+        {"name": "transfer_to_researcher", "args": {"task": "查木星"}, "id": "call-1"}])
+    tool = ToolMessage(content="已完成", tool_call_id="call-1")
+    request = _FakeRequest([system, HumanMessage(content="帮我查查"), call, tool], {
+        "conversation": ["用户：明晚能看到冥王星吗", "助手：要不要我帮你查查土星？"],
+        "memory_text": "- [今日天文图] 用户偏好英文天体名",
+    })
+
+    out = _SupervisorContext()._rewrite(request)
+
+    assert len(out.messages) == 4, [m.type for m in out.messages]
+    assert out.messages[2] is call and out.messages[3] is tool, "tool_call 与 Tool 必须相邻"
+    # 记忆并进第一条系统消息，位置不变
+    assert out.messages[0].content.startswith("你是总指挥")
+    assert "今日天文图" in out.messages[0].content, out.messages[0].content
+
+
+def test_memory_is_reinjected_on_later_turns_but_history_is_not():
+    """记忆每轮都要在（串行复合题的第二部分要按标签切片）；历史不重复注入。"""
+    from langchain_core.messages import AIMessage
+
+    system = SystemMessage(content="你是总指挥")
+    msg = [system, HumanMessage(content="查大红斑和发现者"),
+           AIMessage(content="", tool_calls=[
+               {"name": "transfer_to_researcher", "args": {"task": "查尺寸"}, "id": "c1"}]),
+           ToolMessage(content="1.4 万公里", tool_call_id="c1")]
+    request = _FakeRequest(msg, {
+        "conversation": ["用户：明晚能看到冥王星吗"],
+        "memory_text": "- [今日天文图] 用户偏好英文天体名",
+    })
+
+    out = _SupervisorContext()._rewrite(request)
+
+    assert "今日天文图" in out.messages[0].content, "第二轮拿不到记忆，就没法切片"
+    assert "明晚能看到冥王星吗" not in out.messages[0].content, "历史不该重复注入"

@@ -196,6 +196,8 @@ def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old
             f"{QA_PREFIX}{user_id}:{_key_hash(query)}",
             json.dumps({
                 "emb": emb,
+                # 记下原问题：语义缓存按相似度复用，复用时要判断"这标签还准不准"
+                "query": query,
                 "memory_text": memory_text,
                 "old_memory": old_memory,
                 "old_topic": old_topic,

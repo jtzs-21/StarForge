@@ -375,3 +375,25 @@ def test_no_memory_mode_means_no_context_and_tools_stay(monkeypatch):
 
     assert not (seen[0].get("memory_text") or ""), seen[0].get("memory_text")
     assert seen[0].get("memory_high") is False
+
+
+# ── 语义缓存复用：别把上一个问题的标签带过来 ──────────────────────────────
+
+def test_stale_tags_are_dropped_when_the_cache_reuses_another_question():
+    """问"有多大"复用了"是什么"的缓存块 —— 里面的 `[子查询]` 标签已不成立。"""
+    text = "- [先查一下大红斑尺寸] 大红斑约 1.4 万公里\n- [小行星] 灶神星"
+
+    out = MA._drop_stale_tags(text, "木星大红斑现在多大", "木星大红斑是什么")
+
+    assert "[" not in out, f"标签没抹掉: {out!r}"
+    assert "大红斑约 1.4 万公里" in out and "灶神星" in out
+
+
+def test_tags_survive_when_the_cached_question_is_the_same():
+    text = "- [小行星] 灶神星"
+    assert MA._drop_stale_tags(text, "同一句", "同一句") == text
+
+
+def test_old_cache_entries_without_a_query_lose_their_tags():
+    """老缓存没有 `query` 字段，宁可当成"别人的块"处理。"""
+    assert "[" not in MA._drop_stale_tags("- [某子查询] 某条目", None, "新问题")

@@ -932,6 +932,21 @@ def _memory_text_of(rows: list[tuple[str, dict]], multi: bool) -> str:
     return "\n".join(lines)
 
 
+_MEMO_TAG = re.compile(r"^- \[[^\]]*\] ")
+
+
+def _drop_stale_tags(memory_text: str, cached_query: str | None,
+                     request: str) -> str:
+    """语义缓存按相似度复用别人的记忆块时，把 `[子查询]` 标签抹掉。
+
+    那些标签是**上一个问题**拆句拆出来的（问"有多大"复用了"是什么"的块，
+    标签却写着"先查一下…尺寸"），总指挥照着标签切片会被带偏。
+    """
+    if (cached_query or "").strip() == (request or "").strip():
+        return memory_text
+    return "\n".join(_MEMO_TAG.sub("- ", ln) for ln in (memory_text or "").splitlines())
+
+
 def load_memory_node(state: AgentState) -> dict:
     """统一加载长期记忆：三级缓存 + 联网。
 
@@ -942,7 +957,8 @@ def load_memory_node(state: AgentState) -> dict:
     request = state.request
     cached = qa_get(state.user_id, request)
     if cached:
-        memory_text = cached.get("memory_text", "")
+        memory_text = _drop_stale_tags(cached.get("memory_text", ""),
+                                       cached.get("query"), request)
         old_memory = cached.get("old_memory", "")
         old_topic = cached.get("old_topic", "")
         # 缓存只存了正文，没存条数：按行数还原，别写死 1（日志和评测都会跟着说谎）

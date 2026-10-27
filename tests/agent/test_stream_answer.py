@@ -136,12 +136,17 @@ def test_one_tool_call_yields_exactly_one_status():
 # | 并行分支 | `('team:x', '1')` / `'2'` | 同一轮里总指挥发了多个交接工具，运行时并行执行，第二段是分支序号 |
 # | 专家产出回流 | `('team:x',)` + `node == 'tools'` | 与流式正文**同一份内容**，不滤就重复一次 |
 
-def _declared(n=2):
-    """总指挥调 declare_parts 的工具回执（它也在总指挥那张图里跑）。"""
-    m = _Msg(content=f"已声明共 {n} 个部分：研究、观测", type="tool")
-    m.name = "declare_parts"
+def _dispatch(n=2):
+    """总指挥**这一轮发了 n 个交接工具** —— 标准范式下"多部分"的唯一信号。
+
+    （`declare_parts` 那个工具已经删了：工具只应该是专家。压制判据改成数 tool_calls。)
+    """
+    m = _Msg(content="")
+    workers = ["researcher", "observer", "data_researcher"][:n]
+    m.tool_calls = [{"name": f"transfer_to_{w}", "args": {"task": "任务"},
+                     "id": f"c{i}", "type": "tool_call"} for i, w in enumerate(workers)]
     return (("team:run-1",), "messages",
-            (m, {"langgraph_node": "tools", "lc_agent_name": "supervisor"}))
+            (m, {"langgraph_node": "model", "lc_agent_name": "supervisor"}))
 
 def _sup_node(content, node="model"):
     """总指挥自己的一条消息（路由话或收尾）—— 一律不给用户看。"""
@@ -172,7 +177,7 @@ def _compose(content):
 def test_multi_part_hides_expert_bodies():
     """多部分请求：各专家的半成品正文一律不流，用户只看到末尾合成的**一份**答案。"""
     events = asyncio.run(_collect([
-        _declared(2),
+        _dispatch(2),
         _expert("这是研究员的半成品正文"),
         _expert("这是观星专家的半成品正文", node="observer"),
         _compose("合成后的最终答案"),
@@ -182,14 +187,14 @@ def test_multi_part_hides_expert_bodies():
 
 def test_multi_part_announces_part_count():
     """多部分请求推一条汇总进度（中间正文被压，用户全靠这条知道进度）。"""
-    events = asyncio.run(_collect([_declared(2), _expert("半成品"), _compose("合成")]))
+    events = asyncio.run(_collect([_dispatch(2), _expert("半成品"), _compose("合成")]))
     assert any("2 个部分" in (ev.get("status") or "") for ev in events), f"{events}"
 
 
 def test_multi_part_keeps_tool_progress_during_the_run():
     """压制只针对正文：工具进度与结果帧照常放行 —— 依次处理期间用户全靠它们知道还在干活。"""
     events = asyncio.run(_collect([
-        _declared(2),
+        _dispatch(2),
         _tool_event("search_web", "- 标题: https://a\n摘要"),
         _expert("半成品正文"),
     ]))
@@ -221,20 +226,20 @@ def test_single_part_still_streams_expert_body():
     assert _text(events) == "研究员的正常报告正文", f"单部分被误压制: {_text(events)!r}"
 
 
-def test_declared_one_part_still_streams_expert_body():
-    """模型明确声明"1 个部分"时同样不压制 —— 判据是 >1，不是"调过 declare_parts"。"""
+def test_a_single_tool_call_still_streams_expert_body():
+    """只发 1 个交接工具时不压制 —— 判据是 tool_call 数 >1。"""
     events = asyncio.run(_collect([
-        _declared(1),
+        _dispatch(1),
         _expert("研究员的正常报告正文"),
     ]))
     assert _text(events) == "研究员的正常报告正文", f"单部分被误压制: {_text(events)!r}"
 
 
-def test_summarize_before_declare_does_not_lock_in_single_part():
+def test_a_prefix_node_before_dispatch_does_not_lock_in_single_part():
     """supervisor 之前还有出 LLM 的主图节点（summarize 轮满 10 才跑）。"""
     events = asyncio.run(_collect([
         _main("这是压缩后的对话摘要", "summarize"),
-        _declared(2),
+        _dispatch(2),
         _expert("这是研究员的半成品正文"),
         _compose("合成后的最终答案"),
     ]))
@@ -536,7 +541,7 @@ def test_chunk_with_thinking_and_content_yields_both():
 def test_multi_part_still_streams_thinking():
     """多部分只压**正文**，思考帧照常放行 —— 与 status / 工具行同一条规则。"""
     events = asyncio.run(_collect([
-        _declared(2),
+        _dispatch(2),
         _think("中间这个专家的推理"),
         _expert("这是半成品正文"),
         _compose("合成答案"),

@@ -25,9 +25,7 @@ from langchain.agents.middleware import AgentState as LibraryAgentState
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
-from langchain_core.tools import InjectedToolCallId, tool
-from langgraph.prebuilt import InjectedState
-from langgraph.types import Command
+from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.graph import END, START, StateGraph
@@ -201,10 +199,11 @@ def _own_messages(messages: list) -> list:
 
 
 def _memory_variant(state) -> bool:
-    """这一轮该不该用「记忆回答版」（无搜索工具 + 记忆版提示词）。"""
-    if not _hist_field(state, "memory_high"):
-        return False
-    return declared_parts(_hist_field(state, "messages") or []) <= 1
+    """这一轮该不该用「记忆回答版」（无搜索工具 + 记忆版提示词）。
+
+    只看外层的 `memory_high`；「多部分不用记忆版」由 `_use_memory_agent` 在外层把关。
+    """
+    return bool(_hist_field(state, "memory_high"))
 
 
 def _task_text(state) -> str:
@@ -345,17 +344,30 @@ class _TeamContext(AgentMiddleware):
 
 
 class _SupervisorContext(AgentMiddleware):
-    """给总指挥补上对话历史：否则「它/那个/帮我查查」这类指代无法还原。"""
+    """给总指挥补上「可用背景」：对话历史 + 长期记忆。
+
+    标准范式里**专家看不到这些**，只有总指挥看得到 —— 它来决定要不要写进 `context`。
+    """
 
     def _rewrite(self, request):
-        history = _history_text(request.state or {})
-        if not history:
+        state = request.state or {}
+        history = _history_text(state)
+        memory = ((state.get("memory_text") if isinstance(state, dict)
+                   else getattr(state, "memory_text", "")) or "").strip()
+        if not history and not memory:
             return request
         messages = list(request.messages)
         # 只在首调注入：工具往返后再插消息会破坏 "AI tool_call → Tool" 的相邻约束。
         if any(isinstance(m, ToolMessage) for m in messages):
             return request
-        note = (history + "\n\n（以上历史只用于理解指代；本轮任务仍是最后一条用户消息。）")
+        blocks = []
+        if memory:
+            blocks.append(f"【与用户相关的记忆/背景（可挑选后放进 context）】\n{memory}")
+        if history:
+            blocks.append(history)
+        note = ("\n\n".join(blocks)
+                + "\n\n（以上只用于理解指代、以及决定要不要写进专家工具的 `context`；"
+                  "本轮任务仍是最后一条用户消息。）")
         # 放在原有系统提示之后、用户消息之前，保持用户消息在最后。
         index = 0
         while index < len(messages) and isinstance(messages[index], SystemMessage):
@@ -895,8 +907,12 @@ def _read_transcript(messages: list) -> list[dict]:
 _PART_FAILED = "（这一部分没能查到结果）"
 
 
-async def _run_expert(worker: str, task: str, state: dict) -> str:
-    """跑**一位**专家，返回它的正文。单发与批量并发共用这一条路。"""
+async def _run_expert(worker: str, task: str, context: str = "") -> str:
+    """跑**一位**专家，返回它的正文。
+
+    ⚠️ 标准 supervisor 范式的要求：专家能拿到的**全部**输入就是 `task` 和 `context`。
+    这里不再从团队状态里读 request / 记忆 / 对话历史 —— 那等于让上下文绕过总指挥的决策。
+    """
     agent = _TEAM_WORKERS.get(worker)
     if agent is None:
         logger.warning("[team] 没有名为 %s 的专家", worker)
@@ -904,17 +920,9 @@ async def _run_expert(worker: str, task: str, state: dict) -> str:
     try:
         out = await agent.ainvoke({
             "messages": [],
-            # `request` 保留原句（历史/上下文用），专家**实际作答**的是 `task`
-            # —— 见 `_task_text`，它优先取 task。
-            "request": state.get("request", ""),
+            "request": task,
             "task": task,
-            "user_id": state.get("user_id", ""),
-            "request_id": state.get("request_id", ""),
-            "thread_id": state.get("thread_id", ""),
-            "memory_text": state.get("memory_text", ""),
-            "memory_high": state.get("memory_high", False),
-            "summary": state.get("summary", ""),
-            "conversation": list(state.get("conversation") or []),
+            "memory_text": context,
         })
     except Exception as exc:
         # 一位专家挂掉不该炸掉整轮。给总指挥一句**中性**的失败说明：
@@ -926,56 +934,30 @@ async def _run_expert(worker: str, task: str, state: dict) -> str:
 
 
 def _worker_tool(worker: str, description: str):
-    """把一个专家包成工具：**调它 = 把任务交给该专家，返回值就是专家的答复**。
-
-    返回值就是那条 `ToolMessage` —— 总指挥下一轮**看得到**它，并据此决定下一步。
-    """
+    """把一个专家包成工具：**调它 = 把任务交给该专家，返回值就是专家的答复**。"""
     tool_name = f"transfer_to_{worker}"
 
     @tool(tool_name, description=description)
-    async def _call(task: str, state: Annotated[dict, InjectedState]) -> str:
-        """把任务交给该专家；task 要自包含（"它/那个"要还原成具体天体或话题）。"""
-        return await _run_expert(worker, task, state)
+    async def _call(task: str, context: str = "") -> str:
+        """把任务交给该专家。
+
+        Args:
+            task: **自包含**的子任务；"它 / 那个 / 上面说的"要还原成具体的天体或话题。
+            context: **你**决定交给它的背景（相关记忆、前一轮结论里的关键数据）。
+                不填它就只看得到 task —— 给多少上下文由你定。
+        """
+        return await _run_expert(worker, task, context)
 
     return _call
 
 
-_PARTS_RE = re.compile(r"共\s*(\d+)\s*个部分")
+# 多部分的"共几个"不再由工具声明：它可以从交接轨迹数出来（见 `_declared_parts_of`）。
+# 标准 supervisor 范式里工具只应该是专家 —— 多一个 `declare_parts` 就是多一条旁路。
 
 
-@tool
-def declare_parts(part_count: int,
-                  tool_call_id: Annotated[str, InjectedToolCallId]) -> Command | str:
-    """这一句请求包含**多个互不相同**的部分时，先调**一次**本工具报出总数。
-
-    只报数，**不排计划**：报完之后用交接工具一个一个派专家，每拿到一份产出再决定下一位。
-    单部分请求不要调本工具。
-    """
-    try:
-        n = int(part_count)
-    except (TypeError, ValueError):
-        n = 0
-    n = max(0, min(n, MAX_SUBTASKS))
-    if n < 2:
-        return "未采纳（只有 1 个部分时不必声明）。直接用交接工具交给一位专家即可。"
-
-    receipt = ToolMessage(
-        content=f"已声明共 {n} 个部分。请逐个交接，全部答完之后回一句「已完成」。",
-        name="declare_parts",
-        tool_call_id=tool_call_id,
-    )
-    return Command(update={"messages": [receipt]})
-
-
-def declared_parts(messages: list) -> int:
-    """总指挥声明的部分数。没声明 → **1**。"""
-    for msg in reversed(messages):
-        if getattr(msg, "name", "") != "declare_parts":
-            continue
-        m = _PARTS_RE.search(getattr(msg, "content", "") or "")
-        if m:
-            return max(1, min(int(m.group(1)), MAX_SUBTASKS))
-    return 1
+def _declared_parts_of(records: list[dict]) -> int:
+    """本轮实际派出几位专家 —— 取代原来靠工具回执解析的那套。"""
+    return max(1, len(records or []))
 
 
 class _HandoffCap(AgentMiddleware):
@@ -1079,10 +1061,8 @@ _SUPERVISOR_PROMPT = (
     "此外一律正常派专家，**不要过度拒绝**。\n\n"
     "## 判断有几个部分\n"
     "看这一句里包含**几个互不相同的意图**：\n"
-    "  - 只有一个意图 → 什么都不要声明，直接用交接工具交给一位专家"
-    "（**绝大多数请求都是这种**）\n"
-    f"  - 确有多个互不相同的意图 → **先调一次 `declare_parts` 报出总数**"
-    f"（最多 {MAX_SUBTASKS} 个），然后**一个一个**交接\n"
+    "  - 只有一个意图 → 只派一位专家（**绝大多数请求都是这种**）\n"
+    f"  - 确有多个互不相同的意图 → 分几次交出去（最多 {MAX_SUBTASKS} 位专家）\n"
     "  - 不要为了凑数硬拆：两件事属于同一类（比如两个都是查资料）就算一个部分\n\n"
     "## 多部分怎么交接\n"
     "先判断这几部分**有没有依赖**：\n"
@@ -1101,6 +1081,12 @@ _SUPERVISOR_PROMPT = (
     "  - **单部分请求：`task` 就用用户的原话**（只在还原指代时补上具体天体），"
     "不要换问法、不要加限定词 —— 专家只看得到 `task`，改写法会改变它取数的行为\n"
     "  - 一个部分只交给一位专家；它返回后你再决定下一位交给谁\n\n"
+    "## `context` 参数：上下文由你决定给多少\n"
+    "专家**看不到**你和用户的对话、也看不到长期记忆，它只有 `task` 和 `context` 两个入参。\n"
+    "  - 下面「可用背景」里如果有跟这一部分相关的记忆/历史结论，"
+    "挑**相关的**几行写进 `context`；没有相关的就留空\n"
+    "  - 不要把整段对话原样倒给它 —— 那是没做筛选\n"
+    "  - 前一轮专家给出的**关键数值**也要放进 `context`（或写进 `task`），否则它拿不到\n\n"
     "## 专家返回之后\n"
     "拿到产出后**不要复述**（最终答案由系统组装，你写了也是白写）：\n"
     "  - **还有部分没答** → 继续调交接工具，**不要**回「已完成」\n"
@@ -1180,7 +1166,8 @@ def _build_team_graph():
     """构建总指挥 —— 一个**已编译**的 `create_agent` 图。"""
     return create_agent(
         model=_build_llm(thinking=False),
-        tools=[declare_parts] + [_worker_tool(n, _TEAM_EXPERTS[n]) for n in _TEAM_WORKERS],
+        # 工具**只有专家**：不再有 declare_parts 这类旁路工具
+        tools=[_worker_tool(n, _TEAM_EXPERTS[n]) for n in _TEAM_WORKERS],
         system_prompt=_SUPERVISOR_PROMPT,
         state_schema=TeamState,
         middleware=[_SupervisorContext(), JevFastPath(), _HandoffCap(),
@@ -1223,7 +1210,7 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
         "subtasks": [{"route": _WORKER_ROUTE.get(r["worker"], ""),
                       "worker": r["worker"], "request": r["task"]} for r in records],
         "subtask_answers": [r["answer"] for r in records],
-        "declared_parts": declared_parts(messages),
+        "declared_parts": _declared_parts_of(records),
         "answer": _supervisor_final(messages),
     }
 
@@ -1473,7 +1460,6 @@ _TOOL_LABEL = {
     "nasa_apod": "NASA 每日天文图",
     "nasa_neo": "NASA 近地天体",
     "get_date_info": "查询今日历法",
-    "declare_parts": "分析请求",
 }
 
 
@@ -1589,11 +1575,13 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             owner = _owner_of(path, meta)
             node = meta.get("langgraph_node", "")
 
-            if getattr(msg, "name", "") == "declare_parts":
-                _subtask_n = declared_parts([msg])
-                if _subtask_n > 1 and not _parts_announced:
+            # 同一轮发多个交接工具 → 专家正文会交错着流出来，必须先压住
+            _tcs = getattr(msg, "tool_calls", None) or []
+            if _subtask_n == 1 and len(_tcs) > 1:
+                _subtask_n = len(_tcs)
+                if not _parts_announced:
                     _parts_announced = True
-                    yield {"status": f"这个请求包含 {_subtask_n} 个部分，正在依次处理…"}
+                    yield {"status": f"正在同时处理 {_subtask_n} 个部分…"}
             _nid = getattr(msg, "tool_call_id", "") or ""
             if (getattr(msg, "name", "") in _WORKER_TOOL_NAMES
                     and _nid and _nid not in _handoff_seen):

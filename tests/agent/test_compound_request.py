@@ -113,10 +113,11 @@ def test_worker_tool_carries_the_task_as_a_required_argument():
 
 
 def test_worker_tool_is_a_plain_async_tool():
-    """worker 工具是个**普通 async 工具**，不做任何消息历史手术。"""
+    """worker 工具是个**普通 async 工具**，不做任何消息历史手术，也没有注入参数。"""
     t = MA._worker_tool("researcher", "研究员")
     assert inspect.iscoroutinefunction(t.coroutine), "worker 工具要 await 专家图，必须是 async"
-    assert set(t.args) == {"task"}, f"除 task 外只该有注入参数: {set(t.args)}"
+    # 模型看到的 schema 里只有 task/context —— 没有 state/config 这类注入通道
+    assert set(t.args) == {"task", "context"}, f"除这两个外都算旁路: {set(t.args)}"
 
 
 def test_every_worker_has_a_tool_named_after_it():
@@ -143,56 +144,41 @@ def test_routing_criteria_live_in_the_tool_descriptions():
     assert "transfer_to_celebrity" in MA._TEAM_EXPERTS["science_teacher"]
 
 
-# ── declare_parts：流式层唯一的判据 ────────────────────────────────────────
+# ── 标准 supervisor 范式：工具只有专家，入参只有 task/context ────────────
 
-def _declared(n):
-    return ToolMessage(content=f"已声明共 {n} 个部分：甲、乙", name="declare_parts",
-                       tool_call_id="d1")
-
-
-def test_declared_parts_defaults_to_one():
-    """没声明 → 1（**不压制**）。"""
-    assert MA.declared_parts([]) == 1
-    assert MA.declared_parts([AIMessage(content="随便说点什么")]) == 1
+def test_there_is_no_extra_tool_besides_the_experts():
+    """标准范式里工具**只应该是专家** —— 不该再有 declare_parts 这类旁路工具。"""
+    assert not hasattr(MA, "declare_parts"), "旁路工具应该已经删掉"
+    g = MA._build_team_graph()
+    names = {t.name for t in getattr(g, "tools", [])} if hasattr(g, "tools") else set()
+    if names:  # create_agent 返回的是编译图，拿不到 tools 时靠下面的签名断言兜
+        assert names == {f"transfer_to_{n}" for n in MA._TEAM_WORKERS}, names
 
 
-def test_declared_parts_reads_the_tool_receipt():
-    assert MA.declared_parts([_declared(2)]) == 2
+def test_worker_tool_exposes_only_task_and_context():
+    """专家能拿到的**全部**入参就是 task 与 context —— 没有任何状态注入。"""
+    t = MA._worker_tool("researcher", "研究员")
+    assert set(t.args) == {"task", "context"}, f"多出来的入参就是旁路: {set(t.args)}"
+    assert t.args["task"].get("type") == "string"
+    assert t.args["context"].get("type") == "string"
 
 
-def test_declared_parts_takes_the_latest_declaration():
-    """模型可能声明两次（第二次改口）—— 取最后一次。"""
-    assert MA.declared_parts([_declared(2), _declared(3)]) == 3
+def test_the_expert_receives_no_team_state(monkeypatch):
+    """跑一次专家：它收到的状态里**没有**对话历史/记忆 —— 上下文不再绕过总指挥。"""
+    seen: list = []
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher",
+                        _fake_worker("researcher", "正文", seen))
+
+    asyncio.run(MA._run_expert("researcher", "查木星", "一段我挑给它的背景"))
+
+    st = seen[0]
+    assert st.get("conversation") in (None, []), f"对话历史漏给专家了: {st.get('conversation')}"
+    assert not st.get("summary"), f"摘要漏给专家了: {st.get('summary')}"
+    assert st.get("memory_text") == "一段我挑给它的背景", "context 没进 memory_text"
 
 
-def _declare(part_count):
-    """直接调工具函数，绕过注入参数（与 worker 工具那几条测试同一个手法）。"""
-    return MA.declare_parts.func(part_count=part_count, tool_call_id="d1")
-
-
-def test_declare_parts_only_reports_the_count():
-    """只报数：**不写计划、不导航**。下一步派谁由总指挥在循环里自己决定。"""
-    cmd = _declare(2)
-    assert not cmd.goto, f"不该自己导航: {cmd.goto!r}"
-    assert "plan" not in (cmd.update or {}), "不该再产出计划了"
-    receipt = cmd.update["messages"][-1]
-    assert receipt.name == "declare_parts", receipt.name
-    # 回执正文必须保持 `共 N 个部分`：declared_parts 靠它解析，流式层靠它决定压不压制
-    assert MA.declared_parts([receipt]) == 2, receipt.content
-
-
-def test_declare_parts_clamps_to_max_subtasks():
-    """模型幻觉出十几个部分时夹到上限：这个数是流式层压不压制的开关，越界会让它抖。"""
-    receipt = _declare(MA.MAX_SUBTASKS + 3).update["messages"][-1]
-    assert MA.declared_parts([receipt]) == MA.MAX_SUBTASKS, receipt.content
-    assert MA.declared_parts([_declared(99)]) == MA.MAX_SUBTASKS
-
-
-def test_declare_parts_refuses_single_part():
-    """只有 1 个部分时不声明 —— 单部分走的就是普通交接，不需要计数。"""
-    assert isinstance(_declare(1), str)
-    assert isinstance(_declare(0), str)
-    assert isinstance(_declare("胡说"), str)
+def test_an_empty_context_means_the_expert_sees_nothing_else():
+    assert MA._run_expert.__defaults__ == ("",), MA._run_expert.__defaults__
 
 
 # ── 合成 ──────────────────────────────────────────────────────────────────
@@ -382,8 +368,6 @@ def _multi_script():
     这就是 supervisor 与专家的**逐轮往返**：每个交接工具返回后模型都会被再叫一次。
     """
     return [
-        AIMessage(content="这个请求有两个部分。",
-                  tool_calls=[_tc("declare_parts", "c0", part_count=2)]),
         AIMessage(content="先查大红斑。",
                   tool_calls=[_tc("transfer_to_researcher", "c1",
                                   task="研究木星大红斑的最新进展。")]),
@@ -506,13 +490,6 @@ def test_handoff_cap_stops_the_loop():
     assert MA._HandoffCap._decision(_tool_state(0)) is None
     assert MA._HandoffCap._decision(_tool_state(1)) is None
     assert MA._HandoffCap._decision(_tool_state(MA.MAX_SUBTASKS)) == {"jump_to": "end"}
-
-
-def test_declare_parts_receipt_does_not_count_as_a_handoff():
-    """`declare_parts` 的回执不该被算成交接次数，否则上限会提前一格。"""
-    st = {"messages": [ToolMessage(content="已声明共 3 个部分。", name="declare_parts",
-                                   tool_call_id="d1")]}
-    assert MA._HandoffCap._decision(st) is None
 
 
 def _failing_worker(name, node_fn):

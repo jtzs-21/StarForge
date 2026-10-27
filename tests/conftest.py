@@ -27,4 +27,8 @@ os.environ["JEV_TIMEOUT"] = ""
 # 走的路径（要测 shadow/off 的用例在自己文件里 monkeypatch 覆盖）。
 os.environ["JEV_FASTPATH_MODE"] = "on"
 
+# 记忆重排（百炼 qwen3-vl-rerank）同理：测试不该真调外部接口 —— 慢、依赖外网、烧配额。
+# 要测重排行为的用例在自己文件里 monkeypatch 环境变量（见 tests/memory/test_retrieval.py）。
+os.environ["MEMORY_RERANK"] = "off"
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))

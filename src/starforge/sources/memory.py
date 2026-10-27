@@ -21,6 +21,7 @@ _mem0_main.lemmatize_for_bm25 = lambda text: text
 from starforge.core import store
 from starforge.core.cache import _embed, cache_get, cache_set, invalidate_qa_for_topic
 from starforge.core.textutil import MIN_KEEP_CHARS, prefilter_for_memory
+from starforge.sources.retrieval import RECALL_N, diversify, hybrid_recall, rerank
 from starforge.config import settings
 
 logger = logging.getLogger("starforge")
@@ -29,6 +30,9 @@ DB_PATH = Path(__file__).resolve().parents[3] / "data" / "starforge_memory.db"
 
 COLLECTION = store.COLLECTION_DEFAULT
 USER_ID = settings.user_id
+
+# 纯关键词命中（余弦未知）只收 BM25 前几名，再往后基本是词面巧合。
+_LEXICAL_ONLY_TOP = 5
 
 _mem: Memory | None = None
 _mem_lock = threading.Lock()
@@ -338,47 +342,53 @@ def search_research(
     if cached is not None:
         return cached
 
-    mem = _get_memory()
-    for attempt in range(3):
-        try:
-            hits = mem.search(
-                query,
-                top_k=max(limit * 3, 10),
-                filters={"user_id": user_id},
-                explain=True,
-            )
-            results = hits.get("results", []) if isinstance(hits, dict) else (hits or [])
-            break
-        except Exception as exc:
-            if attempt == 2:
-                logger.warning("记忆检索失败（重试3次仍失败），降级为无记忆: %s", exc)
-                return []
-            logger.warning("记忆检索第%d次失败，2秒后重试: %s", attempt + 1, exc)
-            time.sleep(2)
+    # 混合召回：稠密 + BM25，RRF 融合（移植自 FastAPI_in_LangChain 的检索管线）。
+    # 纯向量对精确术语不敏感（「GRS 风速 680」会把"风速与垂直变化"那条漏掉），
+    # BM25 正好补这一块；两路名次用 RRF 合成，不依赖分数尺度。
+    try:
+        candidates = hybrid_recall(query, user_id=user_id,
+                                   recall_n=max(limit * 4, RECALL_N))
+    except Exception:
+        # 绝不能把检索异常抛进问答路径：降级为"无记忆"比整轮失败好
+        logger.warning("记忆检索失败，降级为无记忆", exc_info=True)
+        return []
+
+    # 先重排：它会把"词面命中但其实不相关"的噪音切掉，所以**重排过的行不再过余弦闸**
+    # （否则 BM25 召回的精确词条目会被 0.75 的余弦门槛误杀，等于白加一路召回）。
+    candidates = rerank(query, candidates)
 
     out = []
-    for h in results:
-        if not isinstance(h, dict):
-            continue
-        meta = h.get("metadata") or {}
-        semantic = (h.get("score_details") or {}).get("semantic_score", h.get("score", 0))
-        if semantic < min_score:
-            continue
-        age = _age_days(h.get("created_at") or meta.get("created_at"))
+    for hit in candidates:
+        cosine = hit.get("cosine")
+        if hit.get("rerank_score") is not None:
+            semantic = cosine                      # 相关性交给重排，余弦只留作记忆闸的输入
+        elif cosine is None:
+            # 没有重排、又只有词面命中：只收 BM25 前几名，长尾基本是词面巧合。
+            if (hit.get("sparse_rank") or 999) > _LEXICAL_ONLY_TOP:
+                continue
+            semantic = None
+        else:
+            if cosine < min_score:
+                continue
+            semantic = cosine
+        age = _age_days(hit.get("created_at"))
         if age > DECAY_DAYS and not include_old:
             continue
-        if age > DECAY_DAYS:
+        if age > DECAY_DAYS and semantic is not None:
             semantic *= (1 - DECAY_RATE) ** (age - DECAY_DAYS)
         out.append({
             "entity": {
-                "topic": meta.get("topic", ""),
-                "text": h.get("memory", ""),
-                "sources": meta.get("sources", []),
+                "topic": hit.get("topic", ""),
+                "text": hit.get("text", ""),
+                "sources": (hit.get("metadata") or {}).get("sources", []),
                 "semantic_score": semantic,
             },
-            "score": semantic,
+            "score": semantic if semantic is not None else 0.0,
+            "rank_score": hit.get("rank_score", 0.0),
         })
-    out.sort(key=lambda x: x["score"], reverse=True)
+
+    # 顺序：重排序 → 同一主题限条数 → 取前 limit
+    out = diversify(out)
     result = out[:limit]
     for hit in result:
         entity = hit["entity"]

@@ -64,67 +64,81 @@ def test_memory_postprocess_skips_on_unparseable(monkeypatch):
 # BM25 融合发生在 mem0 内部（它自己调 `keyword_search` 做稀疏路），所以不存在"两路各
 # 调一次"可供断言 —— 这里锁的是参数正确性与降级行为。
 
-class _FakeMem:
-    """假 mem0 `Memory`：记录 `search()` 收到的参数，返回预设结果。"""
+def _cand(text, cosine=0.9, topic="木星", created_at="", sparse_rank=None, rrf=0.03):
+    """一条混合召回候选（与 `retrieval.hybrid_recall` 的返回形状一致）。"""
+    return {"id": text, "text": text, "topic": topic, "created_at": created_at,
+            "metadata": {"topic": topic}, "cosine": cosine,
+            "sparse_rank": sparse_rank, "rank_score": rrf}
 
-    def __init__(self, results=None, raises=None):
-        self.calls = []
-        self._results, self._raises = results or [], raises
 
-    def search(self, query, **kw):
-        self.calls.append({"query": query, **kw})
-        if self._raises:
-            raise self._raises
-        return {"results": self._results}
-
-def _search_patch(monkeypatch, fake):
-    """把这个假 Memory 接到 search_research 上，并绕过缓存。"""
+def _recall_patch(monkeypatch, rows=None, raises=None):
+    """把混合召回换成假实现，并绕过缓存与主题来源表。"""
     import starforge.sources.memory as M
-    monkeypatch.setattr(M, "_get_memory", lambda: fake)
+    calls: list[dict] = []
+
+    def fake(query, *, user_id, recall_n):
+        calls.append({"query": query, "user_id": user_id, "recall_n": recall_n})
+        if raises:
+            raise raises
+        return [dict(r) for r in (rows or [])]
+
+    monkeypatch.setattr(M, "hybrid_recall", fake)
     monkeypatch.setattr(M, "cache_get", lambda k: None)
     monkeypatch.setattr(M, "cache_set", lambda *a, **k: None)
-    return M
+    monkeypatch.setattr(M, "load_topic_sources", lambda _t: ([], 0.0))
+    return M, calls
 
-def test_search_uses_top_k_not_limit(monkeypatch):
-    """检索必须用 top_k=（limit= 会被 kwargs 静默吞掉）。"""
-    fake = _FakeMem()
-    M = _search_patch(monkeypatch, fake)
+
+def test_search_recalls_wider_than_limit(monkeypatch):
+    """召回要按 limit 放大（RRF 需要余量），并且必须带用户隔离。"""
+    M, calls = _recall_patch(monkeypatch)
     M.search_research("木星大红斑", limit=5, user_id="u1")
 
-    assert len(fake.calls) == 1, f"应当只查一次: {fake.calls}"
-    call = fake.calls[0]
-    assert "top_k" in call, f"没用 top_k（limit= 会被静默吞掉）: {call}"
-    # 超量召回的倍数沿用原版的 `max(limit * 3, 10)`
-    assert call["top_k"] == max(5 * 3, 10), f"top_k 的余量与原版不一致: {call}"
-    assert call.get("filters") == {"user_id": "u1"}, f"没带用户隔离: {call}"
-    assert call.get("explain") is True, "explain=True 才拿得到 score_details.semantic_score"
+    assert len(calls) == 1, f"应当只召回一次: {calls}"
+    assert calls[0]["recall_n"] == max(5 * 4, M.RECALL_N), calls
+    assert calls[0]["user_id"] == "u1", f"没带用户隔离: {calls}"
+
 
 def test_search_retries_before_giving_up(monkeypatch):
-    """检索重试 3 次才降级为空（防网络抖动误判无记忆）。"""
-    fake = _FakeMem(raises=RuntimeError("抖动"))
-    M = _search_patch(monkeypatch, fake)
-    monkeypatch.setattr(M.time, "sleep", lambda _s: None)   # 别真等 4 秒
-    assert M.search_research("木星大红斑", user_id="u1") == []
-    assert len(fake.calls) == 3, f"应当重试 3 次，实际 {len(fake.calls)} 次"
+    """检索要重试 3 次才放弃（防网络抖动误判成"无记忆"）。"""
+    import starforge.sources.retrieval as R
+    monkeypatch.setattr(R, "_embed", lambda q: [0.1] * 4)
+    monkeypatch.setattr(R.time, "sleep", lambda _s: None)
+    attempts: list = []
 
-def test_search_degrades_to_empty_when_mem0_raises(monkeypatch):
-    """检索层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。"""
-    fake = _FakeMem(raises=RuntimeError("Milvus 挂了"))
-    M = _search_patch(monkeypatch, fake)
+    class _Client:
+        def search(self, **_kw):
+            attempts.append(1)
+            raise RuntimeError("抖动")
+
+    monkeypatch.setattr(R.store, "get_client", lambda: _Client())
+    R.hybrid_recall("木星", user_id="u1", recall_n=5)   # 两路都失败也不该往外抛
+
+    assert len(attempts) == 6, f"稠密 + BM25 各重试 3 次，实际 {len(attempts)} 次"
+
+
+def test_search_degrades_to_empty_when_recall_raises(monkeypatch):
+    """召回层抛异常时必须降级为"无记忆"，**绝不能把异常抛进问答路径**。"""
+    M, _ = _recall_patch(monkeypatch, raises=RuntimeError("Milvus 挂了"))
     assert M.search_research("木星大红斑", user_id="u1") == []
+
 
 def test_search_drops_hits_below_min_score(monkeypatch):
     """低于 min_score 的命中必须丢掉 —— 它是"记忆已覆盖→不联网"那道闸的输入。"""
-    fake = _FakeMem(results=[
-        {"id": "a", "memory": "相关的", "score": 0.9, "metadata": {"topic": "木星"},
-         "score_details": {"semantic_score": 0.9}},
-        {"id": "b", "memory": "不相关的", "score": 0.4, "metadata": {"topic": "木星"},
-         "score_details": {"semantic_score": 0.4}},
-    ])
-    M = _search_patch(monkeypatch, fake)
+    M, _ = _recall_patch(monkeypatch, rows=[_cand("相关的", cosine=0.9),
+                                            _cand("不相关的", cosine=0.4)])
     out = M.search_research("木星大红斑", min_score=0.75, user_id="u1")
     assert [o["entity"]["text"] for o in out] == ["相关的"], out
     assert out[0]["entity"]["semantic_score"] == 0.9
+
+
+def test_lexical_only_hits_are_kept_only_from_the_top(monkeypatch):
+    """纯 BM25 命中没有余弦分：只收前几名，长尾基本是词面巧合。"""
+    M, _ = _recall_patch(monkeypatch, rows=[_cand("BM25 命中", cosine=None, sparse_rank=2),
+                                            _cand("BM25 长尾", cosine=None, sparse_rank=9)])
+    out = M.search_research("木星大红斑", min_score=0.75, user_id="u1")
+    assert [o["entity"]["text"] for o in out] == ["BM25 命中"], out
+
 
 # ── 缺陷 5：检索缓存键不含 user_id ─────────────────────────────────────────
 
@@ -133,7 +147,7 @@ def test_search_cache_key_includes_user_id(monkeypatch):
     import starforge.sources.memory as M
     keys = []
 
-    monkeypatch.setattr(M, "_get_memory", lambda: _FakeMem())
+    monkeypatch.setattr(M, "hybrid_recall", lambda q, **kw: [])
     monkeypatch.setattr(M, "cache_get", lambda k: keys.append(k) or None)
     monkeypatch.setattr(M, "cache_set", lambda k, *a, **kw: keys.append(k))
 
@@ -207,26 +221,16 @@ def test_search_decays_naive_created_at(monkeypatch):
 
     修复前 age 恒为 0 → 0.9 分原样返回，等于"老记忆永远是新鲜的"。
     """
-    fake = _FakeMem(results=[{
-        "id": "a", "memory": "老结论", "score": 0.9,
-        "metadata": {"topic": "木星", "created_at": _iso(200, naive=True)},
-        "score_details": {"semantic_score": 0.9},
-    }])
-    M = _search_patch(monkeypatch, fake)
-    monkeypatch.setattr(M, "load_topic_sources", lambda _t: ([], 0.0))
+    M, _ = _recall_patch(monkeypatch, rows=[
+        _cand("老结论", cosine=0.9, created_at=_iso(200, naive=True))])
 
     assert M.search_research("木星大红斑", min_score=0.75, user_id="u1") == []
 
 
 def test_search_keeps_recent_naive_created_at(monkeypatch):
     """刚刚写入、同样不带时区的记忆不能被误伤。"""
-    fake = _FakeMem(results=[{
-        "id": "a", "memory": "新结论", "score": 0.9,
-        "metadata": {"topic": "木星", "created_at": _iso(1, naive=True)},
-        "score_details": {"semantic_score": 0.9},
-    }])
-    M = _search_patch(monkeypatch, fake)
-    monkeypatch.setattr(M, "load_topic_sources", lambda _t: ([], 0.0))
+    M, _ = _recall_patch(monkeypatch, rows=[
+        _cand("新结论", cosine=0.9, created_at=_iso(1, naive=True))])
 
     out = M.search_research("木星大红斑", min_score=0.75, user_id="u1")
     assert len(out) == 1 and out[0]["entity"]["text"] == "新结论", out

@@ -969,14 +969,18 @@ def load_memory_node(state: AgentState) -> dict:
                     continue
                 seen.add(key)
                 rows.append((query, hit))
-        rows.sort(key=lambda r: r[1].get("score") or 0, reverse=True)
+        # 排序用**融合序**（RRF），不是余弦：混合召回的价值就在"两路都靠前"，
+        # 按余弦重排等于把 BM25 的贡献又抹掉了。
+        rows.sort(key=lambda r: (r[1].get("rank_score") or 0,
+                                 r[1].get("score") or 0), reverse=True)
 
         multi = len(queries) > 1
         memory_text = _memory_text_of(rows, multi)
         old = rows[0][1]["entity"] if rows else {}
         old_memory, old_topic = old.get("text", ""), old.get("topic", "")
         memory_hits = len(rows)
-        high_score = (rows[0][1].get("score") or 0.0) if rows else 0.0
+        # 纯关键词命中的 score 是 0.0（余弦未知），不能拿它当"最高分"
+        high_score = max((r[1].get("score") or 0.0) for r in rows) if rows else 0.0
         if multi:
             logger.info("%s 复合请求拆成 %d 个子查询检索：%s（去重后 %d 条）",
                         timing_prefix(*state_ids(state)), len(queries),

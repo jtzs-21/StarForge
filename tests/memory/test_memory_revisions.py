@@ -25,6 +25,16 @@ class _FakeMem:
         return {"results": self._results}
 
 
+def _recall(monkeypatch, hits):
+    """把混合召回换成预置结果（把旧 hit 形状换算成候选形状）。"""
+    rows = [{"id": h["id"], "text": h["memory"],
+             "topic": h["metadata"].get("topic", ""),
+             "created_at": h["metadata"].get("created_at", ""),
+             "metadata": h["metadata"], "cosine": h["score"],
+             "sparse_rank": None, "rank_score": 0.03} for h in hits]
+    monkeypatch.setattr(M, "hybrid_recall", lambda q, **kw: [dict(r) for r in rows])
+
+
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     """把 mem0 / Milvus / Redis 全换成假的，DB 指到临时文件。"""
@@ -74,8 +84,7 @@ def test_sources_of_other_topics_are_not_merged(env):
 
 def test_search_backfills_topic_level_sources(env, monkeypatch):
     """新记忆 metadata 里没有 sources —— 检索时必须按主题补一份。"""
-    fake = _FakeMem([], [_hit()])
-    monkeypatch.setattr(M, "_get_memory", lambda: fake)
+    _recall(monkeypatch, [_hit()])
     M.save_topic_sources("木星", ["https://a/1", "https://a/2"])
 
     hits = M.search_research("大红斑", user_id="u1")
@@ -84,16 +93,14 @@ def test_search_backfills_topic_level_sources(env, monkeypatch):
 
 def test_search_does_not_clobber_legacy_row_sources(env, monkeypatch):
     """老数据每条自带 sources，保留它，不要被主题表（可能是空的）覆盖。"""
-    fake = _FakeMem([], [_hit(topic="旧主题", sources=["https://old/1"])])
-    monkeypatch.setattr(M, "_get_memory", lambda: fake)
+    _recall(monkeypatch, [_hit(topic="旧主题", sources=["https://old/1"])])
 
     hits = M.search_research("旧事实", user_id="u1")
     assert hits[0]["entity"]["sources"] == ["https://old/1"], hits
 
 
 def test_search_without_topic_sources_stays_empty(env, monkeypatch):
-    fake = _FakeMem([], [_hit(topic="没有来源的主题")])
-    monkeypatch.setattr(M, "_get_memory", lambda: fake)
+    _recall(monkeypatch, [_hit(topic="没有来源的主题")])
     hits = M.search_research("x", user_id="u1")
     assert hits[0]["entity"]["sources"] == []
 

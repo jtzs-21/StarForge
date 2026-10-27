@@ -3,6 +3,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 # 测试**永不上传**追踪数据，且这里必须早于任何 `starforge` 的 import。
 #
 # 两个理由，缺哪个都该关：跑测试不该依赖外部服务（没网就慢、挂了就红），以及它会
@@ -27,8 +29,20 @@ os.environ["JEV_TIMEOUT"] = ""
 # 走的路径（要测 shadow/off 的用例在自己文件里 monkeypatch 覆盖）。
 os.environ["JEV_FASTPATH_MODE"] = "on"
 
-# 记忆重排（百炼 qwen3-vl-rerank）同理：测试不该真调外部接口 —— 慢、依赖外网、烧配额。
-# 要测重排行为的用例在自己文件里 monkeypatch 环境变量（见 tests/memory/test_retrieval.py）。
-os.environ["MEMORY_RERANK"] = "off"
+# 记忆重排（百炼 qwen3-vl-rerank）在生产里是**常开**的，但测试不该真调外部接口 ——
+# 慢、依赖外网、烧配额。这里把重排客户端打断，走"失败→退回 RRF 序"的分支，
+# 顺便让所有单测都覆盖到这条降级路径。要测重排本身的用例在自己文件里覆盖这个 patch
+# （见 tests/memory/test_retrieval.py）。
+
+
+@pytest.fixture(autouse=True)
+def _no_rerank_call(monkeypatch):
+    import starforge.sources.retrieval as _retrieval
+
+    class _Boom:
+        def post(self, *_a, **_kw):
+            raise RuntimeError("测试不调重排接口")
+
+    monkeypatch.setattr(_retrieval, "_client", lambda: _Boom())
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))

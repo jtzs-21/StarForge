@@ -107,13 +107,24 @@ def test_the_recall_is_bounded_by_recall_n(patched):
 # ── 去重（同主题限条数）──────────────────────────────────────────────────
 
 def test_diversify_caps_rows_per_topic():
-    """一个 136 条的大主题会把别的话题整个挤掉 —— 同一主题最多留 2 条。"""
-    rows = [{"topic": "大主题", "text": "1"}, {"topic": "大主题", "text": "2"},
-            {"topic": "大主题", "text": "3"}, {"topic": "别的话题", "text": "4"}]
+    """一个 136 条的大主题会把别的话题整个挤掉 —— 同一主题最多留 4 条。"""
+    rows = [{"topic": "大主题", "text": str(i)} for i in range(6)]
+    rows.append({"topic": "别的话题", "text": "x"})
 
     out = R.diversify(rows)
 
-    assert [r["text"] for r in out] == ["1", "2", "4"], out
+    assert [r["text"] for r in out] == ["0", "1", "2", "3", "x"], out
+
+
+def test_the_pipeline_knobs_are_the_agreed_values():
+    """把拍板的三个数钉住：重排阈值 0.7、同主题 4 条、重排常开（没有开关）。"""
+    assert R.RERANK_MIN == 0.7
+    assert R.MAX_PER_TOPIC == 4
+
+
+def test_diversify_respects_an_explicit_cap():
+    rows = [{"topic": "T", "text": "1"}, {"topic": "T", "text": "2"}, {"topic": "T", "text": "3"}]
+    assert [r["text"] for r in R.diversify(rows, max_per_topic=2)] == ["1", "2"]
 
 
 def test_diversify_keeps_rows_without_a_topic():
@@ -137,8 +148,14 @@ def _resp(scores):
 
 def test_rerank_cuts_noise(monkeypatch):
     """纯词面命中的噪音靠重排切掉（实测相关 0.83 / 不相关 0.41）。"""
-    monkeypatch.setenv("MEMORY_RERANK", "on")
-    monkeypatch.setattr(R.httpx, "post", lambda *a, **kw: _resp([0.83, 0.41, 0.9]))
+    class _FakeClient:
+        def __init__(self, scores):
+            self._scores = scores
+
+        def post(self, *_a, **_kw):
+            return _resp(self._scores)
+
+    monkeypatch.setattr(R, "_client", lambda: _FakeClient([0.83, 0.41, 0.9]))
     rows = [{"text": "定义"}, {"text": "费米悖论噪音"}, {"text": "另一条定义"}]
 
     out = R.rerank("大红斑是什么", rows)
@@ -149,8 +166,14 @@ def test_rerank_cuts_noise(monkeypatch):
 
 def test_rerank_keeps_at_least_one_row(monkeypatch):
     """全部低于阈值时至少留最相关那条 —— 否则用户看到"无记忆"，其实库里有东西。"""
-    monkeypatch.setenv("MEMORY_RERANK", "on")
-    monkeypatch.setattr(R.httpx, "post", lambda *a, **kw: _resp([0.2, 0.1]))
+    class _FakeClient:
+        def __init__(self, scores):
+            self._scores = scores
+
+        def post(self, *_a, **_kw):
+            return _resp(self._scores)
+
+    monkeypatch.setattr(R, "_client", lambda: _FakeClient([0.2, 0.1]))
 
     out = R.rerank("问题", [{"text": "甲"}, {"text": "乙"}])
 
@@ -159,22 +182,12 @@ def test_rerank_keeps_at_least_one_row(monkeypatch):
 
 def test_rerank_failure_falls_back_to_the_rrf_order(monkeypatch):
     """重排接口挂了不能影响可用性：原顺序返回。"""
-    monkeypatch.setenv("MEMORY_RERANK", "on")
 
-    def boom(*a, **kw):
-        raise RuntimeError("接口挂了")
+    class _Boom:
+        def post(self, *_a, **_kw):
+            raise RuntimeError("接口挂了")
 
-    monkeypatch.setattr(R.httpx, "post", boom)
+    monkeypatch.setattr(R, "_client", lambda: _Boom())
     rows = [{"text": "甲"}, {"text": "乙"}]
 
     assert R.rerank("问题", rows) == rows
-
-
-def test_rerank_can_be_switched_off(monkeypatch):
-    monkeypatch.setenv("MEMORY_RERANK", "off")
-    called = []
-    monkeypatch.setattr(R.httpx, "post", lambda *a, **kw: called.append(1))
-
-    rows = [{"text": "甲"}]
-    assert R.rerank("问题", rows) == rows
-    assert not called, "关掉之后不该再发请求"

@@ -324,7 +324,7 @@ def _age_days(created_at: str | None) -> float:
 
 def search_research(
     query: str,
-    limit: int = 5,
+    limit: int = 10,
     include_old: bool = False,
     min_score: float = 0.75,
     user_id: str = USER_ID,

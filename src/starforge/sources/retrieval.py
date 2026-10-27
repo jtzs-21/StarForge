@@ -13,7 +13,7 @@
 """
 
 import logging
-import os
+import threading
 import time
 
 import httpx
@@ -30,7 +30,7 @@ RRF_K = 60
 # 每路召回多少条候选：太小 BM25 的长尾进不来，太大 RRF 会被噪声稀释。
 RECALL_N = 20
 # 同一主题最多进几条：一个 136 条的大主题会把别的话题挤出去。
-MAX_PER_TOPIC = 2
+MAX_PER_TOPIC = 4
 
 _DENSE_PARAMS = {"metric_type": "COSINE", "params": {"ef": 64}}
 _SPARSE_PARAMS = {"metric_type": "BM25"}
@@ -167,14 +167,44 @@ def diversify(rows: list[dict], max_per_topic: int = MAX_PER_TOPIC) -> list[dict
 # 这里用 httpx 直连，不引入 dashscope 依赖；任何失败都退回 RRF 顺序，不影响可用性。
 
 RERANK_URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
-# 实测：相关条目 0.83、不相关 0.41。0.45 能把噪音切掉又不误杀弱相关。
-RERANK_MIN = float(os.getenv("MEMORY_RERANK_MIN", "0.45"))
+RERANK_MODEL = "qwen3-vl-rerank"
+
+# 共用一个带 keep-alive 的连接池：`httpx.post` 每次都新建连接，光 TLS 握手就要几百毫秒，
+# 而这段跑在首字之前。客户端本身线程安全，多路检索并发调用没问题。
+_rerank_client: httpx.Client | None = None
+_rerank_lock = threading.Lock()
+
+
+def _client() -> httpx.Client:
+    global _rerank_client
+    if _rerank_client is None:
+        with _rerank_lock:
+            if _rerank_client is None:
+                _rerank_client = httpx.Client(
+                    timeout=12,
+                    limits=httpx.Limits(max_keepalive_connections=8,
+                                         keepalive_expiry=60.0),
+                )
+    return _rerank_client
+
+
+def warmup() -> None:
+    """把重排接口的 DNS/TLS 挪到启动时（实测冷调 ~1.0s，热连接 ~0.3s）。失败静默。"""
+    from starforge.config import settings
+    try:
+        _client().post(
+            RERANK_URL,
+            headers={"Authorization": f"Bearer {settings.embedding_api_key}"},
+            json={"model": RERANK_MODEL,
+                  "input": {"query": "预热", "documents": ["预热"]},
+                  "parameters": {"return_documents": False}},
+        )
+    except Exception:
+        logger.warning("[retrieval] 重排预热失败（不影响请求）")
+# 重排阈值：低于它的候选直接丢掉（一条都不达标时保底留最相关那条）。
+RERANK_MIN = 0.7
 # 重排载荷上限：记忆条目短，20 条足够；再多是白花调用费。
 RERANK_CANDIDATES = 20
-
-
-def _rerank_model() -> str:
-    return os.getenv("MEMORY_RERANK_MODEL", "qwen3-vl-rerank")
 
 
 def rerank(query: str, rows: list[dict], *,
@@ -186,17 +216,15 @@ def rerank(query: str, rows: list[dict], *,
     """
     if not rows:
         return rows
-    if os.getenv("MEMORY_RERANK", "").strip().lower() in ("off", "0", "false"):
-        return rows
 
     from starforge.config import settings
 
     docs = [r.get("text") or "" for r in rows[:RERANK_CANDIDATES]]
     try:
-        resp = httpx.post(
+        resp = _client().post(
             RERANK_URL,
             headers={"Authorization": f"Bearer {settings.embedding_api_key}"},
-            json={"model": _rerank_model(),
+            json={"model": RERANK_MODEL,
                   "input": {"query": query, "documents": docs},
                   "parameters": {"return_documents": False}},
             timeout=12,

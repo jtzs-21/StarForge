@@ -20,6 +20,7 @@ logger = logging.getLogger("starforge")
 
 _warm_task: asyncio.Task | None = None
 _jev_warm: asyncio.Task | None = None
+_embed_warm: asyncio.Task | None = None
 
 
 def _warm_apod() -> None:
@@ -48,6 +49,21 @@ async def _warm_jev() -> None:
         logger.warning("[启动] JEV 预热失败（不影响请求）", exc_info=True)
 
 
+def _warm_embed() -> None:
+    """预热 embedding：冷启动首次调用实测 2.0 秒，热连接只要 0.14 秒。
+
+    这段在**每个问题**的必经路径上（记忆检索要先向量化），不预热的话第一个问题
+    白等两秒。顺带把 lru 填上一条，同句再问直接 0ms。失败静默。
+    """
+    from starforge.core.cache import _embed
+    from starforge.sources import retrieval
+    try:
+        _embed("预热")
+    except Exception:
+        logger.warning("[启动] embedding 预热失败（不影响请求）", exc_info=True)
+    retrieval.warmup()
+
+
 async def close_jev() -> None:
     from starforge.orchestration import jev_router
     await jev_router.close_client()
@@ -56,11 +72,13 @@ async def close_jev() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动自检：核心密钥缺失直接报错（uvicorn 启动失败并给出指引），可选能力缺失打印 warning。"""
-    global _warm_task, _jev_warm
+    global _warm_task, _jev_warm, _embed_warm
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
     from starforge.sources.memory import COLLECTION
     _warm_task = asyncio.create_task(asyncio.to_thread(_warm_apod))
+    # embedding 的冷启动是秒级的（实测 2.0s → 热连接 0.14s），而每个问题都要先向量化
+    _embed_warm = asyncio.create_task(asyncio.to_thread(_warm_embed))
     # JEV 的冷 DNS/冷 TLS 必须挪出首个问题：它的超时只有 4s，而冷解析是秒级的
     _jev_warm = asyncio.create_task(_warm_jev())
     logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
@@ -72,6 +90,11 @@ async def lifespan(app: FastAPI):
                 _warm_task.cancel()
         except Exception:
             logger.warning("APOD 预热任务取消失败", exc_info=True)
+        try:
+            if _embed_warm is not None and not _embed_warm.done():
+                _embed_warm.cancel()
+        except Exception:
+            logger.warning("embedding 预热任务取消失败", exc_info=True)
         try:
             if _jev_warm is not None and not _jev_warm.done():
                 _jev_warm.cancel()

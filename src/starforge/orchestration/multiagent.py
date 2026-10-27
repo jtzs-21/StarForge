@@ -1001,6 +1001,25 @@ def _is_parallel_branch(path) -> bool:
     return segs[1] != "tools"
 
 
+def _worker_call_names(msg) -> set[str]:
+    """这条消息里出现了哪些**交接**工具调用。
+
+    流式下工具调用是**分片**到达的：`AIMessageChunk.tool_calls` 要等参数收全才填，
+    参数还在流的时候是空的。只读 `tool_calls` 就等于永远看不到派活 ——
+    线上中间稿漏给前端，根因就在这里（reset 判据从来没触发过）。
+    """
+    names: set[str] = set()
+    for tc in (getattr(msg, "tool_calls", None) or []):
+        name = str((tc or {}).get("name") or "")
+        if name.startswith("transfer_to_"):
+            names.add(name)
+    for tc in (getattr(msg, "tool_call_chunks", None) or []):
+        name = str((tc or {}).get("name") or "")
+        if name.startswith("transfer_to_"):
+            names.add(name)
+    return names
+
+
 def _owner_of(path, meta: dict | None = None) -> str:
     """这条流式消息出自**哪个 agent**（`supervisor` / 某个 worker / `compose` …）。"""
     name = (meta or {}).get("lc_agent_name")
@@ -1656,12 +1675,23 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     _seen_parallel = False
     _handoff_done = 0
     _handoff_seen: set[str] = set()
+    _dispatch_rounds = 0
+    _dispatch_counted = False
 
     def _take_tool_span(key: str) -> int:
         """结掉这一批工具的耗时（取走即清空，不会重复计入）。"""
         _t_tool.pop(key, None)
         return _t_tool_span.pop(key, 0)
     yield {"status": "正在分析你的问题…"}
+    # 前置判据：请求本身就能拆成多段 → 一开始就按复合处理、压住专家正文。
+    # 这是唯一能在**第一位专家开口之前**就知道的信息，而且是确定性的（不调模型、零延迟）；
+    # JEV 的复合概率在 0.28~0.32 之间抖，已经证明不能当判据。
+    # 没有这一条，串行复合题的第一份正文会先流出去（用户看到的"中间文"），
+    # 再等第二次派活时的 reset 清掉 —— 那时已经晚了。
+    if len(_split_queries(request)) > 1:
+        _subtask_n = 2
+        _parts_announced = True
+        yield {"status": "这个请求包含多个部分，正在依次处理…"}
     request_id = uuid.uuid4().hex
     async for event in graph.astream(
         {"request": request, "user_id": user_id,
@@ -1721,30 +1751,36 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             owner = _owner_of(path, meta)
             node = meta.get("langgraph_node", "")
 
-            # 同一轮发多个交接工具 → 专家正文会交错着流出来，必须先压住
-            _tcs = getattr(msg, "tool_calls", None) or []
-            if _subtask_n == 1 and len(_tcs) > 1:
-                _subtask_n = len(_tcs)
-                if not _parts_announced:
-                    _parts_announced = True
-                    yield {"status": f"正在同时处理 {_subtask_n} 个部分…"}
-            # 还有下一位专家 = 这题是复合，前面流出去的正文只是**中间稿**。
-            # 发 reset 让前端清空重来（前端本来就有这个能力，一直没用过），
-            # 之后专家正文一律压住，正文统一由 compose 的合成答案输出。
-            _next_calls = [tc for tc in (getattr(msg, "tool_calls", None) or [])
-                           if str(tc.get("name") or "").startswith("transfer_to_")]
-            if _next_calls and not _reset_done and (
-                    len(_next_calls) > 1 or _handoff_done >= 1):
-                _reset_done = True
-                _subtask_n = max(_subtask_n, 2)
-                yield {"reset": "正在把几部分整理成一份完整答案…"}
+            # 这一帧里出现了哪些交接调用。**必须连 `tool_call_chunks` 一起看**：
+            # 流式下工具调用是分片到达的，`AIMessageChunk.tool_calls` 要等参数收全才填，
+            # 只读它等于永远看不到派活 —— 之前 reset 判据从来没触发过，中间稿就是这样漏的。
+            _dispatch = _worker_call_names(msg)
+            if _dispatch and not _dispatch_counted:
+                # 一次派发只计一轮（同一条消息的后续分片不再计），
+                # 等这位专家返回（ToolMessage）之后才允许计下一轮。
+                _dispatch_counted = True
+                _dispatch_rounds += 1
+                if len(_dispatch) > 1:
+                    _subtask_n = max(_subtask_n, len(_dispatch))
+                    if not _parts_announced:
+                        _parts_announced = True
+                        yield {"status": f"正在同时处理 {_subtask_n} 个部分…"}
+                # 第二次派活 = 这题是复合，前面流出去的正文只是**中间稿**。
+                # 发 reset 让前端清空重来，之后专家正文一律压住。
+                if _dispatch_rounds >= 2 and not _reset_done:
+                    _reset_done = True
+                    _subtask_n = max(_subtask_n, 2)
+                    yield {"reset": "正在把几部分整理成一份完整答案…"}
             _nid = getattr(msg, "tool_call_id", "") or ""
             if (getattr(msg, "name", "") in _WORKER_TOOL_NAMES
                     and _nid and _nid not in _handoff_seen):
                 _handoff_seen.add(_nid)
                 _handoff_done += 1
+                _dispatch_counted = False          # 这一轮派活结束了，下一轮可以再计
                 if _subtask_n > 1:
-                    yield {"status": f"第 {_handoff_done}/{_subtask_n} 部分已返回，"
+                    # 不报"第 3/2 部分"这种假分母：`_subtask_n` 是**猜测**（拆句数或
+                    # 一轮派几个），实际派几位由总指挥临场定，经常对不上。
+                    yield {"status": f"第 {_handoff_done} 部分已返回，"
                                      "正在判断还差什么…"}
             if path and _is_parallel_branch(path):
                 if not _seen_parallel:
@@ -1801,11 +1837,13 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
 
     # 有些答案不是在 worker 的消息流里产生的（总指挥直接回答、多部分合成、空回答兜底）。
     # 这些路径没有 delta 可转发，必须在收尾时把最终答案补发一次，否则前端只会显示空白。
+    # **分块**发：一帧塞几千字会让前端一次性重排 markdown，观感就是"整段蹦出来"。
     if _ttft_ms is None:
         _answer = str(_final.get("answer") or "").strip()
         if _answer:
             _mark_ttft()
-            yield {"delta": _answer}
+            for _i in range(0, len(_answer), 240):
+                yield {"delta": _answer[_i:_i + 240]}
 
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:

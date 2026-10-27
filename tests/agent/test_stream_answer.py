@@ -46,9 +46,10 @@ def _progress(name, path=("researcher:run-1",), content=None):
         return (path, "custom", {"progress": "tool_start", "name": name})
     return (path, "custom", {"progress": "tool_result", "name": name, "content": content})
 
-async def _collect(events, final=None):
+async def _collect(events, final=None, request="问题"):
     out = []
-    async for ev in stream_answer("问题", thread_id="t", graph=_FakeGraph(events, final)):
+    async for ev in stream_answer(request, thread_id="t",
+                                  graph=_FakeGraph(events, final)):
         out.append(ev)
     return out
 
@@ -136,15 +137,21 @@ def test_one_tool_call_yields_exactly_one_status():
 # | 并行分支 | `('team:x', '1')` / `'2'` | 同一轮里总指挥发了多个交接工具，运行时并行执行，第二段是分支序号 |
 # | 专家产出回流 | `('team:x',)` + `node == 'tools'` | 与流式正文**同一份内容**，不滤就重复一次 |
 
-def _dispatch(n=2):
-    """总指挥**这一轮发了 n 个交接工具** —— 标准范式下"多部分"的唯一信号。
+def _dispatch(n=2, style="chunks"):
+    """总指挥**这一轮发了 n 个交接工具**。
 
-    （`declare_parts` 那个工具已经删了：工具只应该是专家。压制判据改成数 tool_calls。)
+    默认按**真实流式的形状**发：工具调用以 `tool_call_chunks` 分片到达，
+    `tool_calls` 要等参数收全才填（线上中间稿漏出去就是只看 `tool_calls` 造成的）。
+    `style="final"` 模拟收全后的完整消息。
     """
     m = _Msg(content="")
     workers = ["researcher", "observer", "data_researcher"][:n]
-    m.tool_calls = [{"name": f"transfer_to_{w}", "args": {"task": "任务"},
-                     "id": f"c{i}", "type": "tool_call"} for i, w in enumerate(workers)]
+    calls = [{"name": f"transfer_to_{w}", "args": {}, "id": f"c{i}", "index": i}
+             for i, w in enumerate(workers)]
+    if style == "final":
+        m.tool_calls = [{**c, "args": {"task": "任务"}, "type": "tool_call"} for c in calls]
+    else:
+        m.tool_call_chunks = [{**c, "type": "tool_call_chunk"} for c in calls]
     return (("team:run-1",), "messages",
             (m, {"langgraph_node": "model", "lc_agent_name": "supervisor"}))
 
@@ -212,17 +219,18 @@ def test_serial_compound_resets_the_draft_before_the_final_answer():
     assert after == "合成后的最终答案", f"reset 之后还在流中间稿: {after!r}"
 
 
-def test_parallel_compound_resets_before_anything_is_shown():
-    """一轮派两位 → 在专家开口之前就 reset，用户根本看不到中间稿。"""
+def test_parallel_compound_is_suppressed_from_the_very_first_dispatch():
+    """一轮派两位 → 从派活那一帧起就压住，正文只有最终答案，**不需要 reset**。
+
+    （reset 是给"串行、跑到一半才发现是复合"准备的兜底；能提前压住就不该闪一下再清。）
+    """
     events = asyncio.run(_collect([
         _dispatch(2),
         _expert("第一位中间稿"),
+        _expert("第二位中间稿", node="observer"),
         _compose("合成后的最终答案"),
     ]))
-    idx = next((i for i, ev in enumerate(events) if ev.get("reset")), None)
-    assert idx is not None, events
-    before = "".join(ev["delta"] for ev in events[:idx] if "delta" in ev)
-    assert before == "", f"reset 之前已经有正文了: {before!r}"
+    assert not any(ev.get("reset") for ev in events), f"不该再发 reset: {events}"
     assert _text(events) == "合成后的最终答案", _text(events)
 
 
@@ -660,3 +668,64 @@ def test_empty_final_answer_emits_nothing():
     """最终答案为空时保持安静，由 compose 的兜底文案负责。"""
     events = asyncio.run(_collect([], {"answer": ""}))
     assert _text(events) == "", events
+
+
+# ── 线上漏中间稿的两个真实原因（都有回归用例钉住）────────────────────────
+
+def test_a_second_dispatch_is_detected_from_streaming_chunks():
+    """**只靠 `tool_calls` 是看不到派活的。**
+
+    流式下工具调用以 `tool_call_chunks` 分片到达，`tool_calls` 要等参数收全才填。
+    线上 reset 从来没触发过、第一批中间稿全漏出去，根因就在这里。
+    """
+    events = asyncio.run(_collect([
+        _dispatch(1),                      # 第一次派活：还不能判复合
+        _expert("第一份中间稿"),
+        _handoff_result(),
+        _dispatch(1),                      # 第二次派活 → 复合
+        _expert("第二份中间稿", node="observer"),
+        _compose("合成后的最终答案"),
+    ]))
+    assert any(ev.get("reset") for ev in events), f"第二次派活没被识别: {events}"
+    after = "".join(ev["delta"] for ev in events[
+        next(i for i, ev in enumerate(events) if ev.get("reset")):] if "delta" in ev)
+    assert after == "合成后的最终答案", f"reset 之后还在流中间稿: {after!r}"
+
+
+def test_a_complete_tool_call_message_is_still_recognised():
+    """不流式的模型（一次性返回完整消息）同样要能识别派活。"""
+    events = asyncio.run(_collect([
+        _dispatch(1, style="final"),
+        _expert("第一份中间稿"),
+        _handoff_result(),
+        _dispatch(1, style="final"),
+        _compose("合成后的最终答案"),
+    ]))
+    assert any(ev.get("reset") for ev in events), events
+
+
+def test_a_compound_wording_is_suppressed_before_the_first_expert():
+    """请求本身能拆成多段时，**第一位专家的正文就不许流**。
+
+    这是用户实际踩到的那次：串行复合题，第一份正文先流出去 6000 字，
+    等第二次派活才发现是复合、已经晚了。提前判定的信号只能来自请求文本本身
+    （`_split_queries` 是确定性的，不调模型）。
+    """
+    events = asyncio.run(_collect([
+        _dispatch(1),
+        _expert("第一份中间稿"),
+        _compose("合成后的最终答案"),
+    ], request="看看今日天文图和小行星的数据"))
+
+    assert _text(events) == "合成后的最终答案", f"中间稿漏出去了: {_text(events)!r}"
+    assert any("多个部分" in (ev.get("status") or "") for ev in events), events
+
+
+def test_a_single_intent_still_streams_live():
+    """单意图不能被这条前置判定误伤 —— 首字延迟是刻意保的。"""
+    events = asyncio.run(_collect([
+        _dispatch(1),
+        _expert("研究员的正常报告"),
+    ], request="今晚在北京几点能看到木星"))
+
+    assert _text(events) == "研究员的正常报告", _text(events)

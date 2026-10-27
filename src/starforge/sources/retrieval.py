@@ -11,6 +11,7 @@
 "GRS 的尺寸/未解之谜"，而 BM25 能直接抓到"风速与垂直变化：…边界平均风速"那一条。
 """
 
+import functools
 import logging
 import threading
 import time
@@ -181,18 +182,42 @@ def hybrid_recall(query: str, *, user_id: str,
 
 
 def diversify(rows: list[dict], max_per_topic: int = MAX_PER_TOPIC) -> list[dict]:
-    """同一主题最多留几条 —— 大主题否则会把别的话题整个挤掉。"""
-    seen: dict[str, int] = {}
-    out: list[dict] = []
-    for row in rows:
-        topic = row.get("topic") or ""
-        if topic:
-            used = seen.get(topic, 0)
-            if used >= max_per_topic:
-                continue
-            seen[topic] = used + 1
-        out.append(row)
-    return out
+    """限制同一主题占满结果（照搬源项目 `_diversify_hits`）。
+
+    先按序选，达单主题上限后**优先补主题数更少的**，不够再回填同主题 ——
+    保持相关性排序下的主题多样性。直接砍掉超出的会把整块结果削没，
+    源项目不是这么做的（那是我自作主张的简化）。
+    """
+    if max_per_topic <= 0:
+        return list(rows)
+
+    selected: list[dict] = []
+    deferred: list[tuple[int, dict]] = []
+    counts: dict[str, int] = {}
+
+    for index, row in enumerate(rows):
+        topic = str(row.get("topic") or "")
+        if counts.get(topic, 0) < max_per_topic:
+            selected.append(row)
+            counts[topic] = counts.get(topic, 0) + 1
+        else:
+            deferred.append((index, row))
+
+    while deferred:
+        # 优先补当前主题数最少的候选，再按原始顺序取，避免低分同主题块抢位。
+        pick_index = min(
+            range(len(deferred)),
+            key=lambda i: (
+                counts.get(str(deferred[i][1].get("topic") or ""), 0),
+                deferred[i][0],
+            ),
+        )
+        _, row = deferred.pop(pick_index)
+        topic = str(row.get("topic") or "")
+        selected.append(row)
+        counts[topic] = counts.get(topic, 0) + 1
+
+    return selected
 
 
 # ── 重排（原项目用百炼 qwen3-vl-rerank）────────────────────────────────
@@ -236,15 +261,175 @@ def warmup() -> None:
         )
     except Exception:
         logger.warning("[retrieval] 重排预热失败（不影响请求）")
-# 重排阈值：低于它的候选直接丢掉（一条都不达标时保底留最相关那条）。
+# ── 重排（照搬源项目 `embkb/core/reranker.py` + `vectorstore._finish`）─────
+# 为什么必须有这一段：混合召回会带进纯词面命中的噪音（问"大红斑是什么"能召回
+# "大红斑与费米悖论共享同一种认知结构"）。源项目靠**重排**给它们重新打分，
+# 只搬召回不搬重排，结果会比原来的纯向量更差（实测过）。
+
+RERANK_URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+RERANK_MODEL = "qwen3-vl-rerank"
+
+# 重排阈值（源项目 `pipeline.retrieve` 的 `rerank_threshold`，我们按拍板值定死 0.7）。
+# 语义与源项目一致：低于它的候选丢掉，**一条都不达标时保底留最相关那条**。
 RERANK_MIN = 0.7
-# 重排载荷上限：记忆条目短，20 条足够；再多是白花调用费。
-RERANK_CANDIDATES = 20
+
+# 载荷界限（照搬源项目）：候选条数、单条字数、总字数 —— 再多是白花调用费还可能超时。
+RERANK_CANDIDATES = 30          # 源项目 RERANK_CANDIDATE_LIMIT
+RERANK_DOC_CHAR_LIMIT = 4000    # 源项目 RERANK_DOC_CHAR_LIMIT
+RERANK_TOTAL_CHAR_LIMIT = 60000  # 源项目 RERANK_TOTAL_CHAR_LIMIT
+
+
+class _SingleFlight:
+    """同 key 的并发调用只跑一次，其余等结果（照搬源项目 `core.caching.SingleFlight`）。
+
+    多路检索并发问同一个 query 时，重排只该调一次接口。
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending: dict = {}
+
+    def run(self, key, call):
+        with self.lock:
+            future = self.pending.get(key)
+            owner = future is None
+            if owner:
+                from concurrent.futures import Future
+                future = Future()
+                self.pending[key] = future
+        if not owner:
+            return future.result()
+        try:
+            result = call()
+            future.set_result(result)
+            return result
+        except BaseException as exc:
+            future.set_exception(exc)
+            raise
+        finally:
+            with self.lock:
+                self.pending.pop(key, None)
+
+
+_flight = _SingleFlight()
+
+# 共用一个带 keep-alive 的连接池：`httpx.post` 每次都新建连接，光 TLS 握手就要几百毫秒，
+# 而这段跑在首字之前。客户端本身线程安全，多路检索并发调用没问题。
+_rerank_client: httpx.Client | None = None
+_rerank_lock = threading.Lock()
+
+
+def _client() -> httpx.Client:
+    global _rerank_client
+    if _rerank_client is None:
+        with _rerank_lock:
+            if _rerank_client is None:
+                _rerank_client = httpx.Client(
+                    timeout=20,
+                    limits=httpx.Limits(max_keepalive_connections=8,
+                                         keepalive_expiry=60.0),
+                )
+    return _rerank_client
+
+
+def warmup() -> None:
+    """把重排接口的 DNS/TLS 挪到启动时（实测冷调 ~1.0s，热连接 ~0.3s）。失败静默。"""
+    from starforge.config import settings
+    try:
+        _client().post(
+            RERANK_URL,
+            headers={"Authorization": f"Bearer {settings.embedding_api_key}"},
+            json={"model": RERANK_MODEL,
+                  "input": {"query": "预热", "documents": ["预热"]},
+                  "parameters": {"return_documents": False}},
+        )
+    except Exception:
+        logger.warning("[retrieval] 重排预热失败（不影响请求）")
+
+
+class RerankAPIError(RuntimeError):
+    """重排接口返回非 200。带上状态码和原始 code/message（照搬源项目）。"""
+
+    def __init__(self, status_code: int, code: str, message: str):
+        super().__init__(f"重排接口返回 {status_code} code={code} message={message}")
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+
+
+def _is_transient(exc: Exception) -> bool:
+    """接口级的瞬时错误：5xx、限流 429。参数错、鉴权错不重试（照搬源项目）。"""
+    return isinstance(exc, RerankAPIError) and (
+        exc.status_code >= 500 or exc.status_code == 429
+    ) and exc.code.lower() != "insufficient_quota"
+
+
+def _call_rerank(query: str, docs: list[str]) -> list[float]:
+    """调百炼重排打分，返回与 `docs` 顺序一致的分数列表（照搬源项目 `_cached_rerank`）。
+
+    - 重试 4 次、指数退避，只重试瞬时错误（连接断/超时/DNS 抖动 + 5xx/429）
+    - 响应校验：重复索引、越界索引、无效分数、条数不符 → **显式失败**
+      （剩下 0.0 是"没打上分"而非"不相关"，宁可失败也不能静默当 0 分）
+    """
+    from starforge.config import settings
+
+    last: Exception | None = None
+    for attempt in range(4):
+        try:
+            resp = _client().post(
+                RERANK_URL,
+                headers={"Authorization": f"Bearer {settings.embedding_api_key}"},
+                json={"model": RERANK_MODEL,
+                      "input": {"query": query, "documents": docs},
+                      "parameters": {"return_documents": False}},
+            )
+        except (ConnectionError, TimeoutError, OSError) as exc:
+            last = exc
+            if attempt < 3:
+                time.sleep(min(8.0, 0.5 * (2 ** attempt)))
+            continue
+
+        if resp.status_code != 200:
+            try:
+                body = resp.json() or {}
+            except Exception:
+                body = {}
+            exc = RerankAPIError(resp.status_code,
+                                 str(body.get("code", "")),
+                                 str(body.get("message", "")))
+            if _is_transient(exc) and attempt < 3:
+                last = exc
+                time.sleep(min(8.0, 0.5 * (2 ** attempt)))
+                continue
+            raise exc
+
+        results = (resp.json().get("output") or {}).get("results") or []
+        scores = [0.0] * len(docs)
+        returned: set[int] = set()
+        import math as _math
+        for item in results:
+            index, score = item.get("index"), item.get("relevance_score")
+            if (not isinstance(index, int) or index < 0 or index >= len(docs)
+                    or index in returned or not isinstance(score, (int, float))
+                    or not _math.isfinite(score)):
+                raise RuntimeError("重排返回了重复索引、越界索引或无效分数")
+            scores[index] = float(score)
+            returned.add(index)
+        if len(returned) != len(docs):
+            raise RuntimeError(
+                f"重排返回条数不符：请求 {len(docs)} 条，实得 {len(returned)} 条")
+        return scores
+
+    raise last if last is not None else RuntimeError("重排失败")
+
+
+# 同参数的重排结果缓存（照搬源项目的 lru_cache）：同句反复问时不再调接口。
+_cached_rerank = functools.lru_cache(maxsize=128)(_call_rerank)
 
 
 def rerank(query: str, rows: list[dict], *,
            threshold: float | None = None) -> list[dict]:
-    """按重排模型重新打分并切掉噪音；不可用时原样返回（顺序不动）。
+    """按重排模型重新打分并切掉噪音；不可用时**沿用融合序**（顺序不动）。
 
     有重排时 `rerank_score` 是**唯一的排序依据**；返回的行额外带这个字段，
     便于调用方判断"这条到底是重排保下来的，还是没重排过"。
@@ -252,43 +437,39 @@ def rerank(query: str, rows: list[dict], *,
     if not rows:
         return rows
 
-    from starforge.config import settings
+    # 载荷有界（照搬源项目）：超出的候选不送重排，但保留在结果里
+    head = rows[:RERANK_CANDIDATES]
+    tail = rows[RERANK_CANDIDATES:]
+    docs: list[str] = []
+    candidates: list[dict] = []
+    used = 0
+    for row in head:
+        if used >= RERANK_TOTAL_CHAR_LIMIT:
+            break
+        text = (row.get("text") or "")[:RERANK_DOC_CHAR_LIMIT]
+        text = text[: RERANK_TOTAL_CHAR_LIMIT - used]
+        candidates.append(row)
+        docs.append(text)
+        used += len(text)
+    unscored = head[len(candidates):]   # 载荷装不下、没送去打分的
 
-    docs = [r.get("text") or "" for r in rows[:RERANK_CANDIDATES]]
+    if not docs:
+        return rows
+
     try:
-        resp = _client().post(
-            RERANK_URL,
-            headers={"Authorization": f"Bearer {settings.embedding_api_key}"},
-            json={"model": RERANK_MODEL,
-                  "input": {"query": query, "documents": docs},
-                  "parameters": {"return_documents": False}},
-            timeout=12,
+        scores = _flight.run(
+            (query, tuple(docs)),
+            lambda: _cached_rerank(query, tuple(docs)),
         )
-        if resp.status_code != 200:
-            logger.warning("[retrieval] 重排返回 %s，沿用 RRF 顺序", resp.status_code)
-            return rows
-        results = (resp.json().get("output") or {}).get("results") or []
     except Exception:
         logger.warning("[retrieval] 重排失败，沿用 RRF 顺序", exc_info=True)
         return rows
 
-    scored: list[tuple[dict, float]] = []
-    for item in results:
-        idx = item.get("index")
-        score = item.get("relevance_score")
-        if isinstance(idx, int) and 0 <= idx < len(docs) and isinstance(score, (int, float)):
-            scored.append((rows[idx], float(score)))
-    if not scored:
-        return rows
-
+    scored: list[tuple[dict, float]] = list(zip(candidates, scores))
     scored.sort(key=lambda pair: pair[1], reverse=True)
     cut = RERANK_MIN if threshold is None else threshold
     kept = [{**row, "rerank_score": score} for row, score in scored if score >= cut]
-    if not kept:                      # 一条都不达标时至少留最相关那条
+    if not kept:                      # 一条都不达标时至少留最相关那条（同源项目）
         row, score = scored[0]
         kept = [{**row, "rerank_score": score}]
-    # 重排只覆盖前 RERANK_CANDIDATES 条，其余原样跟在后面（不排序、不丢弃）
-    tail = rows[RERANK_CANDIDATES:]
-    return kept + tail
-
-
+    return kept + unscored + tail

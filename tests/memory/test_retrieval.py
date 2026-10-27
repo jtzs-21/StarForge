@@ -45,6 +45,14 @@ class _Client:
                 for doc_id, text, topic in rows]
 
 
+@pytest.fixture(autouse=True)
+def _clear_rerank_cache():
+    """`_cached_rerank` 是模块级 lru_cache，不清理的话上一条用例的成功结果会被下一条命中。"""
+    R._cached_rerank.cache_clear()
+    yield
+    R._cached_rerank.cache_clear()
+
+
 @pytest.fixture
 def patched(monkeypatch):
     """把 store / 嵌入 / 重排全都换成假的。"""
@@ -130,14 +138,16 @@ def test_the_recall_is_bounded_by_recall_n(patched):
 
 # ── 去重（同主题限条数）──────────────────────────────────────────────────
 
-def test_diversify_caps_rows_per_topic():
-    """一个 136 条的大主题会把别的话题整个挤掉 —— 同一主题最多留 4 条。"""
+def test_diversify_prefers_rows_from_fewer_topics():
+    """同一主题达上限后**不直接砍掉**，而是先补主题数少的、再回填（照搬源项目 `_diversify_hits`）。"""
     rows = [{"topic": "大主题", "text": str(i)} for i in range(6)]
     rows.append({"topic": "别的话题", "text": "x"})
 
-    out = R.diversify(rows)
+    out = R.diversify(rows, max_per_topic=4)
 
-    assert [r["text"] for r in out] == ["0", "1", "2", "3", "x"], out
+    # 顺序：大主题前 4 条 → 别的话题（主题数少，优先补）→ 大主题剩下的回填
+    assert [r["text"] for r in out] == ["0", "1", "2", "3", "x", "4", "5"], out
+    assert len(out) == 7, "回填后一条都不丢（要砍由调用方按 top_k 切）"
 
 
 def test_the_pipeline_knobs_are_the_agreed_values():
@@ -146,9 +156,10 @@ def test_the_pipeline_knobs_are_the_agreed_values():
     assert R.MAX_PER_TOPIC == 4
 
 
-def test_diversify_respects_an_explicit_cap():
+def test_diversify_respects_an_explicit_cap_before_backfilling():
+    """上限是**回填前**的约束：先按序选够上限，超出的进 deferred，再按主题数补。"""
     rows = [{"topic": "T", "text": "1"}, {"topic": "T", "text": "2"}, {"topic": "T", "text": "3"}]
-    assert [r["text"] for r in R.diversify(rows, max_per_topic=2)] == ["1", "2"]
+    assert [r["text"] for r in R.diversify(rows, max_per_topic=2)] == ["1", "2", "3"]
 
 
 def test_diversify_keeps_rows_without_a_topic():

@@ -131,3 +131,22 @@ def test_fetch_falls_back_to_the_search_snippet_when_it_fails(monkeypatch):
 
     assert "搜索带回的节选" in out, out
     assert not out.startswith("[工具失败]"), out
+
+
+def test_fetch_reuses_the_body_the_search_already_brought_back(monkeypatch):
+    """搜索已带回的正文（source="search"）必须直接复用，不许再真抓一遍。
+
+    DeepSeek 搜索一次就带正文，这条链接的内容已经拿到了 —— 再抓是白花 5~8 秒。
+    实测专家在"数据不够"时会调 fetch，这时命中缓存就该立刻返回。
+    """
+    import starforge.tools.web_tools as W
+
+    W.page_set("https://a.example/1", "搜索带回来的正文" * 20, "search")
+    monkeypatch.setattr(W, "fetch_text",
+                        lambda url: pytest.fail("不该真抓 —— 搜索正文已在缓存里"))
+    monkeypatch.setattr(W, "fetch_via_cloud",
+                        lambda url: pytest.fail("不该走云端抓取"))
+
+    out = W.fetch_web_page.func("https://a.example/1")
+
+    assert "搜索带回来的正文" in out, out[:80]

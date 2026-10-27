@@ -132,8 +132,10 @@ _PAGE_CACHE_MIN = 200      # 太短的片段不值得进缓存（多半是导航
 def fetch_web_page(url: str) -> str:
     """抓取单个网页正文。仅在用户直接给出网址时调用；搜索结果已自带正文，无需再抓。"""
     cached = page_get(url)
-    if cached and cached.get("source") == "fetch":
-        # 抓过的全文，直接给，不用再走网络
+    if cached and cached.get("text"):
+        # **搜索已带回的正文也直接用**（source="search"）：DeepSeek 搜索一次就带正文，
+        # 这条链接的内容我们已经有了 —— 再真抓一遍是白花 5~8 秒。
+        # 只有缓存里完全没有这条 URL 时才真抓（用户直接给网址的场景）。
         return wrap_untrusted(cached["text"], "page", url=url)
     host = _host_key(url)
     local_error: Exception | None = None

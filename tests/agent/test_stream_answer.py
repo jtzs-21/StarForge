@@ -174,6 +174,44 @@ def _compose(content):
     return _main(content, "compose")
 
 
+def _plan_event(single=False):
+    """团队开跑前的前置判定：`single=False` = 不确信是单部分 → 压住专家正文。"""
+    return ((), "custom", {"progress": "plan", "single": single})
+
+
+def test_compound_hint_hides_the_first_expert_body_too():
+    """**串行**复合题：判定消息之后，第一位专家的正文也不许流。
+
+    这是用户实际踩到的那个 bug —— 复合题的半成品先流出来、最后又被合成答案替换。
+    只靠"同一轮发几个 tool_call"判断不出来（串行的第一轮只有 1 个）。
+    """
+    events = asyncio.run(_collect([
+        _plan_event(single=False),
+        _expert("第一位专家的半成品正文"),
+        _expert("第二位专家的半成品正文", node="observer"),
+        _compose("合成后的最终答案"),
+    ]))
+    assert _text(events) == "合成后的最终答案", f"中间正文漏出去了: {_text(events)!r}"
+
+
+def test_single_hint_still_streams_the_expert_body():
+    """确信是单部分 → 照常流（TTFT 不能因为这次修复被拖慢）。"""
+    events = asyncio.run(_collect([
+        _plan_event(single=True),
+        _expert("研究员的正常报告正文"),
+    ]))
+    assert _text(events) == "研究员的正常报告正文", f"单部分被误压制: {_text(events)!r}"
+
+
+def test_compound_hint_announces_progress():
+    """正文被压住时，用户只能靠状态行知道还在干活。"""
+    events = asyncio.run(_collect([
+        _plan_event(single=False),
+        _expert("半成品"),
+    ]))
+    assert any("多个部分" in (ev.get("status") or "") for ev in events), f"{events}"
+
+
 def test_multi_part_hides_expert_bodies():
     """多部分请求：各专家的半成品正文一律不流，用户只看到末尾合成的**一份**答案。"""
     events = asyncio.run(_collect([

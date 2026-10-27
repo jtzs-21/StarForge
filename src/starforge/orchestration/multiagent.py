@@ -51,7 +51,8 @@ from starforge.orchestration.agents import (
     science_teacher_prompt,
 )
 from starforge.core.cache import qa_get, qa_set, semantic_get_stats
-from starforge.middleware.logger import make_model_log, safe_thread, state_ids, timing_prefix
+from starforge.middleware.logger import (emit_progress, make_model_log, safe_thread,
+                                        state_ids, timing_prefix)
 from starforge.core.textutil import harvest_sources
 from starforge.sources.memory import (
     load_profiles,
@@ -1183,6 +1184,14 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     """跑团队：分**两条路**，由总指挥第一步的动作决定。"""
     if _team_graph is None:
         raise RuntimeError("团队子图未初始化（应先调用 build_multiagent）")
+
+    # 先告诉流式层"这题是不是复合"。串行复合题的第一位专家正文**也不该流** ——
+    # 否则用户先看到一份半成品，收尾时又被合成答案替换。信号来自 JEV 的复合概率；
+    # 判不出来（JEV 不可用）就按单部分处理，退化成"会闪"而不是"整轮没有流式"。
+    # 只有**确信是单部分**（JEV 快路径那套门槛：conf≥0.85 且 compound_p≤0.2）才允许
+    # 专家正文流出去；否则一律压住 —— 复合题的专家正文只是中间稿，会被合成答案替换。
+    single = jev_fast_reply(state, []) is not None
+    emit_progress({"progress": "plan", "single": single})
     result = await _team_graph.ainvoke(
         {
             "messages": [{"role": "user", "content": state.request}],
@@ -1530,7 +1539,14 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             if mode == "custom":
                 kind = (payload or {}).get("progress")
                 name = (payload or {}).get("name") or ""
-                if kind == "tool_start":
+                if kind == "plan":
+                    # 团队开跑前的前置判定：不确信是单部分 → 连第一位专家的正文也不流
+                    if (payload or {}).get("single") is False:
+                        _subtask_n = max(_subtask_n, 2)
+                        if not _parts_announced:
+                            _parts_announced = True
+                            yield {"status": "正在依次处理这个请求的多个部分…"}
+                elif kind == "tool_start":
                     if name in _TOOL_STATUS:
                         yield {"status": _TOOL_STATUS[name]}
                 elif kind == "tool_result":

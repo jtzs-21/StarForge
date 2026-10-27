@@ -174,42 +174,56 @@ def _compose(content):
     return _main(content, "compose")
 
 
-def _plan_event(single=False):
-    """团队开跑前的前置判定：`single=False` = 不确信是单部分 → 压住专家正文。"""
-    return ((), "custom", {"progress": "plan", "single": single})
+def _handoff_result(name="researcher"):
+    """专家的产出回流成 ToolMessage —— `_handoff_done` 靠它数"已派了几位"。"""
+    m = _Msg(content="产出", type="tool")
+    m.name = f"transfer_to_{name}"
+    m.tool_call_id = "c9"
+    return (("team:run-1", "tools:run-3"), "messages",
+            (m, {"langgraph_node": "tools", "lc_agent_name": name}))
 
 
-def test_compound_hint_hides_the_first_expert_body_too():
-    """**串行**复合题：判定消息之后，第一位专家的正文也不许流。
-
-    这是用户实际踩到的那个 bug —— 复合题的半成品先流出来、最后又被合成答案替换。
-    只靠"同一轮发几个 tool_call"判断不出来（串行的第一轮只有 1 个）。
-    """
+def test_a_single_handoff_streams_and_never_resets():
+    """单部分请求：正文照常逐字流，不发 reset（用户不用等，也不用看内容被清掉）。"""
     events = asyncio.run(_collect([
-        _plan_event(single=False),
-        _expert("第一位专家的半成品正文"),
-        _expert("第二位专家的半成品正文", node="observer"),
-        _compose("合成后的最终答案"),
-    ]))
-    assert _text(events) == "合成后的最终答案", f"中间正文漏出去了: {_text(events)!r}"
-
-
-def test_single_hint_still_streams_the_expert_body():
-    """确信是单部分 → 照常流（TTFT 不能因为这次修复被拖慢）。"""
-    events = asyncio.run(_collect([
-        _plan_event(single=True),
+        _dispatch(1),
         _expert("研究员的正常报告正文"),
     ]))
-    assert _text(events) == "研究员的正常报告正文", f"单部分被误压制: {_text(events)!r}"
+    assert not any(ev.get("reset") for ev in events), events
+    assert _text(events) == "研究员的正常报告正文", f"{_text(events)!r}"
 
 
-def test_compound_hint_announces_progress():
-    """正文被压住时，用户只能靠状态行知道还在干活。"""
+def test_serial_compound_resets_the_draft_before_the_final_answer():
+    """串行复合题：第一份正文先流出去，发现还要派第二位就 reset 清掉，再流最终答案。
+
+    这是"既要逐字流、又不让中间稿留在屏幕上"的唯一做法 —— 前端本来就有 reset 能力。
+    """
     events = asyncio.run(_collect([
-        _plan_event(single=False),
-        _expert("半成品"),
+        _dispatch(1),
+        _expert("第一份中间稿"),
+        _handoff_result(),
+        _dispatch(1),                      # 第二轮派活 → 说明这是复合题
+        _expert("第二份中间稿", node="observer"),
+        _compose("合成后的最终答案"),
     ]))
-    assert any("多个部分" in (ev.get("status") or "") for ev in events), f"{events}"
+    idx = next((i for i, ev in enumerate(events) if ev.get("reset")), None)
+    assert idx is not None, f"没有 reset 帧，中间稿会留在屏幕上: {events}"
+    after = "".join(ev["delta"] for ev in events[idx:] if "delta" in ev)
+    assert after == "合成后的最终答案", f"reset 之后还在流中间稿: {after!r}"
+
+
+def test_parallel_compound_resets_before_anything_is_shown():
+    """一轮派两位 → 在专家开口之前就 reset，用户根本看不到中间稿。"""
+    events = asyncio.run(_collect([
+        _dispatch(2),
+        _expert("第一位中间稿"),
+        _compose("合成后的最终答案"),
+    ]))
+    idx = next((i for i, ev in enumerate(events) if ev.get("reset")), None)
+    assert idx is not None, events
+    before = "".join(ev["delta"] for ev in events[:idx] if "delta" in ev)
+    assert before == "", f"reset 之前已经有正文了: {before!r}"
+    assert _text(events) == "合成后的最终答案", _text(events)
 
 
 def test_multi_part_hides_expert_bodies():

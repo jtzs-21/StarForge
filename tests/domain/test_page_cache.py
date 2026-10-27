@@ -141,7 +141,11 @@ def test_fetch_reuses_the_body_the_search_already_brought_back(monkeypatch):
     """
     import starforge.tools.web_tools as W
 
-    W.page_set("https://a.example/1", "搜索带回来的正文" * 20, "search")
+    # 用**内存缓存**：写真 Redis 会污染别的用例（同 URL 命中缓存 → 根本没去抓）
+    store = {"https://a.example/1": {"text": "搜索带回来的正文" * 20,
+                                     "source": "search", "chars": 400}}
+    monkeypatch.setattr(W, "page_get", lambda url: store.get(url))
+    monkeypatch.setattr(W, "page_set", lambda *a, **kw: None)
     monkeypatch.setattr(W, "fetch_text",
                         lambda url: pytest.fail("不该真抓 —— 搜索正文已在缓存里"))
     monkeypatch.setattr(W, "fetch_via_cloud",

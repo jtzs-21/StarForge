@@ -75,6 +75,9 @@ def test_fetch_reports_the_local_error_not_our_billing_problem(monkeypatch):
 
 
 def test_cloud_fetch_is_skipped_after_a_quota_error(monkeypatch):
+    # 页面缓存是真实 Redis，别的用例可能写过同 URL —— 统一落空，免得命中缓存
+    # 导致根本没去抓（缓存行为见 test_page_cache.py）。
+    monkeypatch.setattr("starforge.tools.web_tools.page_get", lambda url: None)
     """服务端额度用尽 → **整条跳过**，后续 URL 不再白撞。"""
     import starforge.tools.web_tools as W
 
@@ -104,6 +107,7 @@ def test_cloud_fetch_is_skipped_after_a_quota_error(monkeypatch):
 
 
 def test_a_normal_cloud_failure_does_not_trip_the_breaker(monkeypatch):
+    monkeypatch.setattr("starforge.tools.web_tools.page_get", lambda url: None)
     """服务端**抓不到这个 URL**（不是没额度）不该熔断 —— 换一个 URL 它可能就抓到了。"""
     import starforge.tools.web_tools as W
 

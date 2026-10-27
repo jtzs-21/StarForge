@@ -7,6 +7,9 @@ from datetime import datetime, time, timedelta, timezone
 from langchain_core.tools import tool
 
 from starforge.core.cache import cache_get, cache_set
+# `neo_browse` 本文件没直接调用，但 tests/domain/test_nasa.py 靠
+# `monkeypatch.setattr(nasa_tools, "neo_browse", ...)` 做锚点，验证
+# nasa_neo 用的是 neo_feed 而不是目录浏览 —— 删掉那条测试会塌。
 from starforge.sources.nasa import apod, neo_browse, neo_feed
 from starforge.tools.contract import tool_failure
 

@@ -11,7 +11,7 @@ import httpx
 from dotenv import load_dotenv
 
 from starforge.eval.bench_ttft import pct
-from starforge.eval.dataset import CASES, ROUTE_LABELS
+from starforge.eval.dataset import CASES
 from starforge.orchestration import jev_router
 from starforge.orchestration.multiagent import _TEAM_EXPERTS, _WORKER_ROUTE
 

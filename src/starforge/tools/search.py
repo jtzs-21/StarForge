@@ -6,7 +6,6 @@ from pydantic import BaseModel
 from firecrawl import Firecrawl
 from tavily import TavilyClient
 
-from starforge.config import settings
 
 
 class SearchResult(BaseModel):
@@ -19,8 +18,6 @@ class SearchProvider:
     def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
         raise NotImplementedError
 
-
-_LANG_SCOPE = re.compile(r"lang:[\w,]+")
 
 
 class DeepSeekSearchProvider(SearchProvider):

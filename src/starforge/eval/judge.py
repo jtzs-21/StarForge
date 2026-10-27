@@ -2,7 +2,6 @@
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Mapping
 
 from starforge.eval.dataset import EvalCase
 from starforge.core.textutil import harvest_sources

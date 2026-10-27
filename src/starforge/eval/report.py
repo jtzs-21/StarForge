@@ -51,8 +51,6 @@ class EvalReport:
         qs = [r["quality_score"] for r in self.results if r.get("quality_score")]
         return sum(qs) / len(qs) if qs else 0.0
 
-    def add_many(self, results: list[dict]) -> None:
-        self.results = list(results)
 
 
 def _toolset(names: list) -> str:

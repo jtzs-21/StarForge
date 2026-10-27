@@ -39,7 +39,7 @@ def _client(monkeypatch, resp=None, exc=None, seen=None):
         async def __aexit__(self, *args):
             return False
 
-        async def post(self, url, headers=None, json=None):
+        async def post(self, url, headers=None, json=None, timeout=None):
             if seen is not None:
                 seen.update({"url": url, "headers": headers or {}, "json": json or {}})
             if exc is not None:

@@ -19,6 +19,7 @@ logger = logging.getLogger("starforge")
 
 
 _warm_task: asyncio.Task | None = None
+_jev_warm: asyncio.Task | None = None
 
 
 def _warm_apod() -> None:
@@ -38,14 +39,30 @@ def _warm_apod() -> None:
         pass
 
 
+async def _warm_jev() -> None:
+    """预热 JEV：DNS 解析 + TLS 握手。失败静默 —— 真正请求时仍会自己解析与回落。"""
+    from starforge.orchestration import jev_router
+    try:
+        await jev_router.warmup()
+    except Exception:
+        logger.warning("[启动] JEV 预热失败（不影响请求）", exc_info=True)
+
+
+async def close_jev() -> None:
+    from starforge.orchestration import jev_router
+    await jev_router.close_client()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动自检：核心密钥缺失直接报错（uvicorn 启动失败并给出指引），可选能力缺失打印 warning。"""
-    global _warm_task
+    global _warm_task, _jev_warm
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
     from starforge.sources.memory import COLLECTION
     _warm_task = asyncio.create_task(asyncio.to_thread(_warm_apod))
+    # JEV 的冷 DNS/冷 TLS 必须挪出首个问题：它的超时只有 4s，而冷解析是秒级的
+    _jev_warm = asyncio.create_task(_warm_jev())
     logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
     try:
         yield
@@ -55,6 +72,12 @@ async def lifespan(app: FastAPI):
                 _warm_task.cancel()
         except Exception:
             logger.warning("APOD 预热任务取消失败", exc_info=True)
+        try:
+            if _jev_warm is not None and not _jev_warm.done():
+                _jev_warm.cancel()
+            await close_jev()
+        except Exception:
+            logger.warning("JEV 客户端关闭失败", exc_info=True)
         # NASA 的 httpx 连接池必须释放，不能被前面的取消动作挡掉。
         try:
             from starforge.sources.nasa import close_client

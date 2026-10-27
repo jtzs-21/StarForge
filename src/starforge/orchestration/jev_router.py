@@ -1,7 +1,9 @@
 """JEV 前置分诊的传输层：一次调用问两个定型问题，**永不抛异常**（失败返回 None）。"""
 
+import asyncio
 import logging
 import os
+import socket
 import time
 from dataclasses import dataclass, field
 
@@ -69,6 +71,75 @@ def api_key() -> str:
     return os.environ.get(KEY_ENV, "").strip()
 
 
+# ── 连接复用与预热 ────────────────────────────────────────────────────────
+# 每个问题都会问一次 JEV，而它跑在首字之前（和安全门、记忆并行）。每次新建客户端
+# 就要重做一遍 TLS 握手，这笔成本直接压在 TTFT 上，所以复用一个长连接。
+_client_holder: dict = {"client": None, "loop": None}
+
+
+def _client() -> httpx.AsyncClient:
+    """当前事件循环上的共享客户端（换了循环就重建 —— 测试里 `asyncio.run` 会换）。"""
+    loop = asyncio.get_running_loop()
+    cur = _client_holder["client"]
+    # 用 getattr 兜底：缓存里可能留着桩对象（测试打过桩），不兼容就当它不可用
+    if (cur is None
+            or getattr(cur, "is_closed", True)
+            or _client_holder["loop"] is not loop):
+        _client_holder["client"] = httpx.AsyncClient(
+            limits=httpx.Limits(max_keepalive_connections=8, keepalive_expiry=60.0),
+        )
+        _client_holder["loop"] = loop
+    return _client_holder["client"]
+
+
+async def close_client() -> None:
+    """进程退出时释放连接池。"""
+    client = _client_holder["client"]
+    _client_holder["client"] = None
+    _client_holder["loop"] = None
+    if client is not None and not client.is_closed:
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+
+async def warmup() -> None:
+    """把冷 DNS 与冷 TLS 的等待挪到启动时，别让第一个问题替我们等。
+
+    同 NASA 那边实测过的量级：冷缓存首次 `getaddrinfo` 是秒级的（7.5s），
+    第二次 0.00s；冷 TLS 握手 1.6s，热连接 0.07s。而 JEV 的超时只有 4s ——
+    不预热的话，**新进程的第一个问题必然超时**，之后恢复正常。
+    失败无副作用：真正请求时仍会自己解析，出问题照常回落总指挥。
+    """
+    api_url, _, _ = endpoint()
+    if not api_url or fastpath_mode() == "off":
+        return
+    try:
+        parsed = httpx.URL(api_url)
+        host = parsed.host
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except Exception:
+        return
+    if not host:
+        return
+
+    t0 = time.monotonic()
+    try:
+        await asyncio.to_thread(
+            socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
+    except Exception as exc:
+        logger.info("[jev] 预热解析失败（不影响请求）%s: %s", type(exc).__name__, exc)
+        return
+    # 再走一次 TLS 握手（HEAD 到 origin，不发业务数据、不消耗额度）
+    try:
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        await _client().head(origin, timeout=httpx.Timeout(10.0))
+    except Exception:
+        pass          # 握手失败也无所谓，DNS 已经热了
+    logger.info("[jev] 预热完成 %.2fs（%s）", time.monotonic() - t0, host)
+
+
 async def classify(
     request: str,
     criteria: dict[str, str],
@@ -105,22 +176,23 @@ async def classify(
     t0 = time.monotonic()
     try:
         headers = {"Authorization": f"Bearer {key}"} if key else {}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout)) as client:
-            resp = await client.post(api_url, headers=headers, json=payload)
-            resp.raise_for_status()
-            body = resp.json() or {}
-            answers = body.get("answers") or {}
-            route = answers["route"]
-            compound_p = float((answers.get("is_compound") or {}).get("noul") or 0)
-            hint = JevHint(
-                choice=str(route.get("choice") or ""),
-                confidence=float(route.get("confidence") or 0),
-                is_compound=compound_p > 0.5,
-                compound_p=compound_p,
-                model=str(body.get("model") or model),
-                probabilities={str(k): float(v)
-                               for k, v in (route.get("probabilities") or {}).items()},
-            )
+        client = _client()
+        resp = await client.post(api_url, headers=headers, json=payload,
+                                 timeout=httpx.Timeout(timeout))
+        resp.raise_for_status()
+        body = resp.json() or {}
+        answers = body.get("answers") or {}
+        route = answers["route"]
+        compound_p = float((answers.get("is_compound") or {}).get("noul") or 0)
+        hint = JevHint(
+            choice=str(route.get("choice") or ""),
+            confidence=float(route.get("confidence") or 0),
+            is_compound=compound_p > 0.5,
+            compound_p=compound_p,
+            model=str(body.get("model") or model),
+            probabilities={str(k): float(v)
+                           for k, v in (route.get("probabilities") or {}).items()},
+        )
     except Exception as exc:
         logger.warning("[jev] 分诊失败（回落总指挥）%s: %s",
                        type(exc).__name__, exc)

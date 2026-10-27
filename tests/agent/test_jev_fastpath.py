@@ -217,3 +217,49 @@ def test_begin_turn_resets_jev_fields():
     out = MA.begin_turn_node(state)
     assert out["route_hint"] == {}
     assert out["safety_verdict"] == ""
+
+
+# ── 冷启动：预热与连接复用 ────────────────────────────────────────────────
+# 首个问题失败的原因：JEV 跑在首字之前、超时只有 4s，而新进程的冷 DNS 是秒级的
+# （NASA 那边实测过 7.5s），再加上每次调用新建客户端要重做 TLS 握手。
+
+def test_warmup_is_a_noop_without_endpoint(monkeypatch):
+    """没配地址 → 直接返回，不发请求、不抛。"""
+    monkeypatch.delenv(JR.URL_ENV, raising=False)
+    asyncio.run(JR.warmup())          # 不抛就算过
+
+
+def test_warmup_swallows_a_broken_url(monkeypatch):
+    monkeypatch.setenv(JR.URL_ENV, "不是个 URL")
+    monkeypatch.setenv(JR.MODE_ENV, "on")
+    asyncio.run(JR.warmup())          # 预热失败绝不能影响启动
+
+
+def test_warmup_is_skipped_when_fastpath_is_off(monkeypatch):
+    """关掉快路径时不该还去解析/握手。"""
+    monkeypatch.setenv(JR.URL_ENV, "https://example.invalid/api")
+    monkeypatch.setenv(JR.MODE_ENV, "off")
+    asyncio.run(JR.warmup())
+
+
+def test_client_is_reused_within_a_loop():
+    """同一个事件循环里复用同一个客户端 —— 每次都新建就每次都重做 TLS。"""
+    async def go():
+        a = JR._client()
+        b = JR._client()
+        assert a is b
+        await JR.close_client()
+
+    asyncio.run(go())
+
+
+def test_client_is_rebuilt_when_the_loop_changes():
+    """换事件循环（测试里每条 `asyncio.run` 就是一个新循环）必须重建，否则跨循环用连接会炸。"""
+    async def grab():
+        c = JR._client()
+        await JR.close_client()
+        return c
+
+    first = asyncio.run(grab())
+    second = asyncio.run(grab())
+    assert first is not second

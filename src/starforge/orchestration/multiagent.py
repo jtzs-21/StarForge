@@ -1143,9 +1143,6 @@ async def _run_expert(worker: str, task: str, context: str = "") -> str:
             "memory_high": from_memory,
         })
     except Exception as exc:
-        # 一位专家挂掉不该炸掉整轮。给总指挥一句**中性**的失败说明：
-        # 它会看到"这部分没答成"并决定补派还是收尾，而内部异常（可能含账单/地址）
-        # 绝不进到用户可见的正文里。
         logger.warning("[team] %s 失败：%s", worker, exc)
         return _PART_FAILED
     return (out["messages"][-1].content or "").strip()
@@ -1167,10 +1164,6 @@ def _worker_tool(worker: str, description: str):
         return await _run_expert(worker, task, context)
 
     return _call
-
-
-# 多部分的"共几个"不再由工具声明：它可以从交接轨迹数出来（见 `_declared_parts_of`）。
-# 标准 supervisor 范式里工具只应该是专家 —— 多一个 `declare_parts` 就是多一条旁路。
 
 
 def _declared_parts_of(records: list[dict]) -> int:
@@ -1764,10 +1757,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         return _t_tool_span.pop(key, 0)
     yield {"status": "正在分析你的问题…"}
     # 前置判据：请求本身就能拆成多段 → 一开始就按复合处理、压住专家正文。
-    # 这是唯一能在**第一位专家开口之前**就知道的信息，而且是确定性的（不调模型、零延迟）；
-    # JEV 的复合概率在 0.28~0.32 之间抖，已经证明不能当判据。
-    # 没有这一条，串行复合题的第一份正文会先流出去（用户看到的"中间文"），
-    # 再等第二次派活时的 reset 清掉 —— 那时已经晚了。
     if len(_split_queries(request)) > 1:
         _subtask_n = 2
         _parts_announced = True

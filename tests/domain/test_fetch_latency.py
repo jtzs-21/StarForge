@@ -31,6 +31,9 @@ class _Recorder:
 def _clean_state(monkeypatch):
     """本地失败备忘录是模块级状态，用例之间必须互不影响。"""
     web_tools._local_dead_hosts.clear()
+    # 页面缓存是真实 Redis，可能残留别的用例/探针写过的 URL —— 这里统一让缓存落空，
+    # 免得"命中缓存"把"有没有真去抓"这件事掩盖掉（缓存行为见 test_page_cache.py）。
+    monkeypatch.setattr(web_tools, "page_get", lambda url: None)
 
     class Client:
         def __enter__(self):

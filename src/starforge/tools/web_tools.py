@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 import httpx
 from langchain_core.tools import tool
 
-from starforge.core.cache import semantic_get, semantic_set
+from starforge.core.cache import page_get, page_set, semantic_get, semantic_set
 from starforge.config import settings
 from starforge.tools.contract import tool_failure, wrap_untrusted
 from starforge.tools.fetch import DNSBusy, UnsafeURL, fetch_text, fetch_via_cloud, is_quota_error
@@ -65,6 +65,11 @@ def search_web(query: str) -> str:
                 for r in results
             )[:18000]
             semantic_set(query, text, ttl=3600)
+            # 搜索已经带回正文，按 **URL** 再存一份：这样后续 fetch_web_page(同一网址)
+            # 或别的专家再查这条链接时不必重新抓一遍（以前只有按查询词的整串缓存）。
+            for r in results:
+                if r.content and len(r.content) >= _PAGE_CACHE_MIN:
+                    page_set(r.url, r.content, "search")
             return wrap_untrusted(text, "search")
         except Exception as exc:
             return tool_failure("搜索", exc, "请基于已知知识回答，不要编造。")
@@ -120,14 +125,23 @@ def _mark_cloud_dead() -> None:
                    _CLOUD_DEAD_TTL / 60)
 
 
+_PAGE_CACHE_MIN = 200      # 太短的片段不值得进缓存（多半是导航栏/错误页）
+
+
 @tool
 def fetch_web_page(url: str) -> str:
     """抓取单个网页正文。仅在用户直接给出网址时调用；搜索结果已自带正文，无需再抓。"""
+    cached = page_get(url)
+    if cached and cached.get("source") == "fetch":
+        # 抓过的全文，直接给，不用再走网络
+        return wrap_untrusted(cached["text"], "page", url=url)
     host = _host_key(url)
     local_error: Exception | None = None
     if not _local_is_dead(host):
         try:
-            return wrap_untrusted(fetch_text(url), "page", url=url)
+            page_text = fetch_text(url)
+            page_set(url, page_text, "fetch")
+            return wrap_untrusted(page_text, "page", url=url)
         except DNSBusy as exc:
             return tool_failure("抓取容量", exc, "可改用已有搜索摘要。")
         except UnsafeURL as exc:
@@ -148,5 +162,10 @@ def fetch_web_page(url: str) -> str:
             cloud_error = cloud_exc
     else:
         cloud_error = None
+    if cached and cached.get("text"):
+        # 抓不到就退回搜索带回来的那一段 —— 那是真内容，比让模型"改用摘要"强
+        logger.info("[fetch] %s 抓取失败，退回搜索节选（%d 字）", url[:80],
+                    cached.get("chars") or 0)
+        return wrap_untrusted(cached["text"], "page", url=url)
     reason = local_error or cloud_error or "本地与服务端均不可用"
     return tool_failure("抓取", reason, "可改用搜索摘要回答。")

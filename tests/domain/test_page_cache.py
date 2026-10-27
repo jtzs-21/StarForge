@@ -1,0 +1,133 @@
+"""页面内容缓存：搜索带回的正文按 URL 存，抓取先查它（全部离线）。"""
+
+import pytest
+
+import starforge.core.cache as C
+from starforge.tools import web_tools as W
+
+
+class _FakeRedis:
+    """够用的 dict 替身：get / set（带 ex）。"""
+
+    def __init__(self):
+        self.data: dict[str, str] = {}
+        self.set_calls: list[tuple[str, int | None]] = []
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def set(self, key, value, ex=None):
+        self.data[key] = value
+        self.set_calls.append((key, ex))
+
+
+@pytest.fixture
+def redis(monkeypatch):
+    fake = _FakeRedis()
+    monkeypatch.setattr(C, "_get_redis", lambda: fake)
+    return fake
+
+
+# ── 缓存本身 ──────────────────────────────────────────────────────────────
+
+def test_a_page_round_trips_by_url(redis):
+    C.page_set("https://a.example/x", "正文内容", "fetch")
+
+    hit = C.page_get("https://a.example/x")
+
+    assert hit["text"] == "正文内容"
+    assert hit["source"] == "fetch"
+    assert hit["chars"] == 4
+    assert redis.set_calls[0][1] == C.PAGE_TTL, "没带过期时间，缓存会永久堆积"
+
+
+def test_different_urls_do_not_collide(redis):
+    C.page_set("https://a.example/1", "甲", "search")
+    C.page_set("https://b.example/2", "乙", "search")
+
+    assert C.page_get("https://a.example/1")["text"] == "甲"
+    assert C.page_get("https://b.example/2")["text"] == "乙"
+
+
+def test_empty_url_or_text_is_ignored(redis):
+    C.page_set("", "正文", "fetch")
+    C.page_set("https://a.example/x", "", "fetch")
+    assert redis.data == {}
+
+
+def test_a_missing_page_returns_none(redis):
+    assert C.page_get("https://never.example/x") is None
+
+
+# ── 搜索写入 ──────────────────────────────────────────────────────────────
+
+class _Result:
+    def __init__(self, url, content, title="标题"):
+        self.url, self.content, self.title = url, content, title
+
+
+def test_search_caches_each_result_by_url(monkeypatch):
+    """DeepSeek 搜索自带正文 —— 按 URL 存一份，后续抓同一链接就不用再走网络。"""
+    written: list[tuple[str, str]] = []
+    monkeypatch.setattr(W, "page_set", lambda url, text, src: written.append((url, src)))
+    monkeypatch.setattr(W, "semantic_get", lambda q: None)
+    monkeypatch.setattr(W, "semantic_set", lambda *a, **kw: None)
+    monkeypatch.setattr(W, "_provider", lambda builder, key: type(
+        "P", (), {"search": lambda self, *a, **kw: [
+            _Result("https://a.example/1", "长" * 300),
+            _Result("https://b.example/2", "短"),
+        ]})())
+
+    class _Settings:
+        deepseek_api_key = "k"
+        firecrawl_api_key = ""
+        tavily_api_key = ""
+        bocha_api_key = ""
+
+    monkeypatch.setattr(W, "settings", _Settings())
+
+    W.search_web.func("木星大红斑")
+
+    assert written == [("https://a.example/1", "search")], written
+
+
+# ── 抓取读缓存 ────────────────────────────────────────────────────────────
+
+def test_fetch_returns_cached_full_text_without_network(monkeypatch):
+    monkeypatch.setattr(W, "page_get", lambda url: {
+        "text": "缓存的全文", "source": "fetch", "chars": 5})
+    called = []
+    monkeypatch.setattr(W, "fetch_text", lambda url: called.append(url) or "网络内容")
+
+    out = W.fetch_web_page.func("https://a.example/1")
+
+    assert "缓存的全文" in out
+    assert not called, "有全文缓存还去抓了"
+
+
+def test_fetch_writes_the_full_text_after_fetching(monkeypatch, redis):
+    monkeypatch.setattr(W, "_local_dead_hosts", {})
+    monkeypatch.setattr(W, "fetch_text", lambda url: "抓到的全文")
+
+    W.fetch_web_page.func("https://a.example/2")
+
+    hit = C.page_get("https://a.example/2")
+    assert hit["text"] == "抓到的全文" and hit["source"] == "fetch"
+
+
+def test_fetch_falls_back_to_the_search_snippet_when_it_fails(monkeypatch):
+    """抓不到时退回搜索带回来的那一段 —— 那是真内容，比"改用摘要"强。"""
+    monkeypatch.setattr(W, "page_get", lambda url: {
+        "text": "搜索带回的节选", "source": "search", "chars": 8})
+    monkeypatch.setattr(W, "_local_dead_hosts", {})
+
+    def boom(url):
+        raise RuntimeError("抓取失败")
+
+    monkeypatch.setattr(W, "fetch_text", boom)
+    monkeypatch.setattr(W, "_cloud_is_dead", lambda: True)
+
+    out = W.fetch_web_page.func("https://a.example/3")
+
+    assert "搜索带回的节选" in out, out
+    assert not out.startswith("[工具失败]"), out

@@ -179,6 +179,48 @@ def semantic_set(query: str, result: str, ttl: int) -> None:
 
 
 
+PAGE_PREFIX = "page:"
+# 页面正文的缓存时长。搜索/抓取都可能写它，一小时足够一轮对话复用。
+PAGE_TTL = 3600
+
+
+def page_get(url: str) -> dict | None:
+    """按 URL 取缓存的页面正文：`{"text", "source", "chars"}`，miss 返回 None。
+
+    `source` 区分来源：
+      - `"fetch"`：真抓过全文
+      - `"search"`：搜索结果自带的正文节选（DeepSeek 搜索一次就带回正文，
+        所以这里不再只由 fetch 写入）
+    调用方据此判断"能不能直接当全文用"。
+    """
+    r = _get_redis()
+    if r is None or not url:
+        return None
+    try:
+        raw = r.get(f"{PAGE_PREFIX}{_key_hash(url)}")
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
+
+
+def page_set(url: str, text: str, source: str, ttl: int = PAGE_TTL) -> None:
+    """把一页正文按 URL 缓存（搜索节选与抓取全文共用一把键，靠 `source` 区分）。"""
+    if not url or not text:
+        return
+    r = _get_redis()
+    if r is None:
+        return
+    try:
+        r.set(
+            f"{PAGE_PREFIX}{_key_hash(url)}",
+            json.dumps({"url": url, "text": text, "source": source,
+                        "chars": len(text)}, ensure_ascii=False),
+            ex=ttl,
+        )
+    except Exception:
+        pass
+
+
 QA_PREFIX = "qa:"
 QA_TTL = 86400 * 7
 
@@ -190,10 +232,11 @@ def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old
     r = _get_redis()
     if r is None:
         return
+    key = f"{QA_PREFIX}{user_id}:{_key_hash(query)}"
     try:
         emb = _embed(query)
         r.set(
-            f"{QA_PREFIX}{user_id}:{_key_hash(query)}",
+            key,
             json.dumps({
                 "emb": emb,
                 # 记下原问题：语义缓存按相似度复用，复用时要判断"这标签还准不准"
@@ -205,6 +248,16 @@ def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old
             }, ensure_ascii=False),
             ex=QA_TTL,
         )
+        # 索引里**只放向量和指针**：一条缓存带 1~2k 字正文，几千条就是几 MB 的
+        # 倒排索引，而检索只需要 user + 向量 + 指针。
+        idx = _qa_index(len(emb))
+        if idx is not None:
+            import numpy as _np
+
+            # hash 存储里向量必须是 float32 的字节串（传 list 会被 redisvl 拒掉）
+            idx.load([{"id": f"{user_id}:{_key_hash(query)}", "user": user_id, "ref": key,
+                       "emb": _np.asarray(emb, dtype="float32").tobytes()}],
+                     id_field="id", ttl=QA_TTL)
     except Exception:
         pass
 
@@ -229,35 +282,144 @@ def invalidate_qa_for_topic(topic: str) -> None:
         pass
 
 
-def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
-    """问答缓存检索：返回与 query 最相似（余弦 >= threshold）的条目 dict，miss 返回 None。"""
-    if not _SEMANTIC_CACHE:
+_QA_INDEX_NAME = "starforge_qa_vec"
+_QA_VEC_PREFIX = "qavec:"
+_qa_state: dict = {"index": None, "dims": None, "broken": False}
+_qa_lock = threading.Lock()
+
+
+def _qa_index(dims: int):
+    """问答缓存的向量索引（懒创建）。不可用返回 None —— 调用方退回全表扫描。"""
+    st = _qa_state
+    if st["broken"]:
         return None
+    if st["index"] is not None and st["dims"] == dims:
+        return st["index"]
+    with _qa_lock:
+        if st["broken"]:
+            return None
+        if st["index"] is not None and st["dims"] == dims:
+            return st["index"]
+        try:
+            from redisvl.index import SearchIndex
+            from redisvl.schema import IndexSchema
+
+            schema = IndexSchema.from_dict({
+                "index": {"name": _QA_INDEX_NAME, "prefix": _QA_VEC_PREFIX,
+                          "storage_type": "hash"},
+                "fields": [
+                    {"name": "user", "type": "tag"},
+                    {"name": "ref", "type": "tag"},
+                    {"name": "emb", "type": "vector",
+                     "attrs": {"dims": int(dims), "algorithm": "flat",
+                               "datatype": "float32", "distance_metric": "cosine"}},
+                ],
+            })
+            idx = SearchIndex(schema, redis_client=_get_redis())
+            if not idx.exists():
+                idx.create(overwrite=False)
+            st.update(index=idx, dims=int(dims))
+            return idx
+        except Exception:
+            # 没有 RediSearch / 建索引失败：退回扫描，功能不受影响，只是慢
+            logger.warning("问答缓存向量索引不可用，退回全表扫描", exc_info=True)
+            st["broken"] = True
+            return None
+
+
+def _qa_get_scan(user_id: str, query: str, threshold: float) -> dict | None:
+    """老实现：扫全部 qa key 逐条算余弦。只在向量索引不可用时兜底。
+
+    先确认"真有条目"再付 embedding —— 缓存空着的时候那次网络往返纯属浪费。
+    """
     r = _get_redis()
     if r is None:
         return None
-    entries = []
-    for key in r.scan_iter(f"{QA_PREFIX}{user_id}:*", count=_SCAN_COUNT):
-        try:
-            entries.append(json.loads(r.get(key)))
-        except Exception:
-            continue
-    if not entries:
+    keys = list(r.scan_iter(f"{QA_PREFIX}{user_id}:*", count=_SCAN_COUNT))
+    if not keys:
         return None
     try:
         emb = _embed(query)
     except Exception:
         return None
     best_data, best_sim = None, threshold
-    for data in entries:
+    for key in keys:
         try:
+            data = json.loads(r.get(key))
             sim = _cosine(emb, data["emb"])
         except Exception:
             continue
         if sim > best_sim:
             best_sim, best_data = sim, data
     if best_data is not None:
-        # 把相似度一起带回去：调用方要靠它判"这条缓存到底有多像"，
-        # 以前只给内容，调用方只能猜一个分数（结果写死成了 0.8）。
         best_data = {**best_data, "sim": best_sim}
     return best_data
+
+
+def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
+    """问答缓存检索：返回与 query 最相似（余弦 >= threshold）的条目 dict，miss 返回 None。
+
+    走向量索引（KNN + user 过滤），不再 `SCAN qa:*` 全表扫描 —— 那种写法每问一次都要
+    把全部缓存读回 Python 逐条算余弦，缓存一多就是 O(N) 的网络 + CPU。
+    """
+    if not _SEMANTIC_CACHE:
+        return None
+    r = _get_redis()
+    if r is None:
+        return None
+
+    # 先看索引里有没有东西，再决定要不要付 embedding —— 缓存空了以后第一条查询
+    # 不该白调一次外部接口（一次就是 150ms 起的网络往返）。
+    from starforge.core import store as _store
+
+    idx = _qa_index(_qa_state["dims"] or _store.DIM)
+    if idx is not None:
+        try:
+            if int((idx.info() or {}).get("num_docs") or 0) == 0:
+                return None
+        except Exception:
+            pass
+
+    if idx is None:
+        return _qa_get_scan(user_id, query, threshold)
+
+    try:
+        emb = _embed(query)
+    except Exception:
+        return None
+
+    try:
+        from redisvl.query import VectorQuery
+        from redisvl.query.filter import Tag
+
+        hits = idx.query(VectorQuery(
+            vector=emb, vector_field_name="emb",
+            # 必须显式要 `ref`：默认只回分数，拿不到正文指针
+            return_fields=["ref"],
+            filter_expression=Tag("user") == user_id,
+            return_score=True, num_results=1,
+        ))
+    except Exception:
+        logger.warning("问答缓存向量检索失败，退回全表扫描", exc_info=True)
+        return _qa_get_scan(user_id, query, threshold)
+
+    if not hits:
+        return None
+    hit = hits[0]
+    # COSINE 距离 = 1 - 余弦相似度
+    sim = 1.0 - float(hit.get("vector_distance", 1.0))
+    if sim < threshold:
+        return None
+    raw = r.get(hit.get("ref") or "")
+    if raw is None:
+        # 索引指针还在、正文已过期或被删：当 miss，顺手清掉这条指针
+        try:
+            idx.drop_documents([hit["id"]])
+        except Exception:
+            pass
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    return {**data, "sim": sim}

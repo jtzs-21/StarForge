@@ -105,14 +105,16 @@ async def close_client() -> None:
 
 
 async def warmup() -> None:
-    """把冷 DNS 与冷 TLS 的等待挪到启动时，别让第一个问题替我们等。
+    """把冷启动挪到启动时：DNS + **一次最小真请求**（热服务端推理）。
 
-    同 NASA 那边实测过的量级：冷缓存首次 `getaddrinfo` 是秒级的（7.5s），
-    第二次 0.00s；冷 TLS 握手 1.6s，热连接 0.07s。而 JEV 的超时只有 4s ——
-    不预热的话，**新进程的第一个问题必然超时**，之后恢复正常。
-    失败无副作用：真正请求时仍会自己解析，出问题照常回落总指挥。
+    只 HEAD origin 是不够的：实测 HEAD 预热后第一次 classify 仍要 **5.9s**
+    （超过 4s 超时 → 「不可用」），那是**服务端推理冷启动**，不是网络层。
+    打一次最小真请求（实测 2.3s）之后，第一次 classify 就降到 0.87s。
+
+    失败无副作用：真正请求时仍会自己解析与回落总指挥。
     """
-    api_url, _, _ = endpoint()
+    api_url, model, _ = endpoint()
+    key = api_key()
     if not api_url or fastpath_mode() == "off":
         return
     try:
@@ -125,18 +127,30 @@ async def warmup() -> None:
         return
 
     t0 = time.monotonic()
+    # DNS 先解析一次（失败不 return —— 下面的真请求自己也会走 DNS，
+    # 不能因为这一步失败就把真正的预热挡掉）。
     try:
         await asyncio.to_thread(
             socket.getaddrinfo, host, port, type=socket.SOCK_STREAM)
     except Exception as exc:
-        logger.info("[jev] 预热解析失败（不影响请求）%s: %s", type(exc).__name__, exc)
-        return
-    # 再走一次 TLS 握手（HEAD 到 origin，不发业务数据、不消耗额度）
+        logger.info("[jev] 预热解析失败（继续走真请求）%s: %s", type(exc).__name__, exc)
+
+    # 打一次最小真请求：它本身就覆盖 DNS + TLS + **服务端推理**三层
+    # （HEAD 到 origin 只热 TLS，热不了推理）。
+    # 用最小 payload（一个选项就够），不问真问题、不占用户的分诊额度太多。
     try:
-        origin = f"{parsed.scheme}://{parsed.netloc}"
-        await _client().head(origin, timeout=httpx.Timeout(10.0))
-    except Exception:
-        pass          # 握手失败也无所谓，DNS 已经热了
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        await _client().post(
+            api_url, headers=headers,
+            json={"state": "预热", "model": model,
+                  "questions": {"route": {
+                      "type": "choice", "instructions": "预热",
+                      "criteria": {"ok": "预热用"}}}},
+            timeout=httpx.Timeout(20.0),
+        )
+    except Exception as exc:
+        logger.info("[jev] 预热请求失败（不影响请求）%s: %s", type(exc).__name__, exc)
+        return
     logger.info("[jev] 预热完成 %.2fs（%s）", time.monotonic() - t0, host)
 
 

@@ -263,3 +263,34 @@ def test_client_is_rebuilt_when_the_loop_changes():
     first = asyncio.run(grab())
     second = asyncio.run(grab())
     assert first is not second
+
+
+def test_warmup_posts_a_real_request_not_just_a_head(monkeypatch):
+    """预热必须打**真请求**：只 HEAD origin 只热 TLS，热不了服务端推理。
+
+    实测：HEAD 预热后第一次 classify 仍 5.9s（超过 4s 超时 →「不可用」）；
+    打一次最小真请求（2.3s）之后，第一次就降到 0.87s。
+    """
+    posted: list = []
+
+    class _Client:
+        async def post(self, url, **kw):
+            posted.append((url, kw.get("json")))
+            return type("R", (), {"status_code": 200, "json": lambda self: {}})()
+
+        async def head(self, *a, **kw):
+            raise AssertionError("不该再用 HEAD 预热 —— 它热不了推理")
+
+    async def go():
+        monkeypatch.setenv(JR.URL_ENV, "https://example.test/api")
+        monkeypatch.setenv(JR.MODE_ENV, "on")
+        monkeypatch.setattr(JR, "api_key", lambda: "k")
+        monkeypatch.setattr(JR, "_client", lambda: _Client())
+        await JR.warmup()
+
+    asyncio.run(go())
+
+    assert len(posted) == 1, f"应当发一次真请求: {posted}"
+    url, body = posted[0]
+    assert url == "https://example.test/api", url
+    assert body and "questions" in body, f"payload 要能触发推理: {body}"

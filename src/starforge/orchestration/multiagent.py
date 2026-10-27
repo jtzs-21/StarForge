@@ -91,6 +91,8 @@ class AgentState(BaseModel):
     # -1 = 本轮没拿到版本，不做校验。
     memory_revision: int = -1
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
+    # 本轮专家实际调用过的工具名（沉淀判据用：联网过才存记忆）
+    used_tools: list[str] = Field(default_factory=list)
     subtasks: list[dict] = Field(default_factory=list)
     subtask_answers: list[str] = Field(default_factory=list)
     declared_parts: int = 0
@@ -191,6 +193,14 @@ _MEMORY_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 # 本轮记忆的**紧凑切片**（给"总指挥忘了填 context"时兜底用）。
 _MEMORY_SLICE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "sf_memory_slice", default="")
+
+# 本轮专家用过的工具名：`team_node` 开一轮清一次，`_run_expert` 往里加。
+# 沉淀判据靠它 —— 产品规则：**命中记忆且没联网才不沉淀**，只要联网过就存。
+_USED_TOOLS: contextvars.ContextVar[set | None] = contextvars.ContextVar(
+    "sf_used_tools", default=None)
+
+# "联网"就是这两个工具；observe_sky / nasa_* 是本地或自家 API，不算。
+_WEB_TOOL_NAMES = frozenset({"search_web", "fetch_web_page"})
 
 # 兜底只给几条：这不是把记忆倒给专家，而是替总指挥补上"最少该给的那点"。
 # 记忆条目是长摘要（单条上千字很常见），所以**不按条截断** —— 截断等于削掉关键数值。
@@ -669,12 +679,11 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
 
 async def memory_postprocess_node(state: AgentState) -> dict:
     """记忆后处理：LLM 判断是新增、更新还是跳过。"""
-    # 产品约定：**走记忆命中的回答，不再存入记忆库**。
-    # 但复合题只有一部分命中时，另一部分联网得来的新知识**必须存**（mem0 逐条
-    # AUDN：命中的 Noop、新的 Add）。所以只在**单部分**时整轮跳过；多部分交给
-    # `_memory_creator_worker` 逐部分判定，不再一刀切。
-    if state.memory_high and not _is_loop(state):
-        logger.info("[memory] 记忆命中（%s），跳过沉淀", state.next)
+    # 产品规则：**命中记忆 且 没有联网**才不沉淀；只要联网查过就存。
+    # 判据看**运行时事实**（专家实际调没调 search_web/fetch_web_page），
+    # 不看"记忆够不够覆盖" —— 那是相似度信号，不是覆盖度。
+    if state.memory_high and not _used_web_tools(state.used_tools):
+        logger.info("[memory] 记忆命中且未联网（%s），跳过沉淀", state.next)
         return {"save_type": "skip", "profiles": []}
     llm = _build_llm(thinking=False)
     old_text = state.old_memory
@@ -778,39 +787,31 @@ def _parts_of(state: dict) -> list[tuple[str, str]]:
     return out
 
 
-def _already_remembered(task: str, user_id: str) -> bool:
-    """这一部分记忆库里已经有了吗（与 `memory_high` 同阈值 0.7）。
+def _used_web_tools(used_tools) -> bool:
+    """本轮联网过吗（search_web / fetch_web_page）。"""
+    return bool(_WEB_TOOL_NAMES.intersection(used_tools or []))
 
-    复合题一命中一不命中时，命中的那部分不该重复沉淀，没命中的（联网查来的）
-    新知识必须存 —— mem0 的逐条 AUDN 就是这么分的（Noop / Add）。
-    """
-    try:
-        hits = search_research(task, min_score=0.7, limit=3, user_id=user_id or "")
-    except Exception:
-        return False
-    # 只有**稠密通道**也命中（有余弦分且 ≥0.7）才算"记得"。纯词面命中（cos=None）
-    # 只是词面巧合 —— 实测「WASP-76b 的铁雨是怎么被发现的」会命中「戴森球是应当
-    # 看得见的…」这种不相关条目，用 bool(hits) 判定会把新知识误判成已记忆。
-    return any(float((h.get("entity") or {}).get("semantic_score") or 0) >= 0.7
-               for h in hits)
+
+def _used_web_tools(used_tools) -> bool:
+    """本轮联网过吗（search_web / fetch_web_page）。"""
+    return bool(_WEB_TOOL_NAMES.intersection(used_tools or []))
 
 
 def _memory_creator_worker(state: dict) -> None:
     if not _MEMORY_PERSIST:
+        return
+    # 产品规则：**命中记忆 且 没有联网**才不沉淀。只要联网查过就存 ——
+    # 判据看运行时事实（专家实际调过哪些工具），不看"记忆够不够覆盖"。
+    if state.get("memory_high") and not _used_web_tools(state.get("used_tools")):
         return
     try:
         answer = state.get("answer", "")
         expected = _write_generation_of(state)
         parts = _parts_of(state)
         if parts:
-            uid = state.get("user_id") or ""
             # 复合题：**每个话题分别沉淀、各定各的主题**（mem0 的 first-topic
-            # dominance 对策 —— 整篇塞一个桶会把第二个话题当第一个的附属，
-            # 实测「大红斑是什么？费米悖论指的是什么」被存进了「大红斑研究报告」）。
+            # dominance 对策 —— 整篇塞一个桶会把第二个话题当第一个的附属）。
             for part_task, part_answer in parts:
-                if _already_remembered(part_task, uid):
-                    logger.info("[memory] 部分已命中记忆，跳过沉淀：%s", part_task[:24])
-                    continue
                 topic = derive_topic(part_answer, part_task)
                 with write_guard(expected):
                     _run_memory_agent(
@@ -818,14 +819,6 @@ def _memory_creator_worker(state: dict) -> None:
                         f"请把下面这段内容压缩后存入记忆库，topic 必须填「{topic}」：\n\n{part_answer}",
                         topic, part_answer, expected_generation=expected,
                     )
-            return
-        # 单部分也要**按子查询逐段判**：一句里可能「前半命中记忆、后半联网查的」，
-        # 一刀切跳过会把联网得来的新知识丢掉（实测「大红斑是什么？TRAPPIST-1e 轨道
-        # 周期」就是这样）。只有**每一段**库里都有，才算"整题都记得"。
-        uid = state.get("user_id") or ""
-        segments = _split_queries(state.get("request") or "") or [state.get("request") or ""]
-        if state.get("memory_high") and all(_already_remembered(s, uid) for s in segments):
-            logger.info("[memory] 各段都已命中记忆，跳过沉淀：%s", segments)
             return
         topic = state.get("topic") or derive_topic(answer, state.get("request", ""))
         with write_guard(expected):
@@ -848,8 +841,8 @@ def _memory_updater_worker(state: dict) -> None:
     """更新记忆：**不删旧的**，用同一个 topic 再沉淀一次，交给 mem0 去重。"""
     if not _MEMORY_PERSIST:
         return
-    if state.get("memory_high") and not _parts_of(state):
-        return                      # 单部分命中才整轮跳过；多部分交给 creator 逐部分判
+    if state.get("memory_high") and not _used_web_tools(state.get("used_tools")):
+        return                      # 命中记忆且没联网 → 不沉淀（产品规则）
     if _parts_of(state):
         # 复合题的"旧记忆"是整题的，拆开后各部分没有对应旧条目 —— 退化成
         # 逐部分新建（各定各的主题），不要把整篇旧记忆塞给每个部分。
@@ -1212,6 +1205,13 @@ async def _run_expert(worker: str, task: str, context: str = "") -> str:
     except Exception as exc:
         logger.warning("[team] %s 失败：%s", worker, exc)
         return _PART_FAILED
+    # 记下这位专家实际用过的工具 —— 沉淀判据看"有没有联网"，不看记忆命中度
+    bucket = _USED_TOOLS.get()
+    if bucket is not None:
+        for m in out.get("messages") or []:
+            name = getattr(m, "name", "") or ""
+            if name:
+                bucket.add(name)
     return (out["messages"][-1].content or "").strip()
 
 
@@ -1475,6 +1475,8 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     memory_token = set_memory_user(state.user_id)
     memory_mode_token = _MEMORY_MODE.set(_use_memory_agent(state))
     memory_slice_token = _MEMORY_SLICE.set(state.memory_text or "")
+    used_tools: set[str] = set()
+    used_tools_token = _USED_TOOLS.set(used_tools)
     try:
         result = await _team_graph.ainvoke(
             {
@@ -1497,6 +1499,7 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
         reset_memory_user(memory_token)
         _MEMORY_MODE.reset(memory_mode_token)
         _MEMORY_SLICE.reset(memory_slice_token)
+        _USED_TOOLS.reset(used_tools_token)
     messages = result.get("messages", [])
     records = _read_transcript(messages)
     workers = [r["worker"] for r in records]
@@ -1508,6 +1511,7 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
                       "worker": r["worker"], "request": r["task"]} for r in records],
         "subtask_answers": [r["answer"] for r in records],
         "declared_parts": _declared_parts_of(records),
+        "used_tools": sorted(used_tools),
         "answer": _supervisor_final(messages),
     }
 

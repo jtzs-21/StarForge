@@ -247,3 +247,10 @@ def test_an_empty_request_does_not_blow_up_the_search(monkeypatch, _no_io):
 
     assert not called
     assert out["memory_hits"] == 0 and out["memory_text"] == ""
+
+
+def test_question_marks_split_into_separate_queries():
+    """"是什么？是谁发现的"本来就是两问，不拆开只会检索到前半句。"""
+    parts = MA._split_queries("木星大红斑是什么？是谁发现的，介绍一下这位发现者")
+    assert len(parts) == 3, parts
+    assert parts[0] == "木星大红斑是什么", parts

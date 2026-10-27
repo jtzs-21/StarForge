@@ -312,13 +312,21 @@ def _mem_request(memory_high: bool, tools):
     return _Req()
 
 
-def test_the_memory_variant_drops_web_tools_but_keeps_memory_search():
-    """记忆版不联网，但要能自己往下捞 —— 只摘联网工具，不摘记忆工具。"""
+def test_the_memory_variant_keeps_every_tool():
+    """记忆命中**不摘工具** —— 记忆是上下文，不是工具的替代品。
+
+    实测踩过：问「周增十六是哪颗星」，库里有星官体系（命中）但没有具体答案，
+    旧版摘掉搜索工具后专家只能回"我没有联网能力"。业界（Claude memory tool /
+    mem0 / Letta）都保留全部工具，记忆够用就直接答、不够就联网。
+    """
     ctx = MA._TeamContext(lambda state, memory: [], own_messages=False)
     out = ctx._rewrite(_mem_request(True, [_Tool("search_web"),
                                            _Tool("fetch_web_page"),
                                            _Tool("personal_memory_search")]))
-    assert [t.name for t in out.tools] == ["personal_memory_search"], out.tools
+    names = [t.name for t in out.tools]
+    assert "search_web" in names, f"记忆版不该摘掉搜索: {names}"
+    assert "personal_memory_search" in names, names
+    assert len(names) == 3, f"应当保留全部工具: {names}"
 
 
 def test_the_normal_variant_keeps_every_tool():

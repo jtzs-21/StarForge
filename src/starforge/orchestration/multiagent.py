@@ -188,9 +188,6 @@ def _history_text(state) -> str:
 _MEMORY_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "sf_memory_mode", default=False)
 
-# 记忆版专家**只保留查记忆的工具**：不联网，但能自己往下捞（切片给少了还能补）。
-_MEMORY_TOOL_NAMES = frozenset({"personal_memory_search"})
-
 # 本轮记忆的**紧凑切片**（给"总指挥忘了填 context"时兜底用）。
 _MEMORY_SLICE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "sf_memory_slice", default="")
@@ -369,13 +366,11 @@ class _TeamContext(AgentMiddleware):
         messages = [SystemMessage(content=UNTRUSTED_NOTE), *self._prefix_fn(state, memory)]
         if self._own_messages:
             messages.extend(_own_messages(list(request.messages)))
-        if not memory:
-            return request.override(messages=messages, tools=request.tools)
-        # 记忆版**不联网**，但保留查记忆的工具：总指挥切的片给少了，
-        # 专家还能自己往下捞一层，而不是对着半截记忆硬答。
-        keep = [tool for tool in (request.tools or [])
-                if getattr(tool, "name", "") in _MEMORY_TOOL_NAMES]
-        return request.override(messages=messages, tools=keep)
+        # **不摘工具**：记忆命中 ≠ 覆盖了答案（实测「周增十六是哪颗星」库里只有
+        # 星官体系、没有具体答案）。业界（Claude memory tool / mem0 / Letta）都把记忆
+        # 当上下文、保留全部工具，从不"因为记忆命中就摘搜索"。记忆够用就直接答，
+        # 不够/需查证就联网 —— 由提示词引导，不由工具集硬禁。
+        return request.override(messages=messages, tools=request.tools)
 
     def wrap_model_call(self, request, handler):
         return handler(self._rewrite(request))

@@ -144,7 +144,7 @@ def derive_topic(answer: str, request: str = "") -> str:
     return (m.group(1).strip() if m else "") or (request or "")[:15] or "未命名"
 
 
-MAX_SUBTASKS = 10
+MAX_SUBTASKS = 3
 
 
 def _is_loop(state: AgentState) -> bool:

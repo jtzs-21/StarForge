@@ -704,21 +704,38 @@ def test_a_complete_tool_call_message_is_still_recognised():
     assert any(ev.get("reset") for ev in events), events
 
 
-def test_a_compound_wording_is_suppressed_before_the_first_expert():
-    """请求本身能拆成多段时，**第一位专家的正文就不许流**。
+def test_a_compound_wording_still_streams_but_resets_on_the_second_dispatch():
+    """拆句≥2 的请求**仍要逐字流**（预判不压制），发现真复合时用 reset 清掉中间稿。
 
-    这是用户实际踩到的那次：串行复合题，第一份正文先流出去 6000 字，
-    等第二次派活才发现是复合、已经晚了。提前判定的信号只能来自请求文本本身
-    （`_split_queries` 是确定性的，不调模型）。
+    旧版预判压制（`_split_queries ≥2` 就压住正文）会害"拆句≥2 但总指挥只派 1 位
+    专家"的题整轮无 delta，最后靠收尾一次性补发 —— 用户看到的就是"非流式输出"。
+    中间稿改由 reset 清理：先流（保住首字），第二次派活时发 reset。
     """
     events = asyncio.run(_collect([
         _dispatch(1),
         _expert("第一份中间稿"),
+        _handoff_result(),
+        _dispatch(1),                      # 第二次派活 = 这题真是复合
+        _expert("第二份中间稿", node="observer"),
         _compose("合成后的最终答案"),
     ], request="看看今日天文图和小行星的数据"))
 
-    assert _text(events) == "合成后的最终答案", f"中间稿漏出去了: {_text(events)!r}"
     assert any("多个部分" in (ev.get("status") or "") for ev in events), events
+    idx = next((i for i, ev in enumerate(events) if ev.get("reset")), None)
+    assert idx is not None, f"第二次派活没触发 reset，中间稿会留屏上: {events}"
+    after = "".join(ev["delta"] for ev in events[idx:] if "delta" in ev)
+    assert after == "合成后的最终答案", f"reset 之后还在流中间稿: {after!r}"
+
+
+def test_compound_wording_with_a_single_expert_still_streams_live():
+    """拆句≥2 但只派 1 位专家 → 正文照常逐字流，不能整段补发。"""
+    events = asyncio.run(_collect([
+        _dispatch(1),
+        _expert("专家的正常报告正文"),
+    ], request="木星大红斑是什么？是谁发现的"))
+
+    assert any("多个部分" in (ev.get("status") or "") for ev in events), events
+    assert _text(events) == "专家的正常报告正文", f"正文被误压制: {_text(events)!r}"
 
 
 def test_a_single_intent_still_streams_live():

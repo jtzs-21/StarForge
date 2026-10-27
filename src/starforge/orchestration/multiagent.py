@@ -1828,9 +1828,10 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         _t_tool.pop(key, None)
         return _t_tool_span.pop(key, 0)
     yield {"status": "正在分析你的问题…"}
-    # 前置判据：请求本身就能拆成多段 → 一开始就按复合处理、压住专家正文。
+    # 前置判据：请求本身就能拆成多段 → 提示一句，但**不预先压制正文**。
+    # 压制只看**实际派活**：预判压制会让"拆句≥2 但总指挥只派 1 位专家"的题
+    # 整轮无 delta，最后靠收尾一次性补发 —— 用户看到的就是"非流式输出"。
     if len(_split_queries(request)) > 1:
-        _subtask_n = 2
         _parts_announced = True
         yield {"status": "这个请求包含多个部分，正在依次处理…"}
     request_id = uuid.uuid4().hex
@@ -1985,6 +1986,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             _mark_ttft()
             for _i in range(0, len(_answer), 240):
                 yield {"delta": _answer[_i:_i + 240]}
+                # 让出事件循环：否则这些帧会在同一个 tick 里全发出去，
+                # SSE 粘成一包，前端看着就是"整段蹦出来"。
+                await asyncio.sleep(0)
 
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:

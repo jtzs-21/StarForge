@@ -6,12 +6,7 @@ import logging
 
 from langchain_core.tools import tool
 
-from starforge.sources.memory import (
-    list_by_topic,
-    list_topics,
-    save_research,
-    search_research,
-)
+from starforge.sources.memory import save_research, search_research
 
 logger = logging.getLogger("starforge")
 
@@ -20,9 +15,6 @@ logger = logging.getLogger("starforge")
 # team_node 在跑团队之前设置、跑完复位 —— asyncio 的任务会继承当时的 context，安全。
 _USER_SCOPE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "sf_memory_user", default="")
-
-# list 最多列几个主题：66 个主题全列出来也是噪音，够它认出方向就行。
-_LIST_CAP = 20
 
 
 def set_memory_user(user_id: str) -> contextvars.Token:
@@ -60,64 +52,28 @@ def memory_search(query: str) -> str:
 
 
 @tool
-async def memory(command: str, path: str = "", query: str = "", limit: int = 6) -> str:
-    """个人长期记忆库（**只读**）。别凭空假设库里有什么，先查。
+async def personal_memory_search(query: str) -> str:
+    """检索**这位用户自己的**长期记忆（个人情况、观测设备、偏好、以前问过的结论）。
 
-    用法（挑一个 command）：
-      - "list"                    列出记忆主题及条数（相当于 ls）
-      - "search" + `query`        语义检索最相关的几条（**主用法**，相当于 grep）
-      - "view" + `path`           读某个主题下的条目（path 必须与 list 里的名字一字不差）
-
-    Args:
-        command: list / search / view
-        path: view 时的主题名
-        query: search 时的问题或关键词
-        limit: 最多返回几条（默认 6）
+    只查个人记忆、不联网。用户的话里出现"我 / 我的 / 以前 / 上次 / 我之前说过"，
+    而任务里又没给相应背景时，用它自己补一次 —— 不要凭空假设用户的设备或条件。
+    查不到就返回「无相关记忆」，据此再决定要不要向用户确认。
     """
-    # ⚠️ 必须是 async：同步工具会在**线程池**里执行，`ContextVar` 不会跟过去，
-    # 用户范围读到空值 → 这个工具永远返回"无相关记忆"（静默失效）。
+    # ⚠️ 必须是 async：同步工具在线程池里执行，`ContextVar` 不会跟过去，
+    # 用户范围会读到空值 → 这个工具永远返回「无相关记忆」（静默失效）。
     uid = _USER_SCOPE.get().strip()
     if not uid:
-        logger.warning("[memory] memory 工具缺少用户范围，已拒绝访问")
+        # 宁可查不到，也不要无范围地读别人的记忆
+        logger.warning("[memory] personal_memory_search 缺少用户范围，已拒绝检索")
         return "无相关记忆"
-    limit = max(1, min(int(limit or 6), 12))
-
-    if command == "list":
-        topics = await asyncio.to_thread(list_topics, user_id=uid)
-        if not topics:
-            return "记忆库是空的"
-        lines = [f"- {t.get('topic') or '（无主题）'}（{t.get('count')} 条）"
-                 for t in topics[:_LIST_CAP]]
-        if len(topics) > _LIST_CAP:
-            lines.append(f"（共 {len(topics)} 个主题，这里只列前 {_LIST_CAP} 个；"
-                         "用 search 更准）")
-        return "记忆主题：\n" + "\n".join(lines)
-
-    if command == "view":
-        if not path.strip():
-            return "view 需要 path（主题名，先用 list 看有哪些）"
-        data = await asyncio.to_thread(list_by_topic, path.strip(), limit, uid)
-        memories = data.get("memories") or []
-        if not memories:
-            return f"主题「{path}」下没有记忆。先用 list 看看确切的主题名，或用 search 检索"
-        body = "\n".join(f"- {(m.get('text') or '').strip()}" for m in memories)
-        if data.get("sources"):
-            body += "\n\n来源：\n" + "\n".join(f"- {u}" for u in data["sources"][:6])
-        return f"主题「{path}」（{len(memories)} 条）：\n{body}"
-
-    if command == "search":
-        if not query.strip():
-            return "search 需要 query"
-        hits = await asyncio.to_thread(
-            search_research, query.strip(), user_id=uid, min_score=0.6, limit=limit)
-        if not hits:
-            return "无相关记忆"
-        lines = []
-        for h in hits:
-            text = (h["entity"].get("text") or "").strip()
-            topic = (h["entity"].get("topic") or "").strip()
-            if text:
-                lines.append(f"- {text}" + (f"（主题：{topic}）" if topic else ""))
-        return "\n".join(lines) or "无相关记忆"
-
-    return '未知 command。只支持 "list" / "search" / "view"'
+    hits = await asyncio.to_thread(
+        search_research, query, user_id=uid, min_score=0.6, limit=4)
+    if not hits:
+        return "无相关记忆"
+    lines = []
+    for h in hits:
+        text = (h["entity"].get("text") or "").strip()
+        topic = (h["entity"].get("topic") or "").strip()
+        if text:
+            lines.append(f"- {text}" + (f"（主题：{topic}）" if topic else ""))
+    return "\n".join(lines) or "无相关记忆"

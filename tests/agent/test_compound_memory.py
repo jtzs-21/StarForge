@@ -136,60 +136,12 @@ def test_the_supervisor_is_told_to_slice_memory_per_part():
     """提示词必须说明「按标签对号入座、别把全量倒进每一部分」。"""
     prompt = MA._SUPERVISOR_PROMPT
     assert "按部分切片" in prompt, "缺切片规则，会把全量记忆倒进每个 context"
-    assert "memory`" in prompt or "memory " in prompt, "没告诉总指挥专家能自己查记忆库"
+    assert "personal_memory_search" in prompt, "没告诉总指挥专家能自己补搜"
 
 
-# ── 第三层：专家自主补搜（Claude memory tool 的形状）─────────────────────
-# 我们把"记忆"做成一个**只读工具**：list（ls 主题）/ search（语义检索）/ view（读主题）。
-# 与 Claude 的差别只有两处：存储是 Milvus 而不是文件目录；我们多一个向量检索
-# （Claude 那套没有 search，靠模型自己 grep 文件）。
+# ── 第三层：专家自主补搜 ──────────────────────────────────────────────────
 
-def _run(coro):
-    """在"已登录"的上下文里跑工具 —— 工具是 fail-closed 的，没有用户范围就查不到。"""
-    async def go():
-        token = MT.set_memory_user("u-1")
-        try:
-            return await coro
-        finally:
-            MT.reset_memory_user(token)
-    return asyncio.run(go())
-
-
-def test_memory_list_maps_topics_to_a_ls_listing(monkeypatch):
-    monkeypatch.setattr(MT, "list_topics", lambda **kw: [
-        {"topic": "木星大红斑", "count": 136}, {"topic": "灶神星", "count": 46}])
-
-    out = _run(MT.memory.ainvoke({"command": "list"}))
-
-    assert "木星大红斑" in out and "136 条" in out, out
-    assert "灶神星" in out, out
-
-
-def test_memory_list_is_capped_and_says_how_many_are_left(monkeypatch):
-    monkeypatch.setattr(MT, "list_topics", lambda **kw: [
-        {"topic": f"主题{i}", "count": 1} for i in range(50)])
-
-    out = _run(MT.memory.ainvoke({"command": "list"}))
-
-    assert "共 50 个主题" in out, "截断后要告诉模型还有多少"
-    assert out.count("主题") <= MT._LIST_CAP + 2, out
-
-
-def test_memory_view_reads_one_topic(monkeypatch):
-    monkeypatch.setattr(MT, "list_by_topic", lambda topic, limit, uid: {
-        "memories": [{"text": "大红斑约 1.4 万公里宽"}], "sources": ["https://a"]})
-
-    out = _run(MT.memory.ainvoke({"command": "view", "path": "木星大红斑"}))
-
-    assert "1.4 万公里" in out and "https://a" in out, out
-
-
-def test_memory_view_without_a_topic_tells_the_model_what_to_do():
-    out = _run(MT.memory.ainvoke({"command": "view"}))
-    assert "list" in out, out
-
-
-def test_memory_search_is_the_main_path(monkeypatch):
+def test_personal_memory_search_is_scoped_to_the_current_user(monkeypatch):
     seen: dict = {}
 
     def fake_search(query, **kw):
@@ -198,54 +150,47 @@ def test_memory_search_is_the_main_path(monkeypatch):
         return [_hit("用户只有 80mm 口径的望远镜", topic="设备")]
 
     monkeypatch.setattr(MT, "search_research", fake_search)
-    out = _run(MT.memory.ainvoke({"command": "search", "query": "我的望远镜"}))
-
-    assert seen["query"] == "我的望远镜"
-    assert "80mm" in out and "设备" in out, out
-
-
-def test_memory_is_scoped_to_the_current_user(monkeypatch):
-    seen: dict = {}
-
-    def fake_search(query, **kw):
-        seen.update(kw)
-        return [_hit("某条记忆")]
-
-    monkeypatch.setattr(MT, "search_research", fake_search)
 
     async def go():
         token = MT.set_memory_user("u-42")
         try:
-            return await MT.memory.ainvoke({"command": "search", "query": "任意"})
+            return await MT.personal_memory_search.ainvoke({"query": "我的望远镜"})
         finally:
             MT.reset_memory_user(token)
 
-    _run(go())
-    assert seen["user_id"] == "u-42", f"记忆没按用户隔离: {seen}"
+    out = asyncio.run(go())
+
+    assert seen["user_id"] == "u-42", f"个人记忆没按用户隔离: {seen}"
+    assert "80mm" in out, out
+    assert "设备" in out, out
 
 
-def test_memory_fails_closed_without_a_scope(monkeypatch):
+def test_personal_memory_search_fails_closed_without_a_scope(monkeypatch):
+    """拿不到用户范围时**宁可查不到**，也不能无范围地去读别人的记忆。"""
     called: list = []
     monkeypatch.setattr(MT, "search_research", lambda *a, **kw: called.append(1) or [])
 
-    out = asyncio.run(MT.memory.ainvoke({"command": "search", "query": "任意"}))
+    out = asyncio.run(MT.personal_memory_search.ainvoke({"query": "我的望远镜"}))
 
     assert out == "无相关记忆", out
     assert not called, "没有用户范围却真的去检索了"
 
 
-def test_memory_rejects_an_unknown_command():
-    assert "只支持" in _run(MT.memory.ainvoke({"command": "乱写", "query": "x"}))
+def test_personal_memory_search_reports_nothing_found(monkeypatch):
+    monkeypatch.setattr(MT, "search_research", lambda *a, **kw: [])
+
+    async def go():
+        token = MT.set_memory_user("u-1")
+        try:
+            return await MT.personal_memory_search.ainvoke({"query": "随便问点"})
+        finally:
+            MT.reset_memory_user(token)
+
+    assert asyncio.run(go()) == "无相关记忆"
 
 
-def test_the_memory_tool_is_async_so_it_keeps_the_user_scope():
-    """同步工具会在**线程池**里执行，`ContextVar` 不会跟过去 → 永远读不到用户范围。"""
-    assert inspect.iscoroutinefunction(MT.memory.coroutine), \
-        "memory 必须是 async 工具，否则读不到用户范围"
-
-
-def test_every_answering_expert_can_read_memory(monkeypatch):
-    """主图漏召回、总指挥切错时，专家得能自己去库里查。"""
+def test_every_answering_expert_can_search_personal_memory(monkeypatch):
+    """主图漏召回、总指挥切错时，专家得能自救 —— 这五个会作答的都要有。"""
     monkeypatch.setattr(A, "_build_llm", lambda thinking=True: object())
     monkeypatch.setattr(A, "create_agent", lambda **kw: kw)
 
@@ -253,7 +198,62 @@ def test_every_answering_expert_can_read_memory(monkeypatch):
                     A.build_science_teacher, A.build_celebrity):
         kw = builder(middleware=[])
         names = {getattr(t, "name", "") for t in kw["tools"]}
-        assert "memory" in names, f"{builder.__name__} 缺记忆工具: {names}"
+        assert "personal_memory_search" in names, f"{builder.__name__} 缺兜底工具: {names}"
+
+
+def test_the_memory_tool_is_async_so_it_keeps_the_user_scope():
+    """同步工具会在**线程池**里执行，`ContextVar` 不会跟过去 → 永远查不到。
+
+    这条钉的是实现形态，不是行为：改成同步的那一刻，用户范围就静默丢了。
+    """
+    assert inspect.iscoroutinefunction(MT.personal_memory_search.coroutine), \
+        "personal_memory_search 必须是 async 工具，否则读不到用户范围"
+
+
+def test_the_user_scope_survives_the_hop_into_an_expert_graph(monkeypatch):
+    """`team_node` 设的范围要能穿过 `agent.ainvoke` 到达专家图内部。"""
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import END, START, StateGraph
+
+    seen: dict = {}
+
+    async def node(state):
+        seen["user"] = MT._USER_SCOPE.get()
+        return {"messages": [AIMessage(content="ok")]}
+
+    g = StateGraph(MA.WorkerState)
+    g.add_node("probe", node)
+    g.add_edge(START, "probe")
+    g.add_edge("probe", END)
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", g.compile(name="researcher"))
+
+    async def go():
+        token = MT.set_memory_user("u-7")
+        try:
+            return await MA._run_expert("researcher", "任务")
+        finally:
+            MT.reset_memory_user(token)
+
+    assert asyncio.run(go()) == "ok"
+    assert seen["user"] == "u-7", f"用户范围没进到专家图里: {seen}"
+
+
+def test_an_empty_request_does_not_blow_up_the_search(monkeypatch, _no_io):
+    """空请求进不了线程池（`max_workers=0` 会抛）—— 直接返回无记忆。"""
+    called: list = []
+    monkeypatch.setattr(MA, "search_research", lambda *a, **kw: called.append(1) or [])
+
+    out = MA.load_memory_node(MA.AgentState(request=""))
+
+    assert not called
+    assert out["memory_hits"] == 0 and out["memory_text"] == ""
+
+
+def test_question_marks_split_into_separate_queries():
+    """"是什么？是谁发现的"本来就是两问，不拆开只会检索到前半句。"""
+    parts = MA._split_queries("木星大红斑是什么？是谁发现的，介绍一下这位发现者")
+    assert len(parts) == 3, parts
+    assert parts[0] == "木星大红斑是什么", parts
 
 
 # ── 记忆注入的"体积"与"记忆版"开关 ────────────────────────────────────────
@@ -263,7 +263,7 @@ def test_every_answering_expert_can_read_memory(monkeypatch):
 # 注入的体积有上限、总指挥漏填时有兜底、记忆版不联网。
 
 def test_the_supervisor_gets_the_memory_verbatim():
-    """**原样注入，不压缩**：条目里的数值/细节是切片时要用的，压缩就等于给半截。"""
+    """**原样注入，不压缩**：条目里的数值/细节是切片时要用的，压缩等于给半截。"""
     from langchain_core.messages import HumanMessage
 
     long = "\n".join(f"- 第{i}条：" + "长" * 300 for i in range(10))
@@ -282,9 +282,9 @@ def test_the_supervisor_gets_the_memory_verbatim():
             self.messages = messages
 
     out = MA._SupervisorContext()._rewrite(_Req())
-    note = out.messages[0].content if len(out.messages) > 1 else out.messages[0].content
+    note = out.messages[0].content
     assert "第9条" in note, "后面的条目被截掉了"
-    assert "…" not in note.replace("……", ""), f"内容被压缩了：{note[:120]!r}"
+    assert "…" not in note, f"内容被压缩了：{note[:120]!r}"
 
 
 def test_a_single_long_memory_is_given_whole_by_the_fallback():
@@ -317,14 +317,14 @@ def test_the_memory_variant_drops_web_tools_but_keeps_memory_search():
     ctx = MA._TeamContext(lambda state, memory: [], own_messages=False)
     out = ctx._rewrite(_mem_request(True, [_Tool("search_web"),
                                            _Tool("fetch_web_page"),
-                                           _Tool("memory")]))
-    assert [t.name for t in out.tools] == ["memory"], out.tools
+                                           _Tool("personal_memory_search")]))
+    assert [t.name for t in out.tools] == ["personal_memory_search"], out.tools
 
 
 def test_the_normal_variant_keeps_every_tool():
     ctx = MA._TeamContext(lambda state, memory: [], own_messages=False)
     out = ctx._rewrite(_mem_request(False, [_Tool("search_web"),
-                                            _Tool("memory")]))
+                                            _Tool("personal_memory_search")]))
     assert len(out.tools) == 2, out.tools
 
 

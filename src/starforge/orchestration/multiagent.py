@@ -189,15 +189,15 @@ _MEMORY_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "sf_memory_mode", default=False)
 
 # 记忆版专家**只保留查记忆的工具**：不联网，但能自己往下捞（切片给少了还能补）。
-_MEMORY_TOOL_NAMES = frozenset({"memory"})
+_MEMORY_TOOL_NAMES = frozenset({"personal_memory_search"})
 
 # 本轮记忆的**紧凑切片**（给"总指挥忘了填 context"时兜底用）。
 _MEMORY_SLICE: contextvars.ContextVar[str] = contextvars.ContextVar(
     "sf_memory_slice", default="")
 
 # 兜底只给几条：这不是把记忆倒给专家，而是替总指挥补上"最少该给的那点"。
-# 记忆条目本身是长摘要（单条上千字很常见），所以**不按条截断** —— 截断等于把
-# 关键数值削掉。字符上限只用来防止极端情况，且**永远至少给一条**。
+# 记忆条目是长摘要（单条上千字很常见），所以**不按条截断** —— 截断等于削掉关键数值。
+# 字符上限只防极端情况，且**永远至少给一条**。
 _FALLBACK_ITEMS = 3
 _FALLBACK_CHARS = 4000
 
@@ -393,9 +393,9 @@ class _SupervisorContext(AgentMiddleware):
     def _rewrite(self, request):
         state = request.state or {}
         history = _history_text(state)
-        # **原样注入，不压缩**：压缩会丢掉条目里的关键数值，总指挥切片时只能给半截。
         memory = ((state.get("memory_text") if isinstance(state, dict)
                    else getattr(state, "memory_text", "")) or "").strip()
+        # **原样注入，不压缩**：条目里的数值/细节是切片时要用的，压缩等于给半截。
         if not history and not memory:
             return request
         messages = list(request.messages)
@@ -1289,9 +1289,8 @@ _SUPERVISOR_PROMPT = (
     "  - **复合请求要按部分切片**：第 1 部分只给它那几行，不要把全量记忆倒进去 —— "
     "把别部分的记忆塞给它会误导它（比如把观星记录塞给查小行星数据的那位）\n"
     "  - 拿不准某条属于哪个部分，就**别给**：宁可少给，专家还能自己去查\n"
-    "  - 专家手里有 `memory` 工具（先 list 看主题、再 search / view）；"
-    "「可用背景」里没有、但问题可能库里有记录时，在 `task` 里点一句"
-    "「先查一下长期记忆」\n"
+    "  - 专家手里有 `personal_memory_search`（查个人记忆）；你要的只是用户个人情况"
+    "而手上没有时，在 `task` 里点一句「用户情况不明就先查一下他的个人记忆」\n"
     "  - 不要把整段对话原样倒给它 —— 那是没做筛选\n"
     "  - 前一轮专家给出的**关键数值**也要放进 `context`（或写进 `task`），否则它拿不到\n\n"
     "## 专家返回之后\n"

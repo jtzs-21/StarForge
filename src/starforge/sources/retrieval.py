@@ -16,6 +16,7 @@ import threading
 import time
 
 import httpx
+from pymilvus import AnnSearchRequest, RRFRanker
 
 from starforge.core import store
 from starforge.core.cache import _embed
@@ -44,12 +45,16 @@ def _user_expr(user_id: str) -> str | None:
     return f'metadata["user_id"] == "{_esc(user_id)}"' if user_id else None
 
 
-def _search(client, **kwargs):
-    """带重试的 Milvus 检索：抖动时重试 3 次再放弃（`sleep` 可被测试替换）。"""
+def _search(client, method: str = "search", **kwargs):
+    """带重试的 Milvus 检索：抖动时重试 3 次再放弃（`sleep` 可被测试替换）。
+
+    `method` 是客户端上的方法名（`search` / `hybrid_search`）—— 混合检索走的是
+    `hybrid_search`，不是 `search`。
+    """
     last: Exception | None = None
     for attempt in range(3):
         try:
-            return client.search(**kwargs)
+            return getattr(client, method)(**kwargs)
         except Exception as exc:      # noqa: BLE001 —— 就是要把各种客户端异常都兜住
             last = exc
             if attempt < 2:
@@ -69,16 +74,43 @@ def _row(hit: dict) -> dict:
         "created_at": meta.get("created_at", ""),
         "metadata": meta,
         "cosine": None,
-        "sparse_rank": None,
         "rank_score": 0.0,
+    }
+
+
+def _cosine_scores(query_vector: list[float], limit: int, *,
+                   client=None, expr: str | None = None) -> dict[str, float]:
+    """单独跑一次稠密检索，返回 `{id: 余弦相似度}`。
+
+    为什么必须单独跑一次：`hybrid_search` 的 distance 是 **RRF 融合分**，不是余弦
+    （照搬源项目 `embkb/retrieval/vectorstore.py::_cosine_scores` 的做法）。
+    查不到的候选**不记 0** —— 0 会被当成"极不相关"误杀，应该记 None（纯词面命中）。
+    """
+    client = client or store.get_client()
+    try:
+        res = _search(
+            client,
+            collection_name=store.COLLECTION_DEFAULT,
+            data=[query_vector], anns_field="vectors", search_params=_DENSE_PARAMS,
+            limit=limit, filter=expr, output_fields=["text"],
+        )
+    except Exception:
+        logger.warning("[retrieval] 余弦分查询失败，相关条目按纯词面命中处理", exc_info=True)
+        return {}
+    return {
+        str(h.get("id") or ""): float(h.get("distance") or 0.0)
+        for h in (res[0] if res else [])
     }
 
 
 def hybrid_recall(query: str, *, user_id: str,
                   recall_n: int = RECALL_N) -> list[dict]:
-    """稠密 + BM25 双路召回，本地 RRF 融合。
+    """Milvus 原生混合检索：稠密 + BM25 稀疏两路，**服务端 RRF 融合**。
 
-    返回按 `rank_score` 降序的候选；`cosine` 只在稠密通道命中时才有值
+    （照搬源项目 `embkb/retrieval/vectorstore.py::_hybrid_recall` 的形状：
+    `client.hybrid_search` + `AnnSearchRequest` × 2 + `RRFRanker(RRF_K)`。）
+
+    返回按融合序排列的候选；`cosine` 只在稠密通道也命中时才有值
     （纯关键词命中记 None，**不记 0** —— 0 会被当成"极不相关"误杀）。
     """
     query = (query or "").strip()
@@ -92,28 +124,43 @@ def hybrid_recall(query: str, *, user_id: str,
 
     client = store.get_client()
     expr = _user_expr(user_id)
-    hits: dict[str, dict] = {}
-    dense_ids: list[str] = []
-    sparse_ids: list[str] = []
 
     if vector is not None:
         try:
+            # pymilvus 2.5 的 `hybrid_search` **没有顶层 filter**，expr 要放进每个
+            # AnnSearchRequest（这个坑实测踩过）。
             res = _search(
                 client,
+                "hybrid_search",
                 collection_name=store.COLLECTION_DEFAULT,
-                data=[vector], anns_field="vectors", search_params=_DENSE_PARAMS,
-                limit=recall_n, filter=expr, output_fields=_OUTPUT_FIELDS,
+                reqs=[
+                    AnnSearchRequest(
+                        data=[vector], anns_field="vectors",
+                        param=_DENSE_PARAMS, limit=recall_n, expr=expr,
+                    ),
+                    AnnSearchRequest(
+                        data=[query], anns_field="sparse",
+                        param=_SPARSE_PARAMS, limit=recall_n, expr=expr,
+                    ),
+                ],
+                ranker=RRFRanker(RRF_K),
+                limit=recall_n,
+                output_fields=_OUTPUT_FIELDS,
             )
-            for h in (res[0] if res else []):
-                row = _row(h)
-                if not row["id"]:
-                    continue
-                row["cosine"] = float(h.get("distance") or 0.0)
-                hits[row["id"]] = row
-                dense_ids.append(row["id"])
+            rows = [_row(h) for h in (res[0] if res else [])]
+            rows = [r for r in rows if r["id"] and r["text"]]
+            if rows:
+                cosine_of = _cosine_scores(vector, recall_n, client=client, expr=expr)
+                for rank, row in enumerate(rows, start=1):
+                    row["cosine"] = cosine_of.get(row["id"])
+                    # 融合序：hybrid_search 返回的就是 RRF 序，这里只把它显式化，
+                    # 供调用方在"重排不可用"时兜底排序。
+                    row["rank_score"] = 1.0 / (RRF_K + rank)
+                return rows
         except Exception:
-            logger.warning("[retrieval] 稠密通道失败，只用 BM25", exc_info=True)
+            logger.warning("[retrieval] 混合检索失败，退回纯 BM25", exc_info=True)
 
+    # 稠密不可用（没嵌入 / hybrid_search 挂了）：退回纯关键词
     try:
         res = _search(
             client,
@@ -121,24 +168,15 @@ def hybrid_recall(query: str, *, user_id: str,
             data=[query], anns_field="sparse", search_params=_SPARSE_PARAMS,
             limit=recall_n, filter=expr, output_fields=_OUTPUT_FIELDS,
         )
-        for h in (res[0] if res else []):
-            row = _row(h)
-            if not row["id"]:
-                continue
-            if row["id"] not in hits:
-                hits[row["id"]] = row
-            sparse_ids.append(row["id"])
-            hits[row["id"]]["sparse_rank"] = len(sparse_ids)
     except Exception:
-        logger.warning("[retrieval] BM25 通道失败，只用稠密", exc_info=True)
-
-    # RRF：score = Σ 1/(k + rank)，两路名次各自从 1 开始
-    for ids in (dense_ids, sparse_ids):
-        for rank, doc_id in enumerate(ids, start=1):
-            hits[doc_id]["rank_score"] += 1.0 / (RRF_K + rank)
-
-    out = [h for h in hits.values() if h["text"]]
-    out.sort(key=lambda h: h["rank_score"], reverse=True)
+        logger.warning("[retrieval] BM25 也失败，本次召回为空", exc_info=True)
+        return []
+    out = []
+    for rank, h in enumerate(res[0] if res else [], start=1):
+        row = _row(h)
+        if row["id"] and row["text"]:
+            row["rank_score"] = 1.0 / (RRF_K + rank)
+            out.append(row)
     return out
 
 

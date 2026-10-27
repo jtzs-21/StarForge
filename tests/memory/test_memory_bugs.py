@@ -107,14 +107,20 @@ def test_search_retries_before_giving_up(monkeypatch):
     attempts: list = []
 
     class _Client:
+        def hybrid_search(self, **_kw):
+            attempts.append("hybrid")
+            raise RuntimeError("抖动")
+
         def search(self, **_kw):
-            attempts.append(1)
+            attempts.append("search")
             raise RuntimeError("抖动")
 
     monkeypatch.setattr(R.store, "get_client", lambda: _Client())
     R.hybrid_recall("木星", user_id="u1", recall_n=5)   # 两路都失败也不该往外抛
 
-    assert len(attempts) == 6, f"稠密 + BM25 各重试 3 次，实际 {len(attempts)} 次"
+    # 形状（对齐源项目）：hybrid_search 重试 3 次 → 退回纯 BM25 又重试 3 次
+    assert attempts.count("hybrid") == 3, f"混合检索该重试 3 次: {attempts}"
+    assert attempts.count("search") == 3, f"退回 BM25 也该重试 3 次: {attempts}"
 
 
 def test_search_degrades_to_empty_when_recall_raises(monkeypatch):
@@ -132,12 +138,17 @@ def test_search_drops_hits_below_min_score(monkeypatch):
     assert out[0]["entity"]["semantic_score"] == 0.9
 
 
-def test_lexical_only_hits_are_kept_only_from_the_top(monkeypatch):
-    """纯 BM25 命中没有余弦分：只收前几名，长尾基本是词面巧合。"""
-    M, _ = _recall_patch(monkeypatch, rows=[_cand("BM25 命中", cosine=None, sparse_rank=2),
-                                            _cand("BM25 长尾", cosine=None, sparse_rank=9)])
-    out = M.search_research("木星大红斑", min_score=0.75, user_id="u1")
-    assert [o["entity"]["text"] for o in out] == ["BM25 命中"], out
+def test_lexical_only_hits_are_not_cut_by_rank(monkeypatch):
+    """纯词面命中（稠密没进）**照样送进 rerank** —— 噪音由重排阈值切，不按名次硬砍。
+
+    这条钉的是"照搬源项目"：`embkb/retrieval` 里没有任何"纯词面只收前几名"的逻辑，
+    score=None 的行照样进 rerank。自作主张加名次砍削会误杀精确术语命中。
+    """
+    M, _ = _recall_patch(monkeypatch, rows=[
+        _cand("BM25 精确命中", cosine=None, rrf=0.02),
+        _cand("BM25 长尾", cosine=None, rrf=0.01)])
+    out = M.search_research("GRS 风速 680", min_score=0.75, user_id="u1")
+    assert [o["entity"]["text"] for o in out] == ["BM25 精确命中", "BM25 长尾"], out
 
 
 # ── 缺陷 5：检索缓存键不含 user_id ─────────────────────────────────────────

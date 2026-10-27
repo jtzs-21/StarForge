@@ -31,9 +31,6 @@ DB_PATH = Path(__file__).resolve().parents[3] / "data" / "starforge_memory.db"
 COLLECTION = store.COLLECTION_DEFAULT
 USER_ID = settings.user_id
 
-# 纯关键词命中（余弦未知）只收 BM25 前几名，再往后基本是词面巧合。
-_LEXICAL_ONLY_TOP = 5
-
 _mem: Memory | None = None
 _mem_lock = threading.Lock()
 # 写入与删除共用一把锁：两个后台记忆线程同时写同一主题时不会交错，
@@ -363,9 +360,8 @@ def search_research(
         if hit.get("rerank_score") is not None:
             semantic = cosine                      # 相关性交给重排，余弦只留作记忆闸的输入
         elif cosine is None:
-            # 没有重排、又只有词面命中：只收 BM25 前几名，长尾基本是词面巧合。
-            if (hit.get("sparse_rank") or 999) > _LEXICAL_ONLY_TOP:
-                continue
+            # 纯词面命中（稠密通道没进）：源项目也是**照样送进 rerank**，由阈值切噪音
+            # —— 不在这里按名次硬砍（那是我自作主张加的，源项目没有）。
             semantic = None
         else:
             if cosine < min_score:

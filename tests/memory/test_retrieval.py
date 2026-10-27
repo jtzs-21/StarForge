@@ -10,24 +10,33 @@ import starforge.sources.retrieval as R
 
 
 class _Client:
-    """假 Milvus：按 `anns_field` 返回预置命中，可指定某一路抛错。"""
+    """假 Milvus：模拟**服务端** hybrid_search（融合序由 `fused` 给）+ 稠密 search（拿 cosine）。
 
-    def __init__(self, dense=None, sparse=None, dense_raises=False, sparse_raises=False):
-        self.dense = dense or []
-        self.sparse = sparse or []
+    对齐源项目 `embkb/retrieval/vectorstore.py` 的调用形状：
+    `client.hybrid_search(reqs=[AnnSearchRequest x2], ranker=RRFRanker)` 一次融合，
+    `_cosine_scores` 再单独跑一次稠密拿余弦（hybrid_search 的 distance 是 RRF 分不是余弦）。
+    """
+
+    def __init__(self, fused=None, dense=None, hybrid_raises=False, dense_raises=False):
+        # fused: hybrid_search 返回的**融合序**命中 [(id, text, topic), ...]
+        # dense: 稠密通道的命中（给 _cosine_scores 用）—— 不在里面的算纯词面命中
+        self.fused = fused or []
+        self.dense = dense if dense is not None else fused or []
+        self.hybrid_raises = hybrid_raises
         self.dense_raises = dense_raises
-        self.sparse_raises = sparse_raises
         self.calls = []
 
+    def hybrid_search(self, **kw):
+        self.calls.append(("hybrid", kw))
+        if self.hybrid_raises:
+            raise RuntimeError("hybrid 挂了")
+        return [self._hits(self.fused)]
+
     def search(self, **kw):
-        self.calls.append(kw)
-        if kw.get("anns_field") == "vectors":
-            if self.dense_raises:
-                raise RuntimeError("dense 挂了")
-            return [self._hits(self.dense)]
-        if self.sparse_raises:
-            raise RuntimeError("sparse 挂了")
-        return [self._hits(self.sparse)]
+        self.calls.append(("search", kw))
+        if self.dense_raises:
+            raise RuntimeError("dense 挂了")
+        return [self._hits(self.dense)]
 
     @staticmethod
     def _hits(rows):
@@ -53,42 +62,55 @@ def patched(monkeypatch):
 
 # ── 双路召回 + RRF ────────────────────────────────────────────────────────
 
-def test_a_document_hit_by_both_channels_comes_first(patched):
-    """RRF 的核心：两路都靠前的文档，必须压过只在一路里靠前的。"""
-    patched(_Client(dense=[("a", "甲", "T1"), ("b", "乙", "T2")],
-                    sparse=[("c", "丙", "T3"), ("b", "乙", "T2")]))
+def test_the_server_fusion_order_is_honoured(patched):
+    """融合序来自服务端 `hybrid_search`（RRFRanker），本地不再算 RRF。"""
+    patched(_Client(fused=[("b", "乙", "T2"), ("a", "甲", "T1"), ("c", "丙", "T3")],
+                    dense=[("b", "乙", "T2"), ("a", "甲", "T1")]))
 
     rows = R.hybrid_recall("问题", user_id="u1", recall_n=10)
 
-    assert [r["id"] for r in rows][0] == "b", rows
-    assert rows[0]["cosine"] == 0.8, "两路都命中时要保留余弦分"
+    assert [r["id"] for r in rows] == ["b", "a", "c"], rows
+    assert rows[0]["cosine"] == 0.8, "稠密通道也命中的要保留余弦分"
 
 
 def test_a_lexical_only_hit_has_no_cosine(patched):
-    """纯 BM25 命中没有余弦分，必须记 None —— 记 0 会被下游当成"极不相关"误杀。"""
-    patched(_Client(dense=[("a", "甲", "T1")], sparse=[("c", "丙", "T3")]))
+    """纯 BM25 命中（稠密没进）没有余弦分，必须记 None —— 记 0 会被下游当成\"极不相关\"误杀。"""
+    patched(_Client(fused=[("a", "甲", "T1"), ("c", "丙", "T3")],
+                    dense=[("a", "甲", "T1")]))
 
     rows = {r["id"]: r for r in R.hybrid_recall("问题", user_id="u1", recall_n=10)}
 
+    assert rows["a"]["cosine"] == 0.8, rows["a"]
     assert rows["c"]["cosine"] is None, rows["c"]
-    assert rows["c"]["sparse_rank"] == 1, rows["c"]
 
 
 def test_recall_carries_the_user_filter(patched):
-    """两路都必须带用户过滤 —— 记忆是私有的，漏一个 filter 就串库。"""
-    client = patched(_Client(dense=[("a", "甲", "T1")], sparse=[("a", "甲", "T1")]))
+    """混合检索与余弦查询都必须带用户过滤 —— 记忆是私有的，漏一个就串库。"""
+    client = patched(_Client(fused=[("a", "甲", "T1")], dense=[("a", "甲", "T1")]))
 
     R.hybrid_recall("问题", user_id="u9", recall_n=8)
 
-    assert len(client.calls) == 2, client.calls
-    for call in client.calls:
-        assert call["filter"] == 'metadata["user_id"] == "u9"', call
-        assert call["limit"] == 8, call
+    kinds = [k for k, _ in client.calls]
+    assert kinds == ["hybrid", "search"], f"应当是 hybrid_search + _cosine_scores: {kinds}"
+    hybrid_kw = client.calls[0][1]
+    for req in hybrid_kw["reqs"]:
+        assert req.expr == 'metadata["user_id"] == "u9"', f"AnnSearchRequest 漏了用户过滤: {req}"
+        assert req.limit == 8, req
+    cosine_kw = client.calls[1][1]
+    assert cosine_kw["filter"] == 'metadata["user_id"] == "u9"', cosine_kw
 
 
-def test_one_channel_failing_still_returns_the_other(patched):
-    """稠密挂了就只用 BM25（反之亦然）—— 单路故障不该让整次检索空手而归。"""
-    patched(_Client(dense_raises=True, sparse=[("c", "丙", "T3")]))
+def test_hybrid_falling_back_to_pure_bm25(monkeypatch):
+    """hybrid_search 挂了就退回纯 BM25 —— 单点故障不该让整次检索空手而归。"""
+    client = _Client(fused=[], hybrid_raises=True)
+
+    def sparse_search(**kw):
+        client.calls.append(("search", kw))
+        return [client._hits([("c", "丙", "T3")])]
+
+    client.search = sparse_search
+    monkeypatch.setattr(R.store, "get_client", lambda: client)
+    monkeypatch.setattr(R, "_embed", lambda q: [0.1] * 4)
 
     rows = R.hybrid_recall("问题", user_id="u1", recall_n=5)
 
@@ -97,11 +119,13 @@ def test_one_channel_failing_still_returns_the_other(patched):
 
 def test_the_recall_is_bounded_by_recall_n(patched):
     many = [(f"id{i}", f"文本{i}", "T") for i in range(30)]
-    client = patched(_Client(dense=many, sparse=many))
+    client = patched(_Client(fused=many[:7], dense=many[:7]))
 
     R.hybrid_recall("问题", user_id="u1", recall_n=7)
 
-    assert all(c["limit"] == 7 for c in client.calls), client.calls
+    hybrid_kw = client.calls[0][1]
+    assert all(req.limit == 7 for req in hybrid_kw["reqs"]), hybrid_kw
+    assert hybrid_kw["limit"] == 7, hybrid_kw
 
 
 # ── 去重（同主题限条数）──────────────────────────────────────────────────

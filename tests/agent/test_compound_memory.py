@@ -397,3 +397,85 @@ def test_tags_survive_when_the_cached_question_is_the_same():
 def test_old_cache_entries_without_a_query_lose_their_tags():
     """老缓存没有 `query` 字段，宁可当成"别人的块"处理。"""
     assert "[" not in MA._drop_stale_tags("- [某子查询] 某条目", None, "新问题")
+
+
+# ── 记忆沉淀：命中就不沉淀、复合题按部分各定各的主题 ──────────────────────
+# 实测踩到的两个问题（问「木星大红斑是什么？费米悖论指的是什么」）：
+#   1. memory_high=True 却照样沉淀 —— 跳过判据是 `_use_memory_agent`（要求单部分），
+#      复合题 `_is_loop=True` 就绕过了这道闸
+#   2. 两部分被塞进一个主题「木星大红斑（GRS）研究报告」—— mem0 把这叫
+#      first-topic dominance，对策是**每个话题分别提取**
+
+class _State(dict):
+    """沉淀 worker 收到的是 `state.model_dump()`，就是个 dict。"""
+    pass
+
+
+def test_memory_hit_skips_persisting_even_for_compound(monkeypatch):
+    """记忆命中的回答不再沉淀 —— 与单/多部分无关。"""
+    called: list = []
+    monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
+    monkeypatch.setattr(MA, "_run_memory_agent", lambda *a, **kw: called.append(a))
+
+    MA._memory_creator_worker({"memory_high": True, "answer": "答案",
+                               "subtasks": [{"request": "甲"}, {"request": "乙"}],
+                               "subtask_answers": ["甲答", "乙答"]})
+    MA._memory_updater_worker({"memory_high": True, "answer": "答案", "topic": "T"})
+
+    assert not called, f"记忆命中了却还沉淀: {called}"
+
+
+def test_compound_persists_each_part_under_its_own_topic(monkeypatch):
+    """复合题按部分分别沉淀，各定各的主题 —— 不能整篇塞一个桶。"""
+    seen: list = []
+
+    def fake_run(agent, instruction, topic, answer, **kw):
+        seen.append({"topic": topic, "answer": answer[:20]})
+
+    monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
+    monkeypatch.setattr(MA, "_run_memory_agent", fake_run)
+
+    MA._memory_creator_worker({
+        "memory_high": False, "answer": "整篇合成答案",
+        "topic": "木星大红斑与费米悖论",        # 整题的主题，不该用它
+        "subtasks": [{"request": "木星大红斑是什么"},
+                     {"request": "费米悖论指的是什么"}],
+        "subtask_answers": ["# 木星大红斑\n大红斑是反气旋风暴……",
+                            "# 费米悖论\n费米悖论是关于外星文明的……"],
+    })
+
+    assert len(seen) == 2, f"该按 2 个部分分别沉淀: {seen}"
+    assert seen[0]["topic"] == "木星大红斑", seen[0]
+    assert seen[1]["topic"] == "费米悖论", seen[1]
+    assert all("木星大红斑与费米悖论" != s["topic"] for s in seen), "整题主题不该出现"
+
+
+def test_single_part_still_uses_the_decided_topic(monkeypatch):
+    """单部分不受影响：仍用 memory_postprocess 定下的主题。"""
+    seen: list = []
+    monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
+    monkeypatch.setattr(MA, "_run_memory_agent",
+                        lambda a, i, topic, ans, **kw: seen.append(topic))
+
+    MA._memory_creator_worker({"memory_high": False, "answer": "答案", "topic": "既定主题",
+                               "subtasks": [{"request": "甲"}], "subtask_answers": ["甲答"]})
+
+    assert seen == ["既定主题"], seen
+
+
+def test_compound_update_falls_back_to_per_part_creation(monkeypatch):
+    """复合题走 update 时也按部分各定各的主题 —— 整篇旧记忆不该塞给每个部分。"""
+    seen: list = []
+    monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
+    monkeypatch.setattr(MA, "_run_memory_agent",
+                        lambda a, i, topic, ans, **kw: seen.append(topic))
+
+    MA._memory_updater_worker({
+        "memory_high": False, "answer": "整篇", "old_memory": "整篇旧记忆",
+        "old_topic": "旧主题",
+        "subtasks": [{"request": "甲问题"}, {"request": "乙问题"}],
+        "subtask_answers": ["# 甲\n甲的内容", "# 乙\n乙的内容"],
+    })
+
+    assert len(seen) == 2, seen
+    assert "旧主题" not in seen, f"复合题不该沿用整题旧主题: {seen}"

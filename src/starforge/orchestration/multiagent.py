@@ -674,7 +674,12 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
 
 async def memory_postprocess_node(state: AgentState) -> dict:
     """记忆后处理：LLM 判断是新增、更新还是跳过。"""
-    if _use_memory_agent(state):
+    # 产品约定：**走记忆命中的回答，不再存入记忆库**。
+    # 判据是 `memory_high`（检索高分命中且非时效题），与单/多部分无关 ——
+    # 以前用 `_use_memory_agent`（= memory_high AND 单部分），复合题 `_is_loop=True`
+    # 会绕过这道闸，于是「用记忆答的」照样沉淀，等于把库里已有内容再存一遍。
+    if state.memory_high:
+        logger.info("[memory] 记忆命中（%s），跳过沉淀", state.next)
         return {"save_type": "skip", "profiles": []}
     llm = _build_llm(thinking=False)
     old_text = state.old_memory
@@ -761,13 +766,46 @@ def _run_memory_agent(agent, instruction: str, topic: str, answer: str,
             logger.warning("主题来源写入失败（记忆已存，仅来源缺失）: %s", exc)
 
 
+def _parts_of(state: dict) -> list[tuple[str, str]]:
+    """本轮的 (子任务原文, 该部分产出) —— 复合题按部分沉淀时用。
+
+    一条也凑不齐就返回空，调用方退回"整篇沉淀"。
+    """
+    subtasks = state.get("subtasks") or []
+    answers = state.get("subtask_answers") or []
+    if len(subtasks) < 2 or len(answers) != len(subtasks):
+        return []
+    out = []
+    for st_, ans in zip(subtasks, answers):
+        text = (ans or "").strip()
+        if text:
+            out.append((str(st_.get("request") or ""), text))
+    return out
+
+
 def _memory_creator_worker(state: dict) -> None:
     if not _MEMORY_PERSIST:
         return
+    if state.get("memory_high"):
+        return                      # 双保险：记忆命中的不再沉淀（见 memory_postprocess）
     try:
         answer = state.get("answer", "")
-        topic = state.get("topic") or derive_topic(answer, state.get("request", ""))
         expected = _write_generation_of(state)
+        parts = _parts_of(state)
+        if parts:
+            # 复合题：**每个话题分别沉淀、各定各的主题**（mem0 的 first-topic
+            # dominance 对策 —— 整篇塞一个桶会把第二个话题当第一个的附属，
+            # 实测「大红斑是什么？费米悖论指的是什么」被存进了「大红斑研究报告」）。
+            for part_task, part_answer in parts:
+                topic = derive_topic(part_answer, part_task)
+                with write_guard(expected):
+                    _run_memory_agent(
+                        memory_creator_agent,
+                        f"请把下面这段内容压缩后存入记忆库，topic 必须填「{topic}」：\n\n{part_answer}",
+                        topic, part_answer, expected_generation=expected,
+                    )
+            return
+        topic = state.get("topic") or derive_topic(answer, state.get("request", ""))
         with write_guard(expected):
             _run_memory_agent(
                 memory_creator_agent,
@@ -787,6 +825,13 @@ def memory_updater_node(state: AgentState) -> dict:
 def _memory_updater_worker(state: dict) -> None:
     """更新记忆：**不删旧的**，用同一个 topic 再沉淀一次，交给 mem0 去重。"""
     if not _MEMORY_PERSIST:
+        return
+    if state.get("memory_high"):
+        return                      # 双保险：记忆命中的不再沉淀
+    if _parts_of(state):
+        # 复合题的"旧记忆"是整题的，拆开后各部分没有对应旧条目 —— 退化成
+        # 逐部分新建（各定各的主题），不要把整篇旧记忆塞给每个部分。
+        _memory_creator_worker(state)
         return
     try:
         answer = state.get("answer", "")

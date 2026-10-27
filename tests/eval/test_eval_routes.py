@@ -87,7 +87,9 @@ def test_handoff_count_capped():
     """交接次数超过 MAX_SUBTASKS → 红：说明夹取没生效，成本会失控。"""
     from starforge.orchestration.multiagent import MAX_SUBTASKS
 
-    seq = tuple("research observe data chatbot celebrity".split()[: MAX_SUBTASKS + 1])
+    # 上限可以是任意值，所以按需循环取标签，不能只切前 5 个
+    labels = "research observe data chatbot celebrity".split()
+    seq = tuple(labels[i % len(labels)] for i in range(MAX_SUBTASKS + 1))
     v = evaluate_route("research", _case(), subtasks=_subs(*seq))
     assert v.passed is False
     assert any(f"handoffs_max:{MAX_SUBTASKS}" == c.name for c in v.checks), v.checks

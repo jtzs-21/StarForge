@@ -183,7 +183,7 @@ def test_declare_parts_only_reports_the_count():
 
 def test_declare_parts_clamps_to_max_subtasks():
     """模型幻觉出十几个部分时夹到上限：这个数是流式层压不压制的开关，越界会让它抖。"""
-    receipt = _declare(9).update["messages"][-1]
+    receipt = _declare(MA.MAX_SUBTASKS + 3).update["messages"][-1]
     assert MA.declared_parts([receipt]) == MA.MAX_SUBTASKS, receipt.content
     assert MA.declared_parts([_declared(99)]) == MA.MAX_SUBTASKS
 
@@ -493,11 +493,12 @@ def test_multi_part_runs_the_experts_in_handoff_order(monkeypatch):
 
 
 def _tool_state(n):
-    """n 次交接之后的状态形状。"""
-    names = ["researcher", "observer", "celebrity"][:n]
-    return {"messages": [ToolMessage(content="产出", name=f"transfer_to_{w}",
+    """n 次交接之后的状态形状。专家名循环使用，上限取任意值都成立。"""
+    names = list(MA._TEAM_WORKERS)
+    return {"messages": [ToolMessage(content="产出",
+                                     name=f"transfer_to_{names[i % len(names)]}",
                                      tool_call_id=f"c{i}")
-                         for i, w in enumerate(names)]}
+                         for i in range(n)]}
 
 
 def test_handoff_cap_stops_the_loop():

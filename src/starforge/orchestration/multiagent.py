@@ -675,10 +675,10 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
 async def memory_postprocess_node(state: AgentState) -> dict:
     """记忆后处理：LLM 判断是新增、更新还是跳过。"""
     # 产品约定：**走记忆命中的回答，不再存入记忆库**。
-    # 判据是 `memory_high`（检索高分命中且非时效题），与单/多部分无关 ——
-    # 以前用 `_use_memory_agent`（= memory_high AND 单部分），复合题 `_is_loop=True`
-    # 会绕过这道闸，于是「用记忆答的」照样沉淀，等于把库里已有内容再存一遍。
-    if state.memory_high:
+    # 但复合题只有一部分命中时，另一部分联网得来的新知识**必须存**（mem0 逐条
+    # AUDN：命中的 Noop、新的 Add）。所以只在**单部分**时整轮跳过；多部分交给
+    # `_memory_creator_worker` 逐部分判定，不再一刀切。
+    if state.memory_high and not _is_loop(state):
         logger.info("[memory] 记忆命中（%s），跳过沉淀", state.next)
         return {"save_type": "skip", "profiles": []}
     llm = _build_llm(thinking=False)
@@ -783,20 +783,39 @@ def _parts_of(state: dict) -> list[tuple[str, str]]:
     return out
 
 
+def _already_remembered(task: str, user_id: str) -> bool:
+    """这一部分记忆库里已经有了吗（与 `memory_high` 同阈值 0.7）。
+
+    复合题一命中一不命中时，命中的那部分不该重复沉淀，没命中的（联网查来的）
+    新知识必须存 —— mem0 的逐条 AUDN 就是这么分的（Noop / Add）。
+    """
+    try:
+        hits = search_research(task, min_score=0.7, limit=3, user_id=user_id or "")
+    except Exception:
+        return False
+    # 只有**稠密通道**也命中（有余弦分且 ≥0.7）才算"记得"。纯词面命中（cos=None）
+    # 只是词面巧合 —— 实测「WASP-76b 的铁雨是怎么被发现的」会命中「戴森球是应当
+    # 看得见的…」这种不相关条目，用 bool(hits) 判定会把新知识误判成已记忆。
+    return any(float((h.get("entity") or {}).get("semantic_score") or 0) >= 0.7
+               for h in hits)
+
+
 def _memory_creator_worker(state: dict) -> None:
     if not _MEMORY_PERSIST:
         return
-    if state.get("memory_high"):
-        return                      # 双保险：记忆命中的不再沉淀（见 memory_postprocess）
     try:
         answer = state.get("answer", "")
         expected = _write_generation_of(state)
         parts = _parts_of(state)
         if parts:
+            uid = state.get("user_id") or ""
             # 复合题：**每个话题分别沉淀、各定各的主题**（mem0 的 first-topic
             # dominance 对策 —— 整篇塞一个桶会把第二个话题当第一个的附属，
             # 实测「大红斑是什么？费米悖论指的是什么」被存进了「大红斑研究报告」）。
             for part_task, part_answer in parts:
+                if _already_remembered(part_task, uid):
+                    logger.info("[memory] 部分已命中记忆，跳过沉淀：%s", part_task[:24])
+                    continue
                 topic = derive_topic(part_answer, part_task)
                 with write_guard(expected):
                     _run_memory_agent(
@@ -804,6 +823,14 @@ def _memory_creator_worker(state: dict) -> None:
                         f"请把下面这段内容压缩后存入记忆库，topic 必须填「{topic}」：\n\n{part_answer}",
                         topic, part_answer, expected_generation=expected,
                     )
+            return
+        # 单部分也要**按子查询逐段判**：一句里可能「前半命中记忆、后半联网查的」，
+        # 一刀切跳过会把联网得来的新知识丢掉（实测「大红斑是什么？TRAPPIST-1e 轨道
+        # 周期」就是这样）。只有**每一段**库里都有，才算"整题都记得"。
+        uid = state.get("user_id") or ""
+        segments = _split_queries(state.get("request") or "") or [state.get("request") or ""]
+        if state.get("memory_high") and all(_already_remembered(s, uid) for s in segments):
+            logger.info("[memory] 各段都已命中记忆，跳过沉淀：%s", segments)
             return
         topic = state.get("topic") or derive_topic(answer, state.get("request", ""))
         with write_guard(expected):
@@ -826,8 +853,8 @@ def _memory_updater_worker(state: dict) -> None:
     """更新记忆：**不删旧的**，用同一个 topic 再沉淀一次，交给 mem0 去重。"""
     if not _MEMORY_PERSIST:
         return
-    if state.get("memory_high"):
-        return                      # 双保险：记忆命中的不再沉淀
+    if state.get("memory_high") and not _parts_of(state):
+        return                      # 单部分命中才整轮跳过；多部分交给 creator 逐部分判
     if _parts_of(state):
         # 复合题的"旧记忆"是整题的，拆开后各部分没有对应旧条目 —— 退化成
         # 逐部分新建（各定各的主题），不要把整篇旧记忆塞给每个部分。

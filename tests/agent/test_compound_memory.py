@@ -411,18 +411,44 @@ class _State(dict):
     pass
 
 
-def test_memory_hit_skips_persisting_even_for_compound(monkeypatch):
-    """记忆命中的回答不再沉淀 —— 与单/多部分无关。"""
+def test_single_part_memory_hit_skips_persisting(monkeypatch):
+    """单部分命中 → 整轮跳过（产品约定：走记忆命中的回答不再沉淀）。"""
     called: list = []
     monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
     monkeypatch.setattr(MA, "_run_memory_agent", lambda *a, **kw: called.append(a))
+    monkeypatch.setattr(MA, "_already_remembered", lambda seg, uid: True)
 
     MA._memory_creator_worker({"memory_high": True, "answer": "答案",
-                               "subtasks": [{"request": "甲"}, {"request": "乙"}],
-                               "subtask_answers": ["甲答", "乙答"]})
+                               "subtasks": [{"request": "甲"}], "subtask_answers": ["甲答"]})
     MA._memory_updater_worker({"memory_high": True, "answer": "答案", "topic": "T"})
 
     assert not called, f"记忆命中了却还沉淀: {called}"
+
+
+def test_compound_only_persists_the_parts_not_yet_remembered(monkeypatch):
+    """复合题一命中一不命中：命中的跳过、没命中的（联网查来的）必须存。
+
+    mem0 逐条 AUDN 就是这么分的（命中的 Noop、新的 Add）—— 一刀切跳过会把
+    联网得来的新知识一起丢掉。
+    """
+    seen: list = []
+    monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
+    monkeypatch.setattr(MA, "_run_memory_agent",
+                        lambda a, i, topic, ans, **kw: seen.append(topic))
+    monkeypatch.setattr(MA, "_already_remembered",
+                        lambda task, uid: "大红斑" in task)   # 只有大红斑那部分命中
+
+    MA._memory_creator_worker({
+        "memory_high": True,          # 整轮最高分命中（因为大红斑那部分命中）
+        "answer": "整篇", "user_id": "u1",
+        "subtasks": [{"request": "木星大红斑是什么"},
+                     {"request": "TRAPPIST-1e 的轨道周期是多少"}],
+        "subtask_answers": ["# 木星大红斑\n大红斑是反气旋……",
+                            "# TRAPPIST-1e\n轨道周期约 6 天……"],
+    })
+
+    assert len(seen) == 1, f"只该存没命中那部分: {seen}"
+    assert "TRAPPIST" in seen[0] or "轨道周期" in seen[0], seen[0]
 
 
 def test_compound_persists_each_part_under_its_own_topic(monkeypatch):
@@ -434,6 +460,7 @@ def test_compound_persists_each_part_under_its_own_topic(monkeypatch):
 
     monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
     monkeypatch.setattr(MA, "_run_memory_agent", fake_run)
+    monkeypatch.setattr(MA, "_already_remembered", lambda task, uid: False)
 
     MA._memory_creator_worker({
         "memory_high": False, "answer": "整篇合成答案",
@@ -469,6 +496,7 @@ def test_compound_update_falls_back_to_per_part_creation(monkeypatch):
     monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
     monkeypatch.setattr(MA, "_run_memory_agent",
                         lambda a, i, topic, ans, **kw: seen.append(topic))
+    monkeypatch.setattr(MA, "_already_remembered", lambda task, uid: False)
 
     MA._memory_updater_worker({
         "memory_high": False, "answer": "整篇", "old_memory": "整篇旧记忆",
@@ -479,3 +507,62 @@ def test_compound_update_falls_back_to_per_part_creation(monkeypatch):
 
     assert len(seen) == 2, seen
     assert "旧主题" not in seen, f"复合题不该沿用整题旧主题: {seen}"
+
+
+def test_single_part_with_mixed_coverage_still_persists(monkeypatch):
+    """单部分但一句里「前半命中、后半联网查」→ 必须沉淀，不能一刀切跳过。
+
+    实测「木星大红斑是什么？TRAPPIST-1e 的轨道周期是多少？」：总指挥没拆成两部分
+    （subtasks=1），大红斑命中就把整轮判成 memory_high，TRAPPIST-1e 的新知识被丢。
+    """
+    seen: list = []
+    monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
+    monkeypatch.setattr(MA, "_run_memory_agent",
+                        lambda a, i, topic, ans, **kw: seen.append(topic))
+    monkeypatch.setattr(MA, "_already_remembered",
+                        lambda seg, uid: "大红斑" in seg)   # 只有大红斑那段命中
+
+    MA._memory_creator_worker({
+        "memory_high": True,          # 整轮最高分命中
+        "answer": "整篇", "user_id": "u1",
+        "request": "木星大红斑是什么？TRAPPIST-1e 的轨道周期是多少？",
+        "subtasks": [{"request": "木星大红斑是什么？TRAPPIST-1e 的轨道周期是多少？"}],
+        "subtask_answers": ["整篇"],
+    })
+
+    assert len(seen) == 1, f"有没命中的段就必须沉淀: {seen}"
+
+
+def test_single_part_fully_remembered_still_skips(monkeypatch):
+    """单部分、每一段库里都有 → 整轮跳过（不重复沉淀）。"""
+    called: list = []
+    monkeypatch.setattr(MA, "_MEMORY_PERSIST", True)
+    monkeypatch.setattr(MA, "_run_memory_agent", lambda *a, **kw: called.append(a))
+    monkeypatch.setattr(MA, "_already_remembered", lambda seg, uid: True)
+
+    MA._memory_creator_worker({
+        "memory_high": True, "answer": "整篇", "user_id": "u1",
+        "request": "木星大红斑是什么",
+        "subtasks": [{"request": "木星大红斑是什么"}], "subtask_answers": ["整篇"],
+    })
+
+    assert not called, f"各段都命中却还沉淀: {called}"
+
+
+def test_lexical_only_hits_do_not_count_as_remembered(monkeypatch):
+    """纯词面命中（cos=None）**不算**"已记忆" —— 它只是词面巧合。
+
+    实测「WASP-76b 的铁雨是怎么被发现的」会命中「戴森球是应当看得见的…」
+    （cos=None、内容无关）。用 bool(hits) 判定会把新知识误判成已记忆、不沉淀。
+    """
+    monkeypatch.setattr(MA, "search_research", lambda *a, **kw: [
+        {"entity": {"text": "戴森球是应当看得见的…", "semantic_score": None}, "score": 0.0},
+    ])
+    assert MA._already_remembered("WASP-76b 的铁雨", "u1") is False
+
+
+def test_dense_hits_above_threshold_count_as_remembered(monkeypatch):
+    monkeypatch.setattr(MA, "search_research", lambda *a, **kw: [
+        {"entity": {"text": "TRAPPIST-1e 轨道周期约 6 天", "semantic_score": 0.84}, "score": 0.84},
+    ])
+    assert MA._already_remembered("TRAPPIST-1e 轨道周期", "u1") is True

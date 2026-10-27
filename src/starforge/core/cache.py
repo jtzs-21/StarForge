@@ -254,4 +254,8 @@ def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
             continue
         if sim > best_sim:
             best_sim, best_data = sim, data
+    if best_data is not None:
+        # 把相似度一起带回去：调用方要靠它判"这条缓存到底有多像"，
+        # 以前只给内容，调用方只能猜一个分数（结果写死成了 0.8）。
+        best_data = {**best_data, "sim": best_sim}
     return best_data

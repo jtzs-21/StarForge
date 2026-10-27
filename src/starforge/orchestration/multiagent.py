@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import logging
 import operator
 import re
@@ -182,6 +183,36 @@ def _history_text(state) -> str:
 
 
 
+# 「记忆回答版」开关：专家是按名字预先构建的单例，`memory_high` 又是**每轮**才定的，
+# 绑不进闭包 —— 只能由 `team_node` 放进上下文、专家侧的 `_memory_variant` 读。
+_MEMORY_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "sf_memory_mode", default=False)
+
+# 记忆版专家**只保留查记忆的工具**：不联网，但能自己往下捞（切片给少了还能补）。
+_MEMORY_TOOL_NAMES = frozenset({"personal_memory_search"})
+
+# 本轮记忆的**紧凑切片**（给"总指挥忘了填 context"时兜底用）。
+_MEMORY_SLICE: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "sf_memory_slice", default="")
+
+# 兜底只给几条：这不是把记忆倒给专家，而是替总指挥补上"最少该给的那点"。
+_FALLBACK_ITEMS = 3
+_FALLBACK_CHARS = 700
+
+
+def _fallback_context(slice_text: str) -> str:
+    """总指挥没填 `context` 时，替它补上最相关的几条记忆（按相关度已排好序）。"""
+    lines = [ln for ln in (slice_text or "").splitlines() if ln.startswith("- ")]
+    picked: list[str] = []
+    used = 0
+    for line in lines[:_FALLBACK_ITEMS]:
+        if used + len(line) > _FALLBACK_CHARS:
+            break
+        picked.append(line)
+        used += len(line)
+    return "\n".join(picked)
+
+
 class WorkerState(LibraryAgentState):
     """专家 agent 的状态：库的 `AgentState` + 团队透传给它的上下文。"""
 
@@ -336,13 +367,46 @@ class _TeamContext(AgentMiddleware):
         messages = [SystemMessage(content=UNTRUSTED_NOTE), *self._prefix_fn(state, memory)]
         if self._own_messages:
             messages.extend(_own_messages(list(request.messages)))
-        return request.override(messages=messages, tools=[] if memory else request.tools)
+        if not memory:
+            return request.override(messages=messages, tools=request.tools)
+        # 记忆版**不联网**，但保留查记忆的工具：总指挥切的片给少了，
+        # 专家还能自己往下捞一层，而不是对着半截记忆硬答。
+        keep = [tool for tool in (request.tools or [])
+                if getattr(tool, "name", "") in _MEMORY_TOOL_NAMES]
+        return request.override(messages=messages, tools=keep)
 
     def wrap_model_call(self, request, handler):
         return handler(self._rewrite(request))
 
     async def awrap_model_call(self, request, handler):
         return await handler(self._rewrite(request))
+
+
+# 总指挥提示词里的记忆**预算**。实测：15 条大块记忆 = 19k 字符倒进系统提示之后，
+# 模型干脆一条都不往 `context` 里写（传了个空串），专家只能去联网 —— "记忆白读了"。
+# 记忆条目本身是长摘要，所以必须**先截断再给**：宁可给它 8 条 200 字的精选，
+# 也不要给 15 条 1300 字的原文。要更多内容由专家用 `personal_memory_search` 去捞。
+_MEMO_PROMPT_BUDGET = 1600      # 整块记忆最多多少字
+_MEMO_ITEM_CHARS = 200          # 单条最多多少字
+
+
+def _compact_memory(memory: str) -> str:
+    """把长记忆压成"总指挥能真正用起来"的清单（按相关度保留前几条）。"""
+    lines = [ln.strip() for ln in (memory or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    out: list[str] = []
+    used = 0
+    for line in lines:
+        if used >= _MEMO_PROMPT_BUDGET:
+            break
+        body = line if len(line) <= _MEMO_ITEM_CHARS else line[:_MEMO_ITEM_CHARS] + "…"
+        out.append(body)
+        used += len(body)
+    if len(out) < len(lines):
+        out.append(f"（共 {len(lines)} 条，这里只列最相关的前 {len(out)} 条；"
+                   "需要更多内容就让专家调用 `personal_memory_search`）")
+    return "\n".join(out)
 
 
 class _SupervisorContext(AgentMiddleware):
@@ -356,6 +420,7 @@ class _SupervisorContext(AgentMiddleware):
         history = _history_text(state)
         memory = ((state.get("memory_text") if isinstance(state, dict)
                    else getattr(state, "memory_text", "")) or "").strip()
+        memory = _compact_memory(memory)
         if not history and not memory:
             return request
         messages = list(request.messages)
@@ -905,8 +970,12 @@ def load_memory_node(state: AgentState) -> dict:
         memory_text = cached.get("memory_text", "")
         old_memory = cached.get("old_memory", "")
         old_topic = cached.get("old_topic", "")
-        memory_hits = 1
-        high_score = 0.8
+        # 缓存只存了正文，没存条数：按行数还原，别写死 1（日志和评测都会跟着说谎）
+        memory_hits = sum(1 for ln in memory_text.splitlines() if ln.startswith("- "))
+        memory_hits = max(1, memory_hits)
+        # 相似度也用缓存的真实值：以前写死 0.8，等于"只要命中缓存就永远是高分"，
+        # 记忆版（不联网）会被一个勉强相似的缓存条目误触发。
+        high_score = float(cached.get("sim") or 0.0)
     else:
         _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
         queries = _split_queries(request)
@@ -1061,12 +1130,22 @@ async def _run_expert(worker: str, task: str, context: str = "") -> str:
     if agent is None:
         logger.warning("[team] 没有名为 %s 的专家", worker)
         return _PART_FAILED
+    # 总指挥常常**不填** `context`（实测单部分请求基本都留空）—— 那库里的记忆就白存了。
+    # 这里只补"最少该给的那点"（几条最相关的），不是把记忆整段倒过去。
+    if not (context or "").strip() and _MEMORY_MODE.get():
+        context = _fallback_context(_MEMORY_SLICE.get())
+        if context:
+            logger.info("[team] 总指挥没给 context，按记忆切片兜底 %d 条", 
+                        context.count("\n- ") + 1)
+    # 记忆版只在**真的拿到记忆**时才开：否则一个没有工具的专家对着空 context 硬答。
+    from_memory = bool(_MEMORY_MODE.get()) and bool((context or "").strip())
     try:
         out = await agent.ainvoke({
             "messages": [],
             "request": task,
             "task": task,
             "memory_text": context,
+            "memory_high": from_memory,
         })
     except Exception as exc:
         # 一位专家挂掉不该炸掉整轮。给总指挥一句**中性**的失败说明：
@@ -1229,6 +1308,8 @@ _SUPERVISOR_PROMPT = (
     "专家**看不到**你和用户的对话、也看不到长期记忆，它只有 `task` 和 `context` 两个入参。\n"
     "  - 下面「可用背景」里如果有跟这一部分相关的记忆/历史结论，"
     "挑**相关的**几行写进 `context`；没有相关的就留空\n"
+    "  - **单部分请求同样要填**：只要「可用背景」跟这个问题相关，就把最相关的几行写进 "
+    "`context` —— 留空等于让专家把已经存过的资料重新查一遍\n"
     "  - 记忆每行前的 `[某某]` 是它来自哪一路检索的标签，**按标签对号入座**\n"
     "  - **复合请求要按部分切片**：第 1 部分只给它那几行，不要把全量记忆倒进去 —— "
     "把别部分的记忆塞给它会误导它（比如把观星记录塞给查小行星数据的那位）\n"
@@ -1337,6 +1418,8 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     # 专家手里的 `personal_memory_search` 要按用户隔离，而专家是按名字预先构建的
     # 单例 —— 只能把本轮用户放进上下文，团队跑完立即复位。
     memory_token = set_memory_user(state.user_id)
+    memory_mode_token = _MEMORY_MODE.set(_use_memory_agent(state))
+    memory_slice_token = _MEMORY_SLICE.set(_compact_memory(state.memory_text or ""))
     try:
         result = await _team_graph.ainvoke(
             {
@@ -1357,6 +1440,8 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
         )
     finally:
         reset_memory_user(memory_token)
+        _MEMORY_MODE.reset(memory_mode_token)
+        _MEMORY_SLICE.reset(memory_slice_token)
     messages = result.get("messages", [])
     records = _read_transcript(messages)
     workers = [r["worker"] for r in records]

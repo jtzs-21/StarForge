@@ -254,3 +254,128 @@ def test_question_marks_split_into_separate_queries():
     parts = MA._split_queries("木星大红斑是什么？是谁发现的，介绍一下这位发现者")
     assert len(parts) == 3, parts
     assert parts[0] == "木星大红斑是什么", parts
+
+
+# ── 记忆注入的"体积"与"记忆版"开关 ────────────────────────────────────────
+# 实测教训：15 条大块记忆 = 19k 字符倒进总指挥的系统提示之后，它**一条都不往 context 里写**，
+# 专家只能去联网。业界做法也是"只注入一小撮相关记忆"（mem0）+
+# "常驻少量 core、其余按需查"（Letta）。所以这里钉住三件事：
+# 注入的体积有上限、总指挥漏填时有兜底、记忆版不联网。
+
+def test_the_memory_block_given_to_the_supervisor_is_capped():
+    long = "\n".join(f"- {'第%d条' % i}" + "长" * 400 for i in range(15))
+    compact = MA._compact_memory(long)
+
+    assert len(compact) <= MA._MEMO_PROMPT_BUDGET + 200, len(compact)
+    assert "共 15 条" in compact, "截断后要告诉总指挥还有更多"
+    assert compact.count("\n") < 15, "全部倒进去了等于没截断"
+
+
+def test_compaction_leaves_a_short_memory_untouched():
+    short = "- 甲\n- 乙"
+    assert MA._compact_memory(short) == short
+
+
+def test_the_supervisor_sees_the_compact_block_not_the_raw_one(monkeypatch):
+    from langchain_core.messages import HumanMessage
+
+    class _Req:
+        def __init__(self):
+            self.state = {"memory_text": "\n".join("- 条%d" % i + "长" * 300 for i in range(10))}
+            self.messages = [HumanMessage(content="问句")]
+            self.tools = []
+
+        def override(self, **kw):
+            return _Req2(kw.get("messages", self.messages))
+
+    class _Req2:
+        def __init__(self, messages):
+            self.messages = messages
+
+    out = MA._SupervisorContext()._rewrite(_Req())
+    note = out.messages[0].content
+    assert len(note) < 3000, f"整块 19k 又倒进去了：{len(note)}"
+
+
+class _Tool:
+    def __init__(self, name):
+        self.name = name
+
+
+def _mem_request(memory_high: bool, tools):
+    class _Req:
+        def __init__(self):
+            self.state = {"memory_high": memory_high, "memory_text": "- 一条记忆"}
+            self.messages = []
+            self.tools = tools
+
+        def override(self, **kw):
+            self.__dict__.update(kw)
+            return self
+
+    return _Req()
+
+
+def test_the_memory_variant_drops_web_tools_but_keeps_memory_search():
+    """记忆版不联网，但要能自己往下捞 —— 只摘联网工具，不摘记忆工具。"""
+    ctx = MA._TeamContext(lambda state, memory: [], own_messages=False)
+    out = ctx._rewrite(_mem_request(True, [_Tool("search_web"),
+                                           _Tool("fetch_web_page"),
+                                           _Tool("personal_memory_search")]))
+    assert [t.name for t in out.tools] == ["personal_memory_search"], out.tools
+
+
+def test_the_normal_variant_keeps_every_tool():
+    ctx = MA._TeamContext(lambda state, memory: [], own_messages=False)
+    out = ctx._rewrite(_mem_request(False, [_Tool("search_web"),
+                                            _Tool("personal_memory_search")]))
+    assert len(out.tools) == 2, out.tools
+
+
+def _recording_worker(name, seen):
+    from langchain_core.messages import AIMessage
+    from langgraph.graph import END, START, StateGraph
+
+    async def node(state):
+        seen.append(dict(state))
+        return {"messages": [AIMessage(content="正文", name=name)]}
+
+    g = StateGraph(MA.WorkerState)
+    g.add_node(name, node)
+    g.add_edge(START, name)
+    g.add_edge(name, END)
+    return g.compile(name=name)
+
+
+def test_an_empty_context_is_filled_from_the_memory_slice(monkeypatch):
+    """总指挥漏填 `context` 时兜底补几条 —— 否则 150 条记忆一条到不了专家手里。"""
+    seen: list = []
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _recording_worker("researcher", seen))
+    mode = MA._MEMORY_MODE.set(True)
+    sliced = MA._MEMORY_SLICE.set("- 甲条\n- 乙条\n- 丙条\n- 丁条")
+    try:
+        asyncio.run(MA._run_expert("researcher", "木星大红斑是什么", ""))
+    finally:
+        MA._MEMORY_SLICE.reset(sliced)
+        MA._MEMORY_MODE.reset(mode)
+
+    ctx = seen[0].get("memory_text") or ""
+    assert ctx.startswith("- 甲条"), f"没兜底：{ctx!r}"
+    assert ctx.count("\n") <= MA._FALLBACK_ITEMS - 1, f"兜底给多了：{ctx!r}"
+    assert seen[0].get("memory_high") is True, "兜底之后要开记忆版（不联网）"
+
+
+def test_no_memory_mode_means_no_context_and_tools_stay(monkeypatch):
+    """`memory_high=False`（时效题/弱命中）时不能兜底、更不能摘掉联网工具。"""
+    seen: list = []
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _recording_worker("researcher", seen))
+    mode = MA._MEMORY_MODE.set(False)
+    sliced = MA._MEMORY_SLICE.set("- 甲条")
+    try:
+        asyncio.run(MA._run_expert("researcher", "木星大红斑最新消息", ""))
+    finally:
+        MA._MEMORY_SLICE.reset(sliced)
+        MA._MEMORY_MODE.reset(mode)
+
+    assert not (seen[0].get("memory_text") or ""), seen[0].get("memory_text")
+    assert seen[0].get("memory_high") is False

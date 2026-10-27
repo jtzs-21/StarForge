@@ -191,8 +191,13 @@ class _FakeLLM:
         return type("R", (), {"content": self.payload})()
 
     async def ainvoke(self, _prompt):
-        # 节点现在是 async、走 ainvoke（主图统一成异步之后）
         return self.invoke(_prompt)
+
+    async def astream(self, _prompt):
+        """合成走 `astream`（否则前端拿不到逐字输出），分批吐。"""
+        text = self.payload or ""
+        for i in range(0, len(text), 4):
+            yield type("C", (), {"content": text[i:i + 4]})()
 
 
 def _synth_state(**kw):

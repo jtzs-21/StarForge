@@ -1,7 +1,6 @@
 """记忆检索：稠密 + BM25 稀疏双路召回，RRF 融合，去重与主题多样化。
 
 - **保留**：双路召回 + RRF 融合、跨路去重、同一主题限条数（diversify）
-- **不需要**：父块合并（记忆是原子条目，没有 chunk/parent 层级）
 - **可选**：重排（原项目用百炼 `qwen3-vl-rerank`）。本仓库没装 `dashscope`，
   所以做成可插拔：没装就跳过，装了再打开 `MEMORY_RERANK=on`
 - **不用**：HyDE / step-back / 关键词改写 —— 它们都要多一次 LLM 调用，而这套检索
@@ -17,8 +16,6 @@ import threading
 import time
 
 import httpx
-
-from pymilvus import AnnSearchRequest, RRFRanker
 
 from starforge.core import store
 from starforge.core.cache import _embed

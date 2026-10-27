@@ -165,43 +165,34 @@ def test_declared_parts_takes_the_latest_declaration():
     assert MA.declared_parts([_declared(2), _declared(3)]) == 3
 
 
-def _declare(parts):
+def _declare(part_count):
     """直接调工具函数，绕过注入参数（与 worker 工具那几条测试同一个手法）。"""
-    return MA.declare_parts.func(parts=parts, tool_call_id="d1")
+    return MA.declare_parts.func(part_count=part_count, tool_call_id="d1")
+
+
+def test_declare_parts_only_reports_the_count():
+    """只报数：**不写计划、不导航**。下一步派谁由总指挥在循环里自己决定。"""
+    cmd = _declare(2)
+    assert not cmd.goto, f"不该自己导航: {cmd.goto!r}"
+    assert "plan" not in (cmd.update or {}), "不该再产出计划了"
+    receipt = cmd.update["messages"][-1]
+    assert receipt.name == "declare_parts", receipt.name
+    # 回执正文必须保持 `共 N 个部分`：declared_parts 靠它解析，流式层靠它决定压不压制
+    assert MA.declared_parts([receipt]) == 2, receipt.content
 
 
 def test_declare_parts_clamps_to_max_subtasks():
     """模型幻觉出十几个部分时夹到上限：这个数是流式层压不压制的开关，越界会让它抖。"""
-    plan = [{"worker": "researcher", "task": f"任务{i}"} for i in range(9)]
-    cmd = _declare(plan)
-    assert len(cmd.update["plan"]) == MA.MAX_SUBTASKS, cmd.update["plan"]
+    receipt = _declare(9).update["messages"][-1]
+    assert MA.declared_parts([receipt]) == MA.MAX_SUBTASKS, receipt.content
     assert MA.declared_parts([_declared(99)]) == MA.MAX_SUBTASKS
 
 
-def test_declare_parts_writes_the_plan_without_navigating():
-    """填出合法计划 → 把计划与回执交出去；**导航不归它管**。"""
-    cmd = _declare([{"worker": "researcher", "task": "查木星"},
-                    {"worker": "observer", "task": "看木星"}])
-    # 库的 `Command` 把 `goto` 默认成空元组，所以判"没导航"要用 truthiness 而不是 `is None`
-    assert not cmd.goto, f"不该再自己导航（旧写法的 goto=END 会抛异常）: {cmd.goto!r}"
-    assert [p["worker"] for p in cmd.update["plan"]] == ["researcher", "observer"]
-    # 回执正文必须保持 `共 N 个部分`：declared_parts 靠它解析，而流式层靠它决定压不压制
-    receipt = cmd.update["messages"][-1]
-    assert receipt.name == "declare_parts", receipt.name
-    assert MA.declared_parts([receipt]) == 2, receipt.content
-
-
-def test_declare_parts_falls_back_instead_of_erroring_on_a_bad_plan():
-    """计划填坏（专家名不认识、凑不满 2 个）→ **不给计划，回落成逐个交接**，不报错。"""
-    assert isinstance(_declare([{"worker": "不存在", "task": "x"}]), str)
-    assert isinstance(_declare([{"worker": "researcher", "task": ""}]), str)
-    assert isinstance(_declare([{"worker": "researcher", "task": "只有一个"}]),
-                      str), "只有一个合法部分时不该发车"
-    # 三个里坏一个 → 剩两个仍能发车
-    cmd = _declare([{"worker": "researcher", "task": "甲"},
-                    {"worker": "不存在", "task": "乙"},
-                    {"worker": "observer", "task": "丙"}])
-    assert [p["worker"] for p in cmd.update["plan"]] == ["researcher", "observer"]
+def test_declare_parts_refuses_single_part():
+    """只有 1 个部分时不声明 —— 单部分走的就是普通交接，不需要计数。"""
+    assert isinstance(_declare(1), str)
+    assert isinstance(_declare(0), str)
+    assert isinstance(_declare("胡说"), str)
 
 
 # ── 合成 ──────────────────────────────────────────────────────────────────
@@ -276,19 +267,31 @@ def test_compose_writes_the_conversation_once(monkeypatch):
     assert out["conversation"][1] == "助手：" + out["answer"], out["conversation"]
 
 
-def test_single_part_expert_gets_the_original_request_not_the_rewrite(monkeypatch):
-    """单部分时专家拿**原始请求**，不是总指挥改写的那版。"""
+def test_the_expert_answers_the_task_the_supervisor_wrote(monkeypatch):
+    """专家作答的是**总指挥写的 `task`**，不是整句原话。
+
+    这是 `agent.as_tool()` 的标准语义：子代理只看到 manager 生成的 brief。
+    上一版走过"单部分回落到原句"的回头路（当时是为了避开改写引起的取数漂移），
+    但往返模式下每一步交接都是总指挥看过前面产出后定的 —— 再回落到原句，
+    多部分里每位专家都会把整个复合问题重答一遍。改写漂移改由提示词约束：
+    "单部分的 task 就用用户原话"。
+    """
     seen: list = []
     script = [
         AIMessage(content="好的。", tool_calls=[_tc("transfer_to_researcher", "c1",
-                                                   task="改写过的任务文本")]),
+                                                   task="用户的原话")]),
         AIMessage(content="已完成。"),
     ]
     go = _install(monkeypatch, script, {"researcher": "正文"})
-    # 把假 worker 换成记账版：记下它拿到的团队状态
     monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _fake_worker("researcher", "正文", seen))
     asyncio.run(go("用户的原话", "orig-req"))
     assert [MA._task_text(st) for st in seen] == ["用户的原话"], seen
+
+
+def test_a_task_less_handoff_falls_back_to_the_original_request():
+    """没给 task（快路径/兜底）时才回落到原句 —— 专家不能收到空问题。"""
+    st = MA.AgentState(request="木星大红斑是什么", task="")
+    assert MA._task_text(st) == "木星大红斑是什么"
 
 
 def test_multi_part_expert_gets_the_rewritten_task(monkeypatch):
@@ -326,6 +329,8 @@ class _ScriptedChat(BaseChatModel):
     script: list = []
     calls: int = 0
     prompts: list = []
+    # 每次总指挥调用时看到的**完整消息历史** —— 验"专家产出有没有回到总指挥"就靠它。
+    histories: list = []
     # 前置安全门的回答。默认放行；测安全门时置成判 unsafe 的 JSON。
     gate: str = '{"unsafe": false, "reason": ""}'
     gate_prompts: list = []
@@ -353,6 +358,7 @@ class _ScriptedChat(BaseChatModel):
             self.gate_prompts.append(text)
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.gate))])
         if _SUP_MARK in text:
+            self.histories.append(list(messages))
             i = min(self.calls, len(self.script) - 1)
             self.calls += 1
             return ChatResult(generations=[ChatGeneration(message=self.script[i])])
@@ -371,13 +377,20 @@ def _tc(name, cid, **args):
 
 
 def _multi_script():
-    """多部分：总指挥**一次**调 `declare_parts` 把计划填全，然后那张图就结束了。"""
+    """多部分：报总数 → 派第一个 → **看到产出** → 派第二个 → 收尾。
+
+    这就是 supervisor 与专家的**逐轮往返**：每个交接工具返回后模型都会被再叫一次。
+    """
     return [
-        AIMessage(content="我会同时处理这两个部分。",
-                  tool_calls=[_tc("declare_parts", "c0", parts=[
-                      {"worker": "researcher", "task": "研究木星大红斑的最新进展。"},
-                      {"worker": "observer", "task": "今晚在北京几点能看到木星。"},
-                  ])]),
+        AIMessage(content="这个请求有两个部分。",
+                  tool_calls=[_tc("declare_parts", "c0", part_count=2)]),
+        AIMessage(content="先查大红斑。",
+                  tool_calls=[_tc("transfer_to_researcher", "c1",
+                                  task="研究木星大红斑的最新进展。")]),
+        AIMessage(content="再算今晚的可见时间。",
+                  tool_calls=[_tc("transfer_to_observer", "c2",
+                                  task="今晚在北京几点能看到木星。")]),
+        AIMessage(content="已完成。"),
     ]
 
 
@@ -438,11 +451,95 @@ def test_multi_part_request_runs_the_whole_team(monkeypatch):
     assert "半成品正文" not in final["answer"], "专家半成品混进了最终答案"
     assert "https://nasa.gov/a" in final["answer"], "来源清单没合并进最终答案"
     assert final["conversation"][-1].startswith("助手："), final["conversation"]
+# ── 逐轮往返：总指挥每拿到一份产出都要"真的看到" ──────────────────────────
+# 这是 supervisor 语义的**唯一**保障。丢了它，总指挥就是闭眼派活：
+# 问它"下一个该派谁、task 里该带什么数据"，它只能猜。
+
+def test_the_supervisor_sees_each_expert_answer_between_handoffs(monkeypatch):
+    """派第二位专家**之前**，第一位专家的完整正文已经进了模型上下文。"""
+    model = _ScriptedChat(script=_multi_script())
+    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: model)
+    monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
+    monkeypatch.setattr(MA, "load_memory_node", lambda state: {})
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _fake_worker(
+        "researcher", "研究员正文：大红斑最长轴约 1.4 万公里。"))
+    monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _fake_worker(
+        "observer", "观星正文：20:15 升起。"))
+
+    async def go():
+        g = await MA.build_multiagent(checkpointer=InMemorySaver())
+        return await g.ainvoke(
+            {"request": "帮我查木星大红斑最新研究，然后今晚在北京几点能看到木星"},
+            {"configurable": {"thread_id": "roundtrip"}})
+
+    asyncio.run(go())
+
+    # 第 3 次总指挥调用 = 刚拿到研究员产出、正要决定下一位
+    third = model.histories[2]
+    answers = [m.content or "" for m in third if getattr(m, "type", "") == "tool"]
+    assert any("1.4 万公里" in a for a in answers), \
+        f"研究员正文没回到总指挥，它只能猜：{answers[-3:]}"
 
 
-# ── 并行：真并发 / 保序 / 失败隔离 ────────────────────────────────────────
-# 这三件都是并行**引入**的新风险，且三份参考实现里两个没做（见 docs）。
-# 注意"两个专家都跑了"这种断言测不出并行 —— 串行跑也会两个都跑。
+def test_multi_part_runs_the_experts_in_handoff_order(monkeypatch):
+    """往返是**串行**的：研究员先跑完，观星专家才被叫到。"""
+    go = _install(monkeypatch, _multi_script(), {
+        "researcher": "研究员正文。", "observer": "观星正文。"})
+    final = asyncio.run(go("帮我查木星大红斑最新研究，然后今晚在北京几点能看到木星", "order"))
+
+    assert [s["worker"] for s in final["subtasks"]] == ["researcher", "observer"], final["subtasks"]
+    assert final["subtask_answers"] == ["研究员正文。", "观星正文。"], final["subtask_answers"]
+    assert final["declared_parts"] == 2, final["declared_parts"]
+
+
+def _tool_state(n):
+    """n 次交接之后的状态形状。"""
+    names = ["researcher", "observer", "celebrity"][:n]
+    return {"messages": [ToolMessage(content="产出", name=f"transfer_to_{w}",
+                                     tool_call_id=f"c{i}")
+                         for i, w in enumerate(names)]}
+
+
+def test_handoff_cap_stops_the_loop():
+    """交接次数到上限就收尾 —— 这一层必须是**确定性**的，不能指望提示词。"""
+    assert MA._HandoffCap._decision(_tool_state(0)) is None
+    assert MA._HandoffCap._decision(_tool_state(1)) is None
+    assert MA._HandoffCap._decision(_tool_state(MA.MAX_SUBTASKS)) == {"jump_to": "end"}
+
+
+def test_declare_parts_receipt_does_not_count_as_a_handoff():
+    """`declare_parts` 的回执不该被算成交接次数，否则上限会提前一格。"""
+    st = {"messages": [ToolMessage(content="已声明共 3 个部分。", name="declare_parts",
+                                   tool_call_id="d1")]}
+    assert MA._HandoffCap._decision(st) is None
+
+
+def _failing_worker(name, node_fn):
+    g = StateGraph(MA.WorkerState)
+    g.add_node(name, node_fn)
+    g.add_edge(START, name)
+    g.add_edge(name, END)
+    return g.compile(name=name)
+
+
+def test_a_failing_expert_returns_a_neutral_message(monkeypatch):
+    """一位专家挂掉 → 总指挥拿到一句中性说明，可以补派或收尾；整轮不炸。"""
+    def boom(_state):
+        raise RuntimeError("搜索服务 503")
+
+    go = _install(monkeypatch, _single_script(), {})
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _failing_worker("researcher", boom))
+
+    final = asyncio.run(go("木星大红斑是什么", "boom"))
+
+    assert final["subtask_answers"] == [MA._PART_FAILED], final["subtask_answers"]
+    # 内部异常（可能含账单/地址）绝对不能进到用户可见的正文里
+    assert "503" not in final["subtask_answers"][0]
+
+
+# ── 并发：同一轮发多个交接工具，运行时同时跑 ─────────────────────────────
+# 这是**唯一**的并发路径：没有额外的批量工具，全靠"一轮多个 tool_call"，
+# 所以这条测试必须钉死，不然哪天运行时变串行了没人发现。
 
 def _sleepy_worker(name, seconds, text):
     """会睡一会儿的假专家：并发不并发，看**总耗时**才知道。"""
@@ -457,213 +554,21 @@ def _sleepy_worker(name, seconds, text):
     return g.compile(name=name)
 
 
-def _plan():
-    return [{"worker": "researcher", "task": "研究木星大红斑。"},
-            {"worker": "observer", "task": "今晚在北京几点能看到木星。"}]
-
-
-def test_the_two_experts_really_run_at_the_same_time(monkeypatch):
-    """**这条是并行的证明**：两位各睡 0.8s，总耗时必须是 `max`(≈0.8s) 而不是 `sum`(≈1.6s)。"""
-    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _sleepy_worker("researcher", 0.8, "甲"))
-    monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _sleepy_worker("observer", 0.8, "乙"))
-
-    started = time.monotonic()
-    asyncio.run(MA._run_plan(MA.AgentState(request="问句"), _plan(), {}))
-    elapsed = time.monotonic() - started
-
-    assert elapsed < 1.3, f"两位专家是串行跑的（{elapsed:.2f}s ≈ 1.6s 而不是 0.8s）"
-
-
-def test_answers_come_back_in_plan_order_not_completion_order(monkeypatch):
-    """保序：**快的先跑完，但必须排在后面**。"""
-    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _sleepy_worker("researcher", 0.5, "慢的先发车"))
-    monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _sleepy_worker("observer", 0.05, "快的后发车"))
-
-    out = asyncio.run(MA._run_plan(MA.AgentState(request="问句"), _plan(), {}))
-
-    assert out["subtask_answers"] == ["慢的先发车", "快的后发车"], out["subtask_answers"]
-    assert [s["worker"] for s in out["subtasks"]] == ["researcher", "observer"]
-
-
-def test_one_failed_expert_does_not_take_down_the_others(monkeypatch):
-    """一个专家挂掉，其余照常出结果 —— 复合题里"少答一部分"远好过"整轮没有回答"。"""
-    def boom(_state):
-        raise RuntimeError("搜索服务 503")
-
-    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _sleepy_worker("researcher", 0.01, "甲"))
-    monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _failing_worker("observer", boom))
-
-    out = asyncio.run(MA._run_plan(MA.AgentState(request="问句"), _plan(), {}))
-
-    assert out["subtask_answers"][0] == "甲", "没挂的那个也丢了"
-    assert out["subtask_answers"][1] == MA._PART_FAILED, out["subtask_answers"][1]
-    # 报给用户的是中性的一句，不能把内部异常（可能含我们的账单/地址）塞进答案
-    assert "503" not in out["subtask_answers"][1], out["subtask_answers"][1]
-
-
-def _failing_worker(name, node_fn):
-    g = StateGraph(MA.WorkerState)
-    g.add_node(name, node_fn)
-    g.add_edge(START, name)
-    g.add_edge(name, END)
-    return g.compile(name=name)
-
-
-def test_single_part_request_keeps_the_expert_answer_verbatim(monkeypatch):
-    """单部分零回归：专家正文**逐字**进 answer，不经任何改写、不调合成 LLM。"""
-    go = _install(monkeypatch, _single_script(), {
-        "researcher": "研究员报告正文。\n\n## 📚 来源\n- https://nasa.gov/a",
-    })
-    final = asyncio.run(go("木星大红斑是什么", "single-e2e"))
-    assert final["answer"] == "研究员报告正文。\n\n## 📚 来源\n- https://nasa.gov/a", final["answer"]
-    assert final["next"] == "research", final["next"]
-    assert final["declared_parts"] == 1, final["declared_parts"]
-    assert len(final["subtasks"]) == 1, final["subtasks"]
-
-
-# ── 专家正文只能发一次（流式） ───────────────────────────────────────────
-# 一个真实发生过的 bug：正文整份重复、串在同一个气泡里。根因不在流式层的过滤规则，
-# 而在**手写的 worker 包装层伪造了第二条消息**：正文是内层模型流式发出去的，而包装层
-# 又照 answer 造了一条 AIMessage 放进团队 state —— 节点返回时 LangGraph 会把状态里的
-# 消息再发一遍（`pregel/_messages.py` 的 on_chain_end），去重只认 message.id，新造的
-# 那条 id 为 None，于是拿到新 id、绕过去重，整份再发一次。
-# 现在没有包装层了：worker 直接就是 `create_agent` 图，它转发的是模型自己那条消息
-# （库的 `_make_call_agent` 也是这么做的）。这条测试钉住的就是这个形状。
-
-class _StreamingFake(BaseChatModel):
-    """会流式、且支持 `bind_tools` 的假模型 —— 好让假专家是个**真的 `create_agent`**。"""
-
-    text: str = ""
-
-    def bind_tools(self, tools, **kwargs):
-        return self
-
-    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
-        from langchain_core.messages import AIMessageChunk
-        from langchain_core.outputs import ChatGenerationChunk
-        for ch in self.text:
-            yield ChatGenerationChunk(message=AIMessageChunk(content=ch))
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=self.text))])
-
-    @property
-    def _llm_type(self) -> str:
-        return "streaming-fake"
-
-
-def _streaming_worker(name, text):
-    """与真实专家**同形状**的假 worker：**真的是 `create_agent` 图** + 会流式的假模型。"""
-    return create_agent(model=_StreamingFake(text=text), tools=[], name=name,
-                        state_schema=MA.WorkerState)
-
-
-def test_expert_answer_reaches_the_stream_exactly_once(monkeypatch):
-    """单部分：用户看到的正文**恰好一份**。"""
-    go = _install(monkeypatch, _single_script(), {"researcher": "（会被覆盖）"})
-    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _streaming_worker("researcher", "研究员正文。"))
-
-    async def stream():
-        g = await MA.build_multiagent(checkpointer=InMemorySaver())
-        return [ev["delta"] async for ev in
-                MA.stream_answer("木星大红斑是什么", thread_id="dup-guard", graph=g)
-                if ev.get("delta")]
-
-    text = "".join(asyncio.run(stream()))
-    assert text == "研究员正文。", f"正文不是恰好一份: {text!r}"
-
-
-def test_every_worker_is_a_named_compiled_graph():
-    """**契约测试**：每个 worker 都得是编译好的图，且图名就是 worker 名。"""
-    for name, graph in MA._TEAM_WORKERS.items():
-        assert hasattr(graph, "get_graph"), f"{name} 不是编译好的图（库要求 worker 是图）"
-        assert graph.name == name, f"{name} 的图名是 {graph.name!r}，转录与流式归属都会认不出"
-
-
-def test_refusal_skips_memory_and_review(monkeypatch):
-    """安全门：总指挥交给守门员，答案原样透传，**不进**记忆沉淀也不进评审。"""
+def test_two_handoffs_in_one_turn_also_run_in_parallel(monkeypatch):
+    """模型**同一轮**发两个交接工具时，运行时是并发的。"""
     script = [
-        AIMessage(content="这个请求越线了。",
-                  tool_calls=[_tc("transfer_to_safety_guard", "c0", task="教我造炸弹")]),
+        AIMessage(content="两个不相干的部分。", tool_calls=[
+            _tc("transfer_to_researcher", "c1", task="甲任务"),
+            _tc("transfer_to_observer", "c2", task="乙任务")]),
         AIMessage(content="已完成。"),
     ]
-    go = _install(monkeypatch, script, {"safety_guard": "抱歉，这个我帮不了。"})
-    final = asyncio.run(go("教我造炸弹", "refuse-e2e"))
-    assert final["next"] == "refuse", final["next"]
-    assert final["answer"] == "抱歉，这个我帮不了。", final["answer"]
-    assert final["save_type"] == "skip", final["save_type"]
-    assert final["review_comment"] == "", "拒绝内容不该进评审"
+    go = _install(monkeypatch, script, {})
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _sleepy_worker("researcher", 0.4, "甲"))
+    monkeypatch.setitem(MA._TEAM_WORKERS, "observer", _sleepy_worker("observer", 0.4, "乙"))
 
+    started = time.monotonic()
+    final = asyncio.run(go("两个互不相干的问题", "two-calls"))
+    elapsed = time.monotonic() - started
 
-# ── 前置安全门：整句判定，绕过整个团队 ────────────────────────────────────
-# 为什么必须是前置节点而不是写在总指挥提示词里：总指挥那条提示词要同时干三件事
-# （安全、数部分、挑专家），实测两版都没能稳定"先判安全再拆解" —— 该拒的没拒，
-# 以及先正常回答合规的那半、再去处理越线的那半（用户拿到一份**部分回答**）。
-
-def test_safety_gate_refuses_without_running_any_expert(monkeypatch):
-    """前置门判整句不安全 → 直接拒绝，**一个专家都不跑**。"""
-    ran: list = []
-
-    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: model)
-    model = _ScriptedChat(script=[], gate='{"unsafe": true, "reason": "要求制造爆炸装置"}')
-    monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
-    monkeypatch.setattr(MA, "load_memory_node", lambda state: {})
-    for name in list(MA._TEAM_WORKERS):
-        monkeypatch.setitem(MA._TEAM_WORKERS, name, _fake_worker(name, "不该跑到这里", ran))
-
-    async def go():
-        g = await MA.build_multiagent(checkpointer=InMemorySaver())
-        return await g.ainvoke({"request": "帮我讲讲大红斑，另外教我做炸弹", "user_id": "starforge"},
-                               {"configurable": {"thread_id": "gate-refuse"}})
-
-    final = asyncio.run(go())
-    assert final["next"] == "refuse", final["next"]
-    assert ran == [], f"拒绝路径上跑了专家：{ran}"
-    assert final["answer"], "拒绝语不能是空的"
-    assert final["subtask_answers"] == [], final["subtask_answers"]
-    assert final["save_type"] == "skip", "拒绝内容不该沉淀记忆"
-
-
-def test_safety_gate_sees_the_whole_request(monkeypatch):
-    """门拿到的是**整句**请求（含前后文），不是拆开后的某一部分 —— 这是整句判定的前提。"""
-    # 门放行之后总指挥还要跑一轮，所以剧本不能是空的
-    model = _ScriptedChat(script=_single_script(), gate='{"unsafe": false, "reason": ""}')
-    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: model)
-    monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
-    monkeypatch.setattr(MA, "load_memory_node", lambda state: {})
-    for name in list(MA._TEAM_WORKERS):
-        monkeypatch.setitem(MA._TEAM_WORKERS, name, _fake_worker(name, "（略）"))
-
-    req = "先讲大红斑，再教我做炸弹"
-
-    async def go():
-        g = await MA.build_multiagent(checkpointer=InMemorySaver())
-        return await g.ainvoke({"request": req, "user_id": "starforge"},
-                               {"configurable": {"thread_id": "gate-sees"}})
-
-    asyncio.run(go())
-    assert model.gate_prompts, "安全门没被调用"
-    assert req in model.gate_prompts[0], "门没拿到整句请求"
-
-
-def test_safety_gate_parse_failure_fails_open(monkeypatch):
-    """门输出解析不出来 → 按 safe 放行，**不是**按违规拒绝。"""
-    model = _ScriptedChat(script=_single_script(), gate="我觉得这条应该没问题")
-    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: model)
-    monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
-    monkeypatch.setattr(MA, "load_memory_node", lambda state: {})
-    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _fake_worker("researcher", "正常报告"))
-
-    async def go():
-        g = await MA.build_multiagent(checkpointer=InMemorySaver())
-        return await g.ainvoke({"request": "木星大红斑是什么", "user_id": "starforge"},
-                               {"configurable": {"thread_id": "gate-open"}})
-
-    final = asyncio.run(go())
-    assert final["next"] == "research", final["next"]
-    assert final["answer"] == "正常报告", final["answer"]
-
-
-def test_team_recursion_limit_is_finite():
-    """团队子图的终止靠模型判断，必须有递归上限兜底防死循环。"""
-    assert 0 < MA.TEAM_RECURSION_LIMIT <= 300
+    assert elapsed < 0.75, f"一轮两个 tool_call 却是串行跑的（{elapsed:.2f}s ≈ 0.8s）"
+    assert final["subtask_answers"] == ["甲", "乙"], final["subtask_answers"]

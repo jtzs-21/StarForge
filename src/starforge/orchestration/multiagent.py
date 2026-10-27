@@ -109,7 +109,6 @@ class TeamState(LibraryAgentState):
     memory_high: bool
     summary: str
     conversation: list[str]
-    plan: list[dict]
     route_hint: dict
     safety_verdict: str
 
@@ -145,7 +144,7 @@ def derive_topic(answer: str, request: str = "") -> str:
     return (m.group(1).strip() if m else "") or (request or "")[:15] or "未命名"
 
 
-MAX_SUBTASKS = 3
+MAX_SUBTASKS = 10
 
 
 def _is_loop(state: AgentState) -> bool:
@@ -209,11 +208,15 @@ def _memory_variant(state) -> bool:
 
 
 def _task_text(state) -> str:
-    """这一轮交给专家的问题。"""
+    """这一轮交给专家的问题：**总指挥写的子任务优先**。
+
+    往返模式下每一步交接都是总指挥看过前面产出之后定的，那个 `task` 才是专家该答的东西。
+    只在没给 `task` 时（例如 JEV 快路径或兜底）才回落到整句原话。
+    """
     task = (_hist_field(state, "task") or "").strip()
-    if declared_parts(_hist_field(state, "messages") or []) > 1:
+    if task:
         return task
-    return _hist_field(state, "request") or task
+    return _hist_field(state, "request") or ""
 
 
 def _researcher_sys(state) -> str:
@@ -844,6 +847,9 @@ _ROUTE_TO_WORKER = {route: worker for worker, route in _WORKER_ROUTE.items()}
 
 _TOOL_TO_WORKER = {f"transfer_to_{name}": name for name in _TEAM_WORKERS}
 
+# 交接工具名集合：`_HandoffCap` 靠它数"已经派了几次"，别处判"这条 ToolMessage 是不是专家产出"也用它。
+_WORKER_TOOL_NAMES = frozenset(_TOOL_TO_WORKER)
+
 TEAM_RECURSION_LIMIT = 150
 
 
@@ -886,16 +892,20 @@ def _read_transcript(messages: list) -> list[dict]:
     return out
 
 
-def _worker_tool(worker: str, description: str):
-    """把一个专家包成工具：**调它 = 把任务交给该专家，返回值就是专家的答复**。"""
-    tool_name = f"transfer_to_{worker}"
-    agent = _TEAM_WORKERS[worker]
+_PART_FAILED = "（这一部分没能查到结果）"
 
-    @tool(tool_name, description=description)
-    async def _call(task: str, state: Annotated[dict, InjectedState]) -> str:
-        """把任务交给该专家；task 要自包含（"它/那个"要还原成具体天体或话题）。"""
+
+async def _run_expert(worker: str, task: str, state: dict) -> str:
+    """跑**一位**专家，返回它的正文。单发与批量并发共用这一条路。"""
+    agent = _TEAM_WORKERS.get(worker)
+    if agent is None:
+        logger.warning("[team] 没有名为 %s 的专家", worker)
+        return _PART_FAILED
+    try:
         out = await agent.ainvoke({
             "messages": [],
+            # `request` 保留原句（历史/上下文用），专家**实际作答**的是 `task`
+            # —— 见 `_task_text`，它优先取 task。
             "request": state.get("request", ""),
             "task": task,
             "user_id": state.get("user_id", ""),
@@ -906,7 +916,26 @@ def _worker_tool(worker: str, description: str):
             "summary": state.get("summary", ""),
             "conversation": list(state.get("conversation") or []),
         })
-        return (out["messages"][-1].content or "").strip()
+    except Exception as exc:
+        # 一位专家挂掉不该炸掉整轮。给总指挥一句**中性**的失败说明：
+        # 它会看到"这部分没答成"并决定补派还是收尾，而内部异常（可能含账单/地址）
+        # 绝不进到用户可见的正文里。
+        logger.warning("[team] %s 失败：%s", worker, exc)
+        return _PART_FAILED
+    return (out["messages"][-1].content or "").strip()
+
+
+def _worker_tool(worker: str, description: str):
+    """把一个专家包成工具：**调它 = 把任务交给该专家，返回值就是专家的答复**。
+
+    返回值就是那条 `ToolMessage` —— 总指挥下一轮**看得到**它，并据此决定下一步。
+    """
+    tool_name = f"transfer_to_{worker}"
+
+    @tool(tool_name, description=description)
+    async def _call(task: str, state: Annotated[dict, InjectedState]) -> str:
+        """把任务交给该专家；task 要自包含（"它/那个"要还原成具体天体或话题）。"""
+        return await _run_expert(worker, task, state)
 
     return _call
 
@@ -915,29 +944,27 @@ _PARTS_RE = re.compile(r"共\s*(\d+)\s*个部分")
 
 
 @tool
-def declare_parts(parts: list[dict],
+def declare_parts(part_count: int,
                   tool_call_id: Annotated[str, InjectedToolCallId]) -> Command | str:
-    """用户这一个请求里包含**多个互不相同**的部分时调用，把计划一次说清。"""
-    plan: list[dict] = []
-    for part in parts or []:
-        if not isinstance(part, dict):
-            continue
-        worker = str(part.get("worker") or "").strip()
-        task = str(part.get("task") or "").strip()
-        if worker in _TEAM_WORKERS and task:
-            plan.append({"worker": worker, "task": task})
-    plan = plan[:MAX_SUBTASKS]
-    if len(plan) < 2:
-        return (f"未采纳（需要至少 2 个部分，且 worker 只能取 "
-                f"{'、'.join(_TEAM_WORKERS)} 之一）。请改用交接工具逐个处理。")
+    """这一句请求包含**多个互不相同**的部分时，先调**一次**本工具报出总数。
 
-    names = "、".join(p["worker"] for p in plan)
+    只报数，**不排计划**：报完之后用交接工具一个一个派专家，每拿到一份产出再决定下一位。
+    单部分请求不要调本工具。
+    """
+    try:
+        n = int(part_count)
+    except (TypeError, ValueError):
+        n = 0
+    n = max(0, min(n, MAX_SUBTASKS))
+    if n < 2:
+        return "未采纳（只有 1 个部分时不必声明）。直接用交接工具交给一位专家即可。"
+
     receipt = ToolMessage(
-        content=f"已声明共 {len(plan)} 个部分（{names}），将同时开始。",
+        content=f"已声明共 {n} 个部分。请逐个交接，全部答完之后回一句「已完成」。",
         name="declare_parts",
         tool_call_id=tool_call_id,
     )
-    return Command(update={"plan": plan, "messages": [receipt]}) 
+    return Command(update={"messages": [receipt]})
 
 
 def declared_parts(messages: list) -> int:
@@ -951,8 +978,12 @@ def declared_parts(messages: list) -> int:
     return 1
 
 
-class _PlanStop(AgentMiddleware):
-    """`declare_parts` 声明了有效计划之后，在总指挥再开口之前结束循环。"""
+class _HandoffCap(AgentMiddleware):
+    """交接次数到顶就收尾：总指挥在"还差一点"里反复派活时，这一层兜住。
+
+    以前是 `_PlanStop`（计划写完就跳 end）。现在没有计划了，循环靠模型自己收口，
+    所以必须有一个**确定性的上限** —— 别指望提示词。
+    """
 
     @hook_config(can_jump_to=["end"])
     def before_model(self, state, runtime):
@@ -963,8 +994,21 @@ class _PlanStop(AgentMiddleware):
         return self._decision(state)
 
     @staticmethod
+    def _handoff_count(state) -> int:
+        """已经派出去几位专家（同一轮发多个也算多次）。"""
+        return sum(
+            1 for m in (state.get("messages") or [])
+            if getattr(m, "type", "") == "tool"
+            and getattr(m, "name", "") in _WORKER_TOOL_NAMES
+        )
+
+    @staticmethod
     def _decision(state):
-        return {"jump_to": "end"} if state.get("plan") else None
+        done = _HandoffCap._handoff_count(state)
+        if done >= MAX_SUBTASKS:
+            logger.info("[team] 已派 %d 位专家，到上限 → 收尾", done)
+            return {"jump_to": "end"}
+        return None
 
 
 _TEAM_EXPERTS = {
@@ -1037,29 +1081,31 @@ _SUPERVISOR_PROMPT = (
     "看这一句里包含**几个互不相同的意图**：\n"
     "  - 只有一个意图 → 什么都不要声明，直接用交接工具交给一位专家"
     "（**绝大多数请求都是这种**）\n"
-    f"  - 确有多个互不相同的意图 → **调用一次 `declare_parts`，把计划一次填全**"
-    f"（最多 {MAX_SUBTASKS} 个），然后**到此为止**：系统会把它们**同时**跑起来\n"
-    "  - 不要为了凑数硬拆：两件事属于同一类（比如两个都是查资料）就算一个部分\n"
-    "  - 声明之后**不要再调交接工具** —— 交给谁已经写在计划里了\n\n"
-    "## 多部分的计划怎么写（`declare_parts`）\n"
-    "`parts` 按用户提问的顺序排列，每条形如 "
-    '`{"worker": "researcher", "task": "..."}`：\n'
-    f"  - `worker` 取交接工具名去掉 `transfer_to_` 的那一段，只能是："
-    f"{'、'.join(_TEAM_WORKERS)}\n"
-    "  - `task` 写成一句**自包含**的话，把'它 / 那个 / 上面说的'还原成具体的天体或话题\n"
-    "  - **各部分会同时开跑、互相看不到对方的产出**，所以 task 里不要出现"
-    "'基于上面的结果''接着刚才那个'这类依赖前文的话，否则那位专家答不出来\n\n"
-    "## 交接怎么做（只处理**单部分**请求）\n"
+    f"  - 确有多个互不相同的意图 → **先调一次 `declare_parts` 报出总数**"
+    f"（最多 {MAX_SUBTASKS} 个），然后**一个一个**交接\n"
+    "  - 不要为了凑数硬拆：两件事属于同一类（比如两个都是查资料）就算一个部分\n\n"
+    "## 多部分怎么交接\n"
+    "先判断这几部分**有没有依赖**：\n"
+    "  - **互不相干** → 在**同一轮里一次性调出所有交接工具**（一轮发两个/三个 "
+    "`transfer_to_X`），运行时它们**同时开跑**。不要一个一个派，那样白白串行\n"
+    "  - **后一部分要用前一部分的产出** → **逐个**交接：拿到上一份正文后，"
+    "把里面的**具体数值/结论**写进下一个 `task`"
+    "（写「最长轴约 1.4 万公里」，**不要**写「基于上面的结果」—— 专家看不到你的对话）\n"
+    "  - **混着来**：先把互不相干的那几个在同一轮发出去，再逐个交接有依赖的\n"
+    "  - 派完一定回头核对：**漏一个部分**用户就少拿到一块\n\n"
+    "## 交接怎么做\n"
     "用 `transfer_to_<专家>` 工具，**任务写在工具的 `task` 参数里**"
     "（不要写在消息正文里 —— 专家看不到你的正文，它只收得到 `task`）：\n"
     "  - `task` 写成一句**自包含**的话，把'它 / 那个 / 上面说的'还原成具体的天体或话题，"
     "让只看得到这一句的专家也能答对\n"
-    "  - 一次只交接一个专家；上一个专家返回后，再决定下一个交给谁\n"
-    "  - 多部分请求**一个都不要漏**，按用户提问的顺序依次交接\n\n"
+    "  - **单部分请求：`task` 就用用户的原话**（只在还原指代时补上具体天体），"
+    "不要换问法、不要加限定词 —— 专家只看得到 `task`，改写法会改变它取数的行为\n"
+    "  - 一个部分只交给一位专家；它返回后你再决定下一位交给谁\n\n"
     "## 专家返回之后\n"
-    "拿到产出后，**不要再重复专家的内容**（最终答案由系统组装，你写了也是白写）：\n"
-    "只回一句极简的收尾，例如「已完成」。**绝对不要**把专家的报告重抄一遍或改写一遍。\n"
-    "（多部分那条路不经过这里 —— 调完 `declare_parts` 就结束了。）"
+    "拿到产出后**不要复述**（最终答案由系统组装，你写了也是白写）：\n"
+    "  - **还有部分没答** → 继续调交接工具，**不要**回「已完成」\n"
+    "  - **全部答完**（或单部分请求拿到了产出）→ 只回一句「已完成」，"
+    "**绝对不要**把专家的报告重抄或改写一遍"
 )
 
 
@@ -1137,7 +1183,7 @@ def _build_team_graph():
         tools=[declare_parts] + [_worker_tool(n, _TEAM_EXPERTS[n]) for n in _TEAM_WORKERS],
         system_prompt=_SUPERVISOR_PROMPT,
         state_schema=TeamState,
-        middleware=[_SupervisorContext(), JevFastPath(), _PlanStop(),
+        middleware=[_SupervisorContext(), JevFastPath(), _HandoffCap(),
                     make_model_log("supervisor")],
         name="supervisor",
     )
@@ -1168,9 +1214,6 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
         {**config, "recursion_limit": TEAM_RECURSION_LIMIT},
     )
     messages = result.get("messages", [])
-    plan = result.get("plan") or []
-    if len(plan) > 1:
-        return await _run_plan(state, plan, config)
     records = _read_transcript(messages)
     workers = [r["worker"] for r in records]
     logger.info("[team] 交接 %d 次：%s", len(records),
@@ -1184,59 +1227,6 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
         "answer": _supervisor_final(messages),
     }
 
-
-
-_PART_FAILED = "（这一部分没能查到结果）"
-
-
-async def _run_worker(state: AgentState, part: dict, config: RunnableConfig) -> str:
-    """并发跑计划里的**一个**专家，返回它的正文。"""
-    worker = _TEAM_WORKERS[part["worker"]]
-    task = part["task"]
-    result = await worker.ainvoke(
-        {
-            "messages": [],
-            "request": task,
-            "task": task,
-            "user_id": state.user_id,
-            "request_id": state.request_id,
-            "thread_id": state.thread_id,
-            "memory_text": state.memory_text,
-            "memory_high": False,
-            "summary": state.summary,
-            "conversation": list(state.conversation),
-        },
-        config,
-    )
-    for msg in reversed(result.get("messages") or []):
-        if getattr(msg, "type", "") == "ai" and msg.content:
-            return msg.content
-    return ""
-
-
-async def _run_plan(state: AgentState, plan: list[dict], config: RunnableConfig) -> dict:
-    """多部分：把计划里的专家**同时**跑起来，收齐后按**计划顺序**交给 compose。"""
-    results = await asyncio.gather(
-        *[_run_worker(state, part, config) for part in plan],
-        return_exceptions=True,
-    )
-    answers: list[str] = []
-    for part, res in zip(plan, results):
-        if isinstance(res, BaseException):
-            logger.warning("[team] 并行分支 %s 失败：%s", part["worker"], res)
-            answers.append(_PART_FAILED)
-        else:
-            answers.append(res)
-    logger.info("[team] 并行跑 %d 位专家：%s", len(plan),
-                " + ".join(p["worker"] for p in plan))
-    return {
-        "next": _WORKER_ROUTE.get(plan[0]["worker"], "chat"),
-        "subtasks": [{"route": _WORKER_ROUTE.get(p["worker"], ""),
-                      "worker": p["worker"], "request": p["task"]} for p in plan],
-        "subtask_answers": answers,
-        "declared_parts": len(plan),
-        "answer": "",
-    }
 
 
 def _supervisor_final(messages: list) -> str:
@@ -1532,6 +1522,8 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     _subtask_n = 1
     _parts_announced = False
     _seen_parallel = False
+    _handoff_done = 0
+    _handoff_seen: set[str] = set()
 
     def _take_tool_span(key: str) -> int:
         """结掉这一批工具的耗时（取走即清空，不会重复计入）。"""
@@ -1602,6 +1594,14 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 if _subtask_n > 1 and not _parts_announced:
                     _parts_announced = True
                     yield {"status": f"这个请求包含 {_subtask_n} 个部分，正在依次处理…"}
+            _nid = getattr(msg, "tool_call_id", "") or ""
+            if (getattr(msg, "name", "") in _WORKER_TOOL_NAMES
+                    and _nid and _nid not in _handoff_seen):
+                _handoff_seen.add(_nid)
+                _handoff_done += 1
+                if _subtask_n > 1:
+                    yield {"status": f"第 {_handoff_done}/{_subtask_n} 部分已返回，"
+                                     "正在判断还差什么…"}
             if path and _is_parallel_branch(path):
                 if not _seen_parallel:
                     _seen_parallel = True

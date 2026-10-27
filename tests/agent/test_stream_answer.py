@@ -133,7 +133,7 @@ def test_one_tool_call_yields_exactly_one_status():
 # |---|---|---|
 # | 串行专家 | `('team:x', 'tools:<tool_call_id>')` | 专家是被总指挥**当工具**调起来的，路径里没有专家名，只能读 metadata 的 `lc_agent_name` |
 # | 总指挥自己 | `('team:x',)` | metadata `lc_agent_name == 'supervisor'` |
-# | 并行分支 | `('team:x', '1')` / `'2'` | `_run_plan` 直接 `asyncio.gather` 调，第二段是任务序号 |
+# | 并行分支 | `('team:x', '1')` / `'2'` | 同一轮里总指挥发了多个交接工具，运行时并行执行，第二段是分支序号 |
 # | 专家产出回流 | `('team:x',)` + `node == 'tools'` | 与流式正文**同一份内容**，不滤就重复一次 |
 
 def _declared(n=2):

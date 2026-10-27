@@ -201,6 +201,24 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
     pendingText = ''
   }
 
+  /**
+   * 自愈式收尾：把还没显示出来的正文按**打字机节奏**补完。
+   *
+   * 业界做法（ChefAI / BestHub）："流式只管体验，`done` 管正确性" ——
+   * 服务端哪怕一帧正文都没流出来，客户端也自己打出来，用户永远看不到
+   * "整段蹦出来"。这是**呈现层**的事，不依赖服务端的判定对不对。
+   */
+  async function typeOut(rest: string): Promise<void> {
+    if (!rest) return
+    // 40 拟左右打完（不管多长），观感是"在写"，又不会让人等
+    const step = Math.max(4, Math.ceil(rest.length / 40))
+    for (let i = 0; i < rest.length; i += step) {
+      if (abortC?.signal.aborted || state.stopped) break
+      s.messages[idx].content += rest.slice(i, i + step)
+      await new Promise(r => setTimeout(r, 16))
+    }
+  }
+
   abortC = new AbortController()
   try {
     const prefix = history ?? s.messages.slice(0, idx - 1)
@@ -219,7 +237,17 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
       if (f.done) {
         flushText()
         if (typeof f.answer !== 'string') throw new Error('服务器缺少最终回答')
-        s.messages[idx].content = f.answer
+        // **自愈式收尾**：`done.answer` 是权威版，但绝不整段瞬时替换 ——
+        // 服务端没流够就接着打字补完（用户看到的永远是打字机，不是"整段蹦"）。
+        const target = f.answer
+        const shown = s.messages[idx].content
+        if (target.startsWith(shown)) {
+          await typeOut(target.slice(shown.length))     // 常见：流了一半/全没流
+        } else if (shown.length < target.length * 0.6) {
+          s.messages[idx].content = ''                   // 流的是中间稿：从头打
+          await typeOut(target)
+        }
+        s.messages[idx].content = target                 // 兜底：最终一定一致
         state.hasContent = true
         completed = true
         continue

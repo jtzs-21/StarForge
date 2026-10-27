@@ -746,3 +746,23 @@ def test_a_single_intent_still_streams_live():
     ], request="今晚在北京几点能看到木星"))
 
     assert _text(events) == "研究员的正常报告", _text(events)
+
+
+# ── 健壮性不变量：任何 delta 都不许是"整段" ────────────────────────────────
+# 业界模式（BestHub / ChefAI）："流式只管体验，done 管正确性"。
+# 服务端的职责是**永不整段输出**；就算漏了，客户端的自愈式收尾也会打字机补完。
+# 这条钉住服务端那一半：所有 delta（含收尾补发、评审后缀）都必须是小块。
+
+def test_no_delta_is_ever_a_whole_block():
+    """任何一帧 delta 都不能超过 300 字 —— 整段 yield 会让前端一次性重排。
+
+    覆盖三条曾经出过问题的路径：收尾补发、评审后缀、专家正文。
+    """
+    events = asyncio.run(_collect([
+        _dispatch(1),
+        _expert("x" * 5000),          # 专家正文很长
+        _compose("合成的最终答案"),
+    ]))
+    sizes = [len(ev["delta"]) for ev in events if "delta" in ev]
+    assert sizes, "应当有 delta"
+    assert max(sizes) <= 300, f"出现整段帧: {sorted(sizes)[-3:]}"

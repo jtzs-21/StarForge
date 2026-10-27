@@ -1743,6 +1743,21 @@ async def build_multiagent(checkpointer=None):
     return _build_graph().compile(checkpointer=checkpointer)
 
 
+_DELTA_CHUNK = 120
+
+
+async def _chunked(text: str):
+    """把一段正文切成小块 delta，每块之间让出事件循环。
+
+    **所有 delta 出口都必须走这里**：不信任上游 chunk 大小（节点可能一次性返回
+    整段），也不许自己拼大块 —— 整段帧会让前端一次性重排 markdown，观感就是
+    "整段蹦出来"。让出事件循环是为了让 SSE 真的分帧，不粘成一包。
+    """
+    for i in range(0, len(text), _DELTA_CHUNK):
+        yield {"delta": text[i:i + _DELTA_CHUNK]}
+        await asyncio.sleep(0)
+
+
 def _is_process_text(text: str) -> bool:
     """判断是否为研究员工具循环中的过程性文字（非最终报告）。"""
     stripped = text.strip()
@@ -1957,14 +1972,16 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 if _suppress:
                     continue
                 _mark_ttft()
-                yield {"delta": c}
+                async for _fr in _chunked(c):
+                    yield _fr
             else:
                 if node not in ("compose", "refuse"):
                     continue
                 c = getattr(msg, "content", "") or ""
                 if c:
                     _mark_ttft()
-                    yield {"delta": c}
+                    async for _fr in _chunked(c):
+                        yield _fr
         except Exception:
             continue
     for _k in list(_t_tool_span):
@@ -1992,7 +2009,8 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
 
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:
-        yield {"delta": _tail}
+        async for _fr in _chunked(_tail):
+            yield _fr
 
     # 显式完成帧：前端据此判定「回答完整」。缺这一帧时连接正常关闭也会被当成
     # 「连接提前结束」，明明答完了却弹重试。answer 带的是**最终版本**（含评审后缀），

@@ -28,6 +28,9 @@ os.environ["JEV_TIMEOUT"] = ""
 # 快路径开关钉在 on：否则 .env 里日后写的 off/shadow 会静默改变全链路测试
 # 走的路径（要测 shadow/off 的用例在自己文件里 monkeypatch 覆盖）。
 os.environ["JEV_FASTPATH_MODE"] = "on"
+# 分诊缓存默认关掉：同一个问题在多个用例里被反复 classifiy，开着会让"这次发了
+# 几次请求"这类断言互相污染。要测缓存本身的用例自己设 TTL（见 test_jev_router）。
+os.environ["JEV_CACHE_TTL"] = "0"
 
 # 记忆重排（百炼 qwen3-vl-rerank）在生产里是**常开**的，但测试不该真调外部接口 ——
 # 慢、依赖外网、烧配额。这里把重排客户端打断，走"失败→退回 RRF 序"的分支，

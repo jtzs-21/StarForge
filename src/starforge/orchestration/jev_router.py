@@ -5,6 +5,7 @@ import logging
 import os
 import socket
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 import httpx
@@ -20,6 +21,8 @@ MODEL_ENV = "JEV_MODEL"
 TIMEOUT_ENV = "JEV_TIMEOUT"
 KEY_ENV = "JEV_API_KEY"
 MODE_ENV = "JEV_FASTPATH_MODE"
+CACHE_TTL_ENV = "JEV_CACHE_TTL"
+BUDGET_ENV = "JEV_BUDGET"
 
 _invalid_mode_warned = False
 
@@ -69,6 +72,88 @@ def endpoint() -> tuple[str, str, float]:
 def api_key() -> str:
     """分诊密钥。"""
     return os.environ.get(KEY_ENV, "").strip()
+
+
+_DEFAULT_BUDGET = 2.5
+
+
+def budget() -> float:
+    """分诊最多等多久（秒），不超过配置的 `JEV_TIMEOUT`。
+
+    JEV 跑在**首字之前**：安全门那个并行窗口要等三路都回来才放行总指挥。
+    所以 `JEV_TIMEOUT=8` 的实际含义是"最坏情况下首字要多等 8 秒"，
+    而 2 秒以后才到的分诊结论已经没有价值了 —— 它省下的是总指挥的一次 LLM 调用
+    （约 0.7s），却让用户先多等 2 秒。宁可放弃快路径，走正常路由。
+
+    默认 2.5s 覆盖实测的 0.9~2.3s；要恢复"等到底"就设 `JEV_BUDGET=8`。
+    """
+    raw = (os.environ.get(BUDGET_ENV) or "").strip()
+    cap = _DEFAULT_BUDGET
+    if raw:
+        try:
+            cap = max(0.1, float(raw))
+        except ValueError:
+            logger.warning("[%s] 非法值 %r → 用默认 %.1fs", BUDGET_ENV, raw, _DEFAULT_BUDGET)
+    _, _, timeout = endpoint()
+    return min(timeout, cap)
+
+
+# ── 结果缓存：分诊是**纯函数**，同一句话问第二遍不该再花一次 1 秒 ──────────────
+#
+# 端点（openrouter `/api/alpha/decisions`）实测**不认** `X-OpenRouter-Cache` 头：
+# 连打三次同样请求，1.03 / 1.16 / 1.07 秒，没有 80~300ms 的缓存命中特征。
+# 而 OpenRouter 那些路由参数（`:nitro` / `preferred_max_latency`）对它也没用 ——
+# `typesafe/jev-1.14` 在那边只有 **1 个** provider（TypeSafe），无可挑选。
+# 所以一份在**我们自己进程里**的缓存才是真正省时间的那一环：
+# 重试、评测套件反复跑同一批题、用户重复问同一句话，都直接 0ms。
+#
+# 缓存键带上模型与判据（判据改了，路由结论就可能变），失败（None）不缓存。
+_DEFAULT_CACHE_TTL = 3600.0
+_CACHE_MAX = 512
+
+
+def cache_ttl() -> float:
+    """缓存寿命（秒）；0 关闭。非法值按 0 处理 —— 宁可多算一次也别缓存错。"""
+    raw = (os.environ.get(CACHE_TTL_ENV) or "").strip()
+    if not raw:
+        return _DEFAULT_CACHE_TTL
+    try:
+        ttl = float(raw)
+    except ValueError:
+        logger.warning("[%s] 非法值 %r → 关闭分诊缓存", CACHE_TTL_ENV, raw)
+        return 0.0
+    return max(0.0, ttl)
+
+
+_cache: OrderedDict[tuple, tuple[float, "JevHint"]] = OrderedDict()
+
+
+def reset_cache() -> None:
+    """清空缓存（测试与手工排查用）。"""
+    _cache.clear()
+
+
+def _cache_key(model: str, request: str, criteria: dict[str, str]) -> tuple:
+    return (model, (request or "").strip(), tuple(sorted(criteria.items())))
+
+
+def _cache_get(key: tuple) -> "JevHint | None":
+    item = _cache.get(key)
+    if item is None:
+        return None
+    expires, hint = item
+    if expires <= time.monotonic():
+        _cache.pop(key, None)
+        return None
+    _cache.move_to_end(key)
+    return hint
+
+
+def _cache_put(key: tuple, hint: "JevHint", ttl: float) -> None:
+    _cache[key] = (time.monotonic() + ttl, hint)
+    _cache.move_to_end(key)
+    while len(_cache) > _CACHE_MAX:
+        _cache.popitem(last=False)
 
 
 # ── 连接复用与预热 ────────────────────────────────────────────────────────
@@ -172,6 +257,13 @@ async def classify(
         return None
     model = model or default_model
     timeout = default_timeout if timeout is None else timeout
+    ttl = cache_ttl()
+    ckey = _cache_key(model, request, criteria)
+    if ttl > 0:
+        hit = _cache_get(ckey)
+        if hit is not None:
+            logger.debug("[jev] 命中缓存（%s → %s）", (request or "")[:20], hit.choice)
+            return hit
     payload = {
         "state": request,
         "model": model,
@@ -218,4 +310,6 @@ async def classify(
                           sorted(hint.probabilities.items(), key=lambda kv: -kv[1])))
     if not hint.choice:
         return None
+    if ttl > 0:
+        _cache_put(ckey, hint, ttl)
     return hint

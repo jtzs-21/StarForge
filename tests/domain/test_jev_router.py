@@ -1,6 +1,7 @@
 """JEV 分诊的端点配置与失败降级（离线：桩掉 HTTP，不联网）。"""
 
 import asyncio
+import time
 
 import pytest
 
@@ -177,3 +178,133 @@ def test_key_reaches_authorization_header(monkeypatch):
     _client(monkeypatch, resp=_Resp(_OK), seen=seen)
     assert asyncio.run(jev_router.classify("今晚看木星", _CRITERIA)) is not None
     assert seen["headers"]["Authorization"] == "Bearer sk-test-123"
+
+
+# ── 结果缓存：同一句话的第二遍不该再花一次 1 秒 ────────────────────────────
+# 端点实测不认 `X-OpenRouter-Cache`（三次同样请求 1.03/1.16/1.07s，没有命中特征），
+# 而路由参数（`:nitro` / `preferred_max_latency`）对 `typesafe/jev-1.14` 也无意义 ——
+# 它在 OpenRouter 上只有 1 个 provider。缓存只能放在我们自己进程里。
+
+class _CountingClient:
+    """只数调用次数，不关心请求内容。"""
+
+    def __init__(self, posts: list, payload, fail: bool = False):
+        self._posts = posts
+        self._payload = payload
+        self._fail = fail
+
+    async def post(self, url, headers=None, json=None, timeout=None):
+        self._posts.append(json)
+        if self._fail:
+            raise RuntimeError("upstream down")
+        return _Resp(self._payload)
+
+
+def _counting(monkeypatch, posts, payload=_OK, fail=False):
+    monkeypatch.setattr(
+        jev_router.httpx, "AsyncClient",
+        lambda *a, **kw: _CountingClient(posts, payload, fail))
+
+
+def test_repeat_question_hits_the_cache(monkeypatch):
+    """同一问题 + 同一判据 → 只发一次请求。"""
+    monkeypatch.setenv("JEV_CACHE_TTL", "3600")
+    jev_router.reset_cache()
+    posts: list = []
+    _counting(monkeypatch, posts)
+
+    first = asyncio.run(jev_router.classify("今晚看木星", _CRITERIA))
+    second = asyncio.run(jev_router.classify("今晚看木星", _CRITERIA))
+
+    assert len(posts) == 1, f"第二次没命中缓存，发了 {len(posts)} 次"
+    assert first == second and first.choice == "observe"
+
+
+def test_cache_off_means_one_request_every_time(monkeypatch):
+    """`JEV_CACHE_TTL=0` 时必须回到"每次都问"（评测要真实时延和真实判定）。"""
+    monkeypatch.setenv("JEV_CACHE_TTL", "0")
+    jev_router.reset_cache()
+    posts: list = []
+    _counting(monkeypatch, posts)
+
+    for _ in range(2):
+        assert asyncio.run(jev_router.classify("今晚看木星", _CRITERIA)) is not None
+    assert len(posts) == 2, f"关掉缓存后仍然只发了 {len(posts)} 次"
+
+
+def test_cache_key_includes_the_criteria(monkeypatch):
+    """判据改了，路由结论可能就变 —— 这种命中会让新判据失效，必须分开算。"""
+    monkeypatch.setenv("JEV_CACHE_TTL", "3600")
+    jev_router.reset_cache()
+    posts: list = []
+    _counting(monkeypatch, posts)
+
+    asyncio.run(jev_router.classify("今晚看木星", _CRITERIA))
+    asyncio.run(jev_router.classify("今晚看木星", {**_CRITERIA, "chat": "闲聊"}))
+    assert len(posts) == 2, f"判据变了还命中缓存（只发了 {len(posts)} 次）"
+
+
+def test_failures_are_not_cached(monkeypatch):
+    """上游挂了不能把"没结论"记住 —— 否则一次抖动会毒化这个问题的后续请求。"""
+    monkeypatch.setenv("JEV_CACHE_TTL", "3600")
+    jev_router.reset_cache()
+    posts: list = []
+    _counting(monkeypatch, posts, fail=True)
+    assert asyncio.run(jev_router.classify("今晚看木星", _CRITERIA)) is None
+
+    _counting(monkeypatch, posts)          # 换成会成功的上游
+    hint = asyncio.run(jev_router.classify("今晚看木星", _CRITERIA))
+    assert hint is not None and hint.choice == "observe"
+
+
+def test_expired_entry_is_refetched(monkeypatch):
+    monkeypatch.setenv("JEV_CACHE_TTL", "0.01")
+    jev_router.reset_cache()
+    posts: list = []
+    _counting(monkeypatch, posts)
+
+    asyncio.run(jev_router.classify("今晚看木星", _CRITERIA))
+    time.sleep(0.02)
+    asyncio.run(jev_router.classify("今晚看木星", _CRITERIA))
+    assert len(posts) == 2, "过期条目没被重新取"
+
+
+def test_cache_is_bounded(monkeypatch):
+    """缓存有上限，别让长跑进程把用户问过的每句话都留在内存里。"""
+    monkeypatch.setenv("JEV_CACHE_TTL", "3600")
+    jev_router.reset_cache()
+    _counting(monkeypatch, [])
+
+    for i in range(jev_router._CACHE_MAX + 20):
+        asyncio.run(jev_router.classify(f"问题{i}", _CRITERIA))
+    assert len(jev_router._cache) <= jev_router._CACHE_MAX
+
+
+# ── 等待预算：分诊慢就别拖着首字一起慢 ────────────────────────────────────
+# JEV 跑在首字之前，那个并行窗口要等三路都回来。`JEV_TIMEOUT=8` 的真实含义是
+# "最坏情况下首字多等 8 秒"，而 2 秒后才到的分诊结论已经没有价值（它只省一次
+# 约 0.7s 的总指挥调用）。
+
+def test_budget_caps_the_configured_timeout(monkeypatch):
+    monkeypatch.setenv("JEV_TIMEOUT", "8")
+    monkeypatch.delenv("JEV_BUDGET", raising=False)
+    assert jev_router.budget() == 2.5, "默认预算没生效，等于允许 JEV 拖 8 秒"
+
+
+def test_budget_never_exceeds_the_transport_timeout(monkeypatch):
+    monkeypatch.setenv("JEV_TIMEOUT", "1")
+    monkeypatch.setenv("JEV_BUDGET", "5")
+    assert jev_router.budget() == 1.0
+
+
+def test_budget_can_be_raised_back(monkeypatch):
+    """要恢复"等到底"，设 JEV_BUDGET 即可（不写死）。"""
+    monkeypatch.setenv("JEV_TIMEOUT", "8")
+    monkeypatch.setenv("JEV_BUDGET", "8")
+    assert jev_router.budget() == 8.0
+
+
+def test_budget_survives_a_garbage_value(monkeypatch):
+    monkeypatch.setenv("JEV_TIMEOUT", "4")
+    monkeypatch.setenv("JEV_BUDGET", "香蕉")
+    assert jev_router.budget() == 2.5

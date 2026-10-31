@@ -107,6 +107,12 @@ async def lifespan(app: FastAPI):
             close_client()
         except Exception:
             logger.warning("NASA 客户端关闭失败", exc_info=True)
+        # LLM 的连接池也是进程级共用的，退出时一并关掉。
+        try:
+            from starforge.orchestration.agents import aclose_llm_clients
+            await aclose_llm_clients()
+        except Exception:
+            logger.warning("LLM 客户端关闭失败", exc_info=True)
 
 
 app = FastAPI(title="StarForge API", lifespan=lifespan)

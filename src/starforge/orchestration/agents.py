@@ -1,5 +1,7 @@
 """专家 Agent 定义：create_agent 创建 + agent 构建函数。"""
 
+import asyncio
+
 import httpx
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
@@ -19,23 +21,93 @@ from starforge.tools.nasa_tools import nasa_apod, nasa_neo
 from starforge.tools.observe_tools import observe_sky, suggest_tonight
 from starforge.tools.web_tools import fetch_web_page, search_web
 
+# ── 连接复用：LLM 客户端是**进程级复用**的，不是每次调用新建 ────────────────
+#
+# 原来每次 `_build_llm()` 都新建 `httpx.Client`，而 `_build_llm()` 在**每次请求**的
+# 好几个节点上都要调一遍（安全门、评审、记忆决策、收尾），于是每个节点都重来一次
+# TCP 建连 + TLS 握手（社区实测 100~200ms/次，冷 DNS 更贵）。
+#
+# 还有一处更隐蔽：`langchain_openai` 只把 `http_client` 交给**同步**栈，异步栈会用
+# `http_async_client`，没给就自己新建一个（默认 `trust_env=True`）—— 也就是说
+# 异步路径既没有复用，也没吃到 `trust_env=False`。这里两个都给，并且都进程内共用。
+#
+# 缓存按**事件循环**分桶：httpx.AsyncClient 绑循环，跨循环用会炸（测试里每条
+# `asyncio.run` 就是一个新循环）。每个 `thinking` 只留最近的循环一份，不会随测试增长。
+
+_HTTP_LIMITS = httpx.Limits(max_connections=64, max_keepalive_connections=16,
+                            keepalive_expiry=60.0)
+
+
+def _llm_timeout() -> httpx.Timeout:
+    return httpx.Timeout(
+        connect=settings.llm_timeout_connect,
+        read=settings.llm_timeout_read,
+        write=settings.llm_timeout_read,
+        pool=settings.llm_timeout_connect,
+    )
+
+
+def _running_loop():
+    """当前事件循环；没有（import 期/后台线程）返回 None。"""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+_sync_http: httpx.Client | None = None
+_async_http: tuple[object, httpx.AsyncClient] | None = None
+_llm_cache: dict[bool, tuple[object, ChatDeepSeek]] = {}
+
+
+def _shared_sync_http() -> httpx.Client:
+    global _sync_http
+    if _sync_http is None:
+        _sync_http = httpx.Client(trust_env=False, limits=_HTTP_LIMITS, timeout=_llm_timeout())
+    return _sync_http
+
+
+def _shared_async_http(loop) -> httpx.AsyncClient | None:
+    """当前循环的共享异步客户端；没有循环就不给（让它走 SDK 默认）。"""
+    global _async_http
+    if loop is None:
+        return None
+    if _async_http is None or _async_http[0] is not loop:
+        _async_http = (loop, httpx.AsyncClient(trust_env=False, limits=_HTTP_LIMITS,
+                                               timeout=_llm_timeout()))
+    return _async_http[1]
+
+
+async def aclose_llm_clients() -> None:
+    """关停时释放连接池（不关的话进程退出时 socket 会被硬掐）。"""
+    global _async_http
+    if _async_http is not None:
+        client = _async_http[1]
+        _async_http = None
+        await client.aclose()
+
 
 def _build_llm(thinking: bool = True) -> ChatDeepSeek:
-    """构建 LLM。`thinking=False` 关掉思考模式。"""
+    """构建 LLM（**按循环缓存**，同一个循环里复用同一个实例与连接池）。
+
+    `thinking=False` 关掉思考模式。
+    """
+    loop = _running_loop()
+    hit = _llm_cache.get(thinking)
+    if hit is not None and hit[0] is loop:
+        return hit[1]
     extra = {} if thinking else {"extra_body": {"thinking": {"type": "disabled"}}}
-    return ChatDeepSeek(
+    model = ChatDeepSeek(
         model=settings.deepseek_model,
         api_key=settings.deepseek_api_key,
         temperature=0.3,
-        timeout=httpx.Timeout(
-            connect=settings.llm_timeout_connect,
-            read=settings.llm_timeout_read,
-            write=settings.llm_timeout_read,
-            pool=settings.llm_timeout_connect,
-        ),
-        http_client=httpx.Client(trust_env=False),
+        timeout=_llm_timeout(),
+        http_client=_shared_sync_http(),
+        http_async_client=_shared_async_http(loop),
         **extra,
     )
+    _llm_cache[thinking] = (loop, model)
+    return model
 
 
 SEARCH_LIMIT = 2

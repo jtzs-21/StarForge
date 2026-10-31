@@ -369,8 +369,14 @@ def test_an_empty_context_is_filled_from_the_memory_slice(monkeypatch):
     assert seen[0].get("memory_high") is True, "兜底之后要开记忆版（不联网）"
 
 
-def test_no_memory_mode_means_no_context_and_tools_stay(monkeypatch):
-    """`memory_high=False`（时效题/弱命中）时不能兜底、更不能摘掉联网工具。"""
+def test_no_memory_mode_still_passes_context_but_keeps_tools(monkeypatch):
+    """`memory_high=False`（时效题/弱命中）时：背景照给，但**不开记忆版**。
+
+    这两件事以前被绑在一起（不兜底 + 不开记忆版），结果是记忆没命中的题里，
+    总指挥一留空，专家就彻底没有背景 —— 记了白记。现在分开：
+      - `context` 是**背景**，任何题都该给（问了"最新消息"，上一轮结论也是资料）
+      - `memory_high` 只决定用哪套提示词；False = 必须先联网查证，工具原样保留
+    """
     seen: list = []
     monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _recording_worker("researcher", seen))
     mode = MA._MEMORY_MODE.set(False)
@@ -381,8 +387,8 @@ def test_no_memory_mode_means_no_context_and_tools_stay(monkeypatch):
         MA._MEMORY_SLICE.reset(sliced)
         MA._MEMORY_MODE.reset(mode)
 
-    assert not (seen[0].get("memory_text") or ""), seen[0].get("memory_text")
-    assert seen[0].get("memory_high") is False
+    assert (seen[0].get("memory_text") or "").startswith("- 甲条"), seen[0].get("memory_text")
+    assert seen[0].get("memory_high") is False, "弱命中不许开记忆版（会逼专家不联网）"
 
 
 # ── 语义缓存复用：别把上一个问题的标签带过来 ──────────────────────────────

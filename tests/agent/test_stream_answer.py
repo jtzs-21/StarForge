@@ -748,6 +748,81 @@ def test_a_single_intent_still_streams_live():
     assert _text(events) == "研究员的正常报告", _text(events)
 
 
+# ── 首段衬词：不能让"好的"提前把思考气泡关掉 ────────────────────────────────
+# 实测（真模型、假搜索、逐块打点）：工具循环里模型常先吐 2 个块（"好的""我先查一下"），
+# 前端一收到 delta 就置 hasContent → 思考气泡消失；可它接着又想了 4.7 秒才开写，
+# 用户看到的就是"说完 write it 之后干等一大段空白"。这些用例钉住"衬词不进正文"。
+
+def test_a_short_preamble_before_more_thinking_is_dropped():
+    """正文只说了两三个字就回去继续想 → 那半句是过程话，不能当"回答开始"。"""
+    events = asyncio.run(_collect([
+        _think("先看看资料够不够"),
+        _expert("好的"),
+        _think("", node="researcher"),                 # 思考又来了（空增量也算信号）
+        _expert("这就开始写"),
+        _think("核对完毕，开始写"),
+        _expert("# 木星大红斑\n\n> 太阳系最大的反气旋风暴"),
+    ]))
+    text = _text(events)
+    assert "好的" not in text, f"衬词进了正文: {text!r}"
+    assert "这就开始写" not in text, f"过程话进了正文: {text!r}"
+    assert text.endswith("# 木星大红斑\n\n> 太阳系最大的反气旋风暴"), text
+    # 思考帧照常放行 —— 前端靠它把"还在想"显示出来
+    assert sum(1 for e in events if e.get("thinking")) >= 2, events
+
+
+def test_a_preamble_before_a_tool_call_is_dropped():
+    """模型说完半句就去调工具（工具调用分片紧跟着）→ 那半句同样是过程话。"""
+    call_chunk = (("team:run-1", "tools:run-3"), "messages",
+                  (_Msg(content="", tool_call_chunks=[{"name": "search_web", "id": "t1", "args": ""}]),
+                   {"langgraph_node": "model", "lc_agent_name": "researcher"}))
+    events = asyncio.run(_collect([
+        _dispatch(1),
+        _expert("我先联网查一下"),
+        call_chunk,
+        (("team:run-1", "tools:run-3"), "messages",
+         (_Msg(content="搜索结果一大段", type="tool"), {"langgraph_node": "tools"})),
+        _expert("# 完整报告\n正文"),
+    ]))
+    text = _text(events)
+    assert "我先联网查一下" not in text, f"过程话进了正文: {text!r}"
+    assert text == "# 完整报告\n正文", text
+
+
+def test_a_longer_preamble_is_still_held_and_dropped():
+    """十几二十字的"我这就开始写"同样是铺垫 —— 门槛不能只挡两三个字。"""
+    events = asyncio.run(_collect([
+        _dispatch(1),
+        _expert("资料都拿到了，我这就开始撰写完整报告"),
+        _think("先定结构：摘要、背景、发现。"),
+        _expert("# 报告\n正文"),
+    ]))
+    text = _text(events)
+    assert "我这就开始撰写" not in text, f"铺垫进了正文: {text!r}"
+    assert text == "# 报告\n正文", text
+
+
+def test_a_real_opening_is_released_without_waiting_for_a_block_end():
+    """真正的开头（标题）要**立刻**放行 —— 攒的只是"太短且没换行"的那一下。"""
+    events = asyncio.run(_collect([
+        _dispatch(1),
+        _expert("# 周增十六"),
+        _expert("是哪颗星\n\n"),
+        _expert("正文"),
+    ]))
+    assert _text(events) == "# 周增十六是哪颗星\n\n正文", _text(events)
+
+
+def test_a_held_opening_is_released_before_the_composed_answer():
+    """攥着的开头必须在合成答案**之前**放行，否则用户读完后突然又冒出一句。"""
+    events = asyncio.run(_collect([
+        _dispatch(1),
+        _expert("短答"),
+        _compose("合成后的最终答案"),
+    ]))
+    assert _text(events) == "短答合成后的最终答案", _text(events)
+
+
 # ── 健壮性不变量：任何 delta 都不许是"整段" ────────────────────────────────
 # 业界模式（BestHub / ChefAI）："流式只管体验，done 管正确性"。
 # 服务端的职责是**永不整段输出**；就算漏了，客户端的自愈式收尾也会打字机补完。

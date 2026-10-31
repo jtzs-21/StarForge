@@ -106,6 +106,35 @@ def test_synthesize_emits_tool_call_shape():
     assert tc["type"] == "tool_call" and tc["id"]
 
 
+def test_synthesize_carries_memory_slice_as_context():
+    """快路径顶替的是**总指挥的首调**，context 只能由它自己补 —— 不补就永远是空。
+
+    这条路径不经过 LLM，提示词里"单部分也要填 context"对它完全不生效：
+    线上日志里"总指挥没给 context"绝大多数就是这条路径造成的。
+    """
+    token = MA._MEMORY_SLICE.set(
+        "- [记忆] 木星大红斑东西长约 24000 公里\n- [记忆] 风速约 430 公里/小时")
+    try:
+        msg = MA.JevFastPath._synthesize({"request_id": "r", "thread_id": "t"},
+                                         {"worker": "researcher", "task": "大红斑多大"})
+    finally:
+        MA._MEMORY_SLICE.reset(token)
+    args = msg.tool_calls[0]["args"]
+    assert args["task"] == "大红斑多大"
+    assert "24000" in args["context"], f"快路径没把记忆带上: {args}"
+
+
+def test_synthesize_omits_context_without_memory():
+    """没有可给的记忆就别塞空串 —— 空 context 与不填等价，但会多占 token。"""
+    token = MA._MEMORY_SLICE.set("")
+    try:
+        msg = MA.JevFastPath._synthesize({"request_id": "r", "thread_id": "t"},
+                                         {"worker": "observer", "task": "看土星"})
+    finally:
+        MA._MEMORY_SLICE.reset(token)
+    assert "context" not in msg.tool_calls[0]["args"]
+
+
 def test_shadow_mode_judges_but_does_not_short_circuit(monkeypatch):
     """shadow：判定照跑（数据收集），但 handler 照常调用（用户体验零变化）。"""
     monkeypatch.setenv("JEV_FASTPATH_MODE", "shadow")
@@ -294,3 +323,20 @@ def test_warmup_posts_a_real_request_not_just_a_head(monkeypatch):
     url, body = posted[0]
     assert url == "https://example.test/api", url
     assert body and "questions" in body, f"payload 要能触发推理: {body}"
+
+
+def test_jev_probe_passes_a_wait_budget(monkeypatch):
+    """分诊必须带预算 —— 不带就用 JEV_TIMEOUT（线上配的 8 秒），首字跟着一起等。"""
+    seen: dict = {}
+
+    async def fake_classify(request, criteria, **kw):
+        seen.update(kw)
+        return JR.JevHint(choice="research", confidence=0.9,
+                          is_compound=False, compound_p=0.1, model="jev-1.14")
+
+    monkeypatch.setenv("JEV_TIMEOUT", "8")
+    monkeypatch.delenv("JEV_BUDGET", raising=False)
+    monkeypatch.setattr(MA.jev_router, "classify", fake_classify)
+
+    asyncio.run(MA._jev_probe(MA.AgentState(request="木星大红斑")))
+    assert seen.get("timeout") == MA.jev_router.budget() == 2.5, seen

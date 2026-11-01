@@ -55,13 +55,19 @@ def _warm_embed() -> None:
     这段在**每个问题**的必经路径上（记忆检索要先向量化），不预热的话第一个问题
     白等两秒。顺带把 lru 填上一条，同句再问直接 0ms。失败静默。
     """
-    from starforge.core.cache import _embed
+    from starforge.core.cache import _embed, warn_if_eviction_unsafe
     from starforge.sources import retrieval
     try:
         _embed("预热")
     except Exception:
         logger.warning("[启动] embedding 预热失败（不影响请求）", exc_info=True)
     retrieval.warmup()
+    # Redis 淘汰策略自检：写缓存失败被一层层吞掉，表现只是"悄悄变慢"，
+    # 所以只能在启动时喊一次（同样放在线程里，不占启动路径）。
+    try:
+        warn_if_eviction_unsafe()
+    except Exception:
+        logger.warning("[启动] Redis 淘汰策略自检失败（不影响请求）", exc_info=True)
 
 
 async def close_jev() -> None:

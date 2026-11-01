@@ -114,6 +114,25 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
+# L3 语义缓存是"全量读回再逐条算余弦"，没有用户维度也没有索引 —— 条目一多，
+# 每个问题都要把上一小时的搜索缓存整个搬回内存。留一条一次性告警，
+# 让它在变慢之前就出现，而不是等到用户抱怨首字。
+_SEMANTIC_WARN_LIMIT = 200
+_SEMANTIC_WARNED = False
+
+
+def _warn_semantic_growth(count: int, nbytes: int) -> None:
+    global _SEMANTIC_WARNED
+    if _SEMANTIC_WARNED or count < _SEMANTIC_WARN_LIMIT:
+        return
+    _SEMANTIC_WARNED = True
+    logger.warning(
+        "[cache] L3 语义缓存已 %d 条（本轮读回 %.1fMB）。它没有索引也没有用户维度，"
+        "每问一次都要全量读回 + 逐条算余弦，而这段在首字之前 —— 条目再涨就要改索引了。",
+        count, nbytes / 1048576,
+    )
+
+
 def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, dict]:
     """语义缓存检索（带命中遥测）。返回 (结果或 None, 统计)。"""
     if not _SEMANTIC_CACHE:
@@ -124,11 +143,25 @@ def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, 
         return None, {"candidates": 0, "best": None, "threshold": threshold,
                       "hit": False, "embed_fail": False}
     entries = []
-    for key in r.scan_iter(f"{SEMANTIC_PREFIX}*", count=_SCAN_COUNT):
+    keys = list(r.scan_iter(f"{SEMANTIC_PREFIX}*", count=_SCAN_COUNT))
+    if not keys:
+        return None, {"candidates": 0, "best": None, "threshold": threshold,
+                      "hit": False, "embed_fail": False}
+    # 一次 MGET 取回全部：原来是在 scan 循环里逐条 `r.get(key)`，那是 N 次往返。
+    # 这段跑在**首字之前**（记忆加载与安全门并行），N 一大就直接变成首字延迟；
+    # 而一条 entry 带 1024 维向量 + 正文，单个就有几十 KB，读回成本是双份的。
+    try:
+        raws = r.mget(keys)
+    except Exception:
+        raws = []
+    for raw in raws or []:
+        if not raw:
+            continue
         try:
-            entries.append(json.loads(r.get(key)))
+            entries.append(json.loads(raw))
         except Exception:
             continue
+    _warn_semantic_growth(len(keys), sum(len(x or "") for x in (raws or [])))
     if not entries:
         return None, {"candidates": 0, "best": None, "threshold": threshold,
                       "hit": False, "embed_fail": False}
@@ -260,6 +293,37 @@ def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old
                      id_field="id", ttl=QA_TTL)
     except Exception:
         pass
+
+
+def warn_if_eviction_unsafe() -> None:
+    """启动自检：内存写满时 Redis 会不会**直接拒写**（`noeviction`）。只读，失败静默。
+
+    为什么值得查：我们所有写缓存的地方都把异常吞掉了（`except: pass`），
+    所以策略是 `noeviction` 时的表现不是报错，而是"缓存不再更新、悄悄变慢"。
+    本项目每个 key 都带 TTL（qa 7d / page 1h / semantic 1h / 向量索引随 `load(ttl=)`），
+    正确策略是 `volatile-lru`；`allkeys-*` 也能用，但会连没有 TTL 的 key 一起淘汰。
+    托管 Redis 常常禁掉 `CONFIG GET`，读不到就跳过，不当成错误。
+    """
+    r = _get_redis()
+    if r is None:
+        return
+    try:
+        policy = str((r.config_get("maxmemory-policy") or {}).get("maxmemory-policy") or "")
+        maxmem = int((r.config_get("maxmemory") or {}).get("maxmemory") or 0)
+    except Exception:
+        logger.debug("[cache] 读不到 maxmemory-policy（托管实例常见），跳过淘汰策略自检")
+        return
+    if maxmem <= 0:
+        return              # 没设上限就不会触发淘汰，这条告警只会是噪音
+    if policy != "noeviction":
+        logger.info("[cache] Redis 淘汰策略 %s（maxmemory %.0fMB）", policy, maxmem / 1048576)
+        return
+    logger.warning(
+        "[cache] Redis 是 noeviction 且设了 maxmemory（%.0fMB）：写满后**新增缓存会全部失败**，"
+        "而下游把异常吞了，表现出来只是越来越慢。建议：CONFIG SET maxmemory-policy volatile-lru"
+        "（本项目所有 key 都带 TTL）。",
+        maxmem / 1048576,
+    )
 
 
 def invalidate_qa_for_topic(topic: str) -> None:

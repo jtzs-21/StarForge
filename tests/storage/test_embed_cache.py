@@ -88,15 +88,19 @@ def test_cache_info_reports_hits(fake_client):
 # ── L3 命中遥测（第三轮评审 P2：把"键不匹配"从假设变成可测量） ─────────────
 
 def _fake_semantic_redis(monkeypatch, entries_by_key):
-    """桩出 semantic_get_stats 需要的 Redis 形状：scan_iter 出键、get 出 JSON。"""
+    """桩出 semantic_get_stats 需要的 Redis 形状：scan_iter 出键、mget 出 JSON。
+
+    读取走的是**一次 MGET**（不是逐条 get）—— 桩必须照真实接口给 mget，
+    否则测的就不是线上那条路。
+    """
     class FakeRedis:
         @staticmethod
         def scan_iter(_pattern, count=None):
             return iter(entries_by_key.keys())
 
         @staticmethod
-        def get(key):
-            return entries_by_key[key]
+        def mget(keys):
+            return [entries_by_key.get(k) for k in keys]
 
     monkeypatch.setattr(C, "_SEMANTIC_CACHE", True)
     monkeypatch.setattr(C, "_get_redis", lambda: FakeRedis())

@@ -35,7 +35,7 @@ def _get_redis():
         if _r is None:
             try:
                 client = redis.Redis.from_url(
-                    settings.redis_url, socket_timeout=1, decode_responses=True
+                    settings.cache_url(), socket_timeout=1, decode_responses=True
                 )
                 client.ping()
                 _r = client
@@ -300,8 +300,17 @@ def warn_if_eviction_unsafe() -> None:
 
     为什么值得查：我们所有写缓存的地方都把异常吞掉了（`except: pass`），
     所以策略是 `noeviction` 时的表现不是报错，而是"缓存不再更新、悄悄变慢"。
-    本项目每个 key 都带 TTL（qa 7d / page 1h / semantic 1h / 向量索引随 `load(ttl=)`），
-    正确策略是 `volatile-lru`；`allkeys-*` 也能用，但会连没有 TTL 的 key 一起淘汰。
+
+    **为什么不直接在代码里 `CONFIG SET volatile-lru`**：
+      1. `maxmemory-policy` 是**实例级**的，不是 per-db、也不是 per-key-prefix；
+      2. 默认部署里这个 Redis 还存着 LangGraph 的**会话检查点**，而检查点同样带 TTL
+         （`checkpoint_ttl_minutes`，默认 30 天）—— 也就是说它们**也在 volatile 集合里**；
+      3. `volatile-lru` 按"最近使用"淘汰，缓存每分钟都在写（很"新"），而三天没聊的
+         会话很"旧" —— 内存一紧，先被淘汰的会是用户的会话，留下的却是能重算的缓存。
+         方向正好是反的。
+    所以正确顺序是**先隔离再设**：把缓存指到独立实例（`CACHE_REDIS_URL`），
+    再在那个实例上设 `volatile-lru`。改服务器配置属于部署动作，不该由应用启动偷偷做。
+
     托管 Redis 常常禁掉 `CONFIG GET`，读不到就跳过，不当成错误。
     """
     r = _get_redis()
@@ -318,10 +327,19 @@ def warn_if_eviction_unsafe() -> None:
     if policy != "noeviction":
         logger.info("[cache] Redis 淘汰策略 %s（maxmemory %.0fMB）", policy, maxmem / 1048576)
         return
+    if settings.cache_redis_is_isolated():
+        logger.warning(
+            "[cache] 缓存实例是 noeviction 且设了 maxmemory（%.0fMB）：写满后新增缓存会"
+            "全部失败，而下游把异常吞了，表现只是越来越慢。缓存已在独立实例上，"
+            "直接设 CONFIG SET maxmemory-policy volatile-lru 即可（每个 key 都带 TTL）。",
+            maxmem / 1048576,
+        )
+        return
     logger.warning(
-        "[cache] Redis 是 noeviction 且设了 maxmemory（%.0fMB）：写满后**新增缓存会全部失败**，"
-        "而下游把异常吞了，表现出来只是越来越慢。建议：CONFIG SET maxmemory-policy volatile-lru"
-        "（本项目所有 key 都带 TTL）。",
+        "[cache] Redis 是 noeviction 且设了 maxmemory（%.0fMB）：写满后新增缓存会全部失败，"
+        "而下游把异常吞了，表现只是越来越慢。**先别直接设 volatile-lru** —— 这个实例还存着"
+        "会话检查点，它们也带 TTL，LRU 会先淘汰「几天没聊的会话」而不是每分钟都在写的缓存。"
+        "建议：用 CACHE_REDIS_URL 把缓存指到独立实例，再在那上面设 volatile-lru。",
         maxmem / 1048576,
     )
 

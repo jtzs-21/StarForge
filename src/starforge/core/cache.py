@@ -35,7 +35,7 @@ def _get_redis():
         if _r is None:
             try:
                 client = redis.Redis.from_url(
-                    settings.cache_url(), socket_timeout=1, decode_responses=True
+                    settings.redis_url, socket_timeout=1, decode_responses=True
                 )
                 client.ping()
                 _r = client
@@ -308,19 +308,10 @@ def warn_if_eviction_unsafe() -> None:
     if policy != "noeviction":
         logger.info("[cache] Redis 淘汰策略 %s（maxmemory %.0fMB）", policy, maxmem / 1048576)
         return
-    if settings.cache_redis_is_isolated():
-        logger.warning(
-            "[cache] 缓存实例是 noeviction 且设了 maxmemory（%.0fMB）：写满后新增缓存会"
-            "全部失败，而下游把异常吞了，表现只是越来越慢。缓存已在独立实例上，"
-            "直接设 CONFIG SET maxmemory-policy volatile-lru 即可（每个 key 都带 TTL）。",
-            maxmem / 1048576,
-        )
-        return
     logger.warning(
-        "[cache] Redis 是 noeviction 且设了 maxmemory（%.0fMB）：写满后新增缓存会全部失败，"
-        "而下游把异常吞了，表现只是越来越慢。**先别直接设 volatile-lru** —— 这个实例还存着"
-        "会话检查点，它们也带 TTL，LRU 会先淘汰「几天没聊的会话」而不是每分钟都在写的缓存。"
-        "建议：用 CACHE_REDIS_URL 把缓存指到独立实例，再在那上面设 volatile-lru。",
+        "[cache] Redis 是 noeviction 且设了 maxmemory（%.0fMB）：写满后**新增缓存会全部失败**，"
+        "而下游把异常吞了，表现出来只是越来越慢。建议：CONFIG SET maxmemory-policy volatile-lru"
+        "（本项目所有 key 都带 TTL）。",
         maxmem / 1048576,
     )
 

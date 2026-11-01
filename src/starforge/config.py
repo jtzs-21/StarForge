@@ -23,8 +23,6 @@ class Settings(BaseSettings):
     apihz_id: str = ""
     apihz_key: str = ""
     redis_url: str = "redis://localhost:6379"
-    # 缓存专用 Redis；留空 = 复用 redis_url（此时与会话检查点同实例，抢同一份内存）。
-    cache_redis_url: str = ""
     judge_api_key: str = ""
     judge_base_url: str = "https://api.xiaomimimo.com/v1"
     judge_model: str = "mimo-v2.6-flash"
@@ -45,14 +43,6 @@ class Settings(BaseSettings):
 
     checkpoint_ttl_minutes: int = 30 * 24 * 60
     checkpoint_keep_last: int = 2
-
-    def cache_url(self) -> str:
-        """缓存连哪个 Redis：配了 `CACHE_REDIS_URL` 就用它，否则复用主实例。"""
-        return (self.cache_redis_url or self.redis_url or "").strip()
-
-    def cache_redis_is_isolated(self) -> bool:
-        """缓存是否跑在独立实例上（决定淘汰策略能不能直接设 `volatile-lru`）。"""
-        return bool(self.cache_redis_url.strip())
 
     def validate_web(self) -> list[str]:
         """Web 启动前的配置自检：核心必填缺失直接报错；可选能力缺失返回 warning 文案。"""

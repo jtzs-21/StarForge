@@ -1,8 +1,9 @@
 """记忆检索：稠密 + BM25 稀疏双路召回，RRF 融合，去重与主题多样化。
 
 - **保留**：双路召回 + RRF 融合、跨路去重、同一主题限条数（diversify）
-- **可选**：重排（原项目用百炼 `qwen3-vl-rerank`）。本仓库没装 `dashscope`，
-  所以做成可插拔：没装就跳过，装了再打开 `MEMORY_RERANK=on`
+- **重排常开**：百炼 `qwen3-vl-rerank`，**用 httpx 直连、不依赖 `dashscope` SDK**；
+  阈值 0.7，一条都不达标时保底留最相关那条；接口失败就沿用 RRF 顺序（不影响可用性）。
+  鉴权复用 `EMBEDDING_API_KEY`。没有 `MEMORY_RERANK` 这类开关 —— 想关只能改代码。
 - **不用**：HyDE / step-back / 关键词改写 —— 它们都要多一次 LLM 调用，而这套检索
   跑在首字之前（记忆加载与安全门并行），加一次模型往返就是直接拖慢 TTFT。
   查询扩展由 `_split_queries` 的确定性多路拆分承担，零延迟。
@@ -220,51 +221,13 @@ def diversify(rows: list[dict], max_per_topic: int = MAX_PER_TOPIC) -> list[dict
     return selected
 
 
-# ── 重排（原项目用百炼 qwen3-vl-rerank）────────────────────────────────
-# 为什么必须有这一段：混合召回会带进纯词面命中的噪音（问"大红斑是什么"能召回
-# "大红斑与费米悖论共享同一种认知结构"）。源项目靠**重排 + 阈值**切掉它们，
-# 只搬召回不搬重排，结果会比原来的纯向量更差（实测过）。
-# 这里用 httpx 直连，不引入 dashscope 依赖；任何失败都退回 RRF 顺序，不影响可用性。
-
-RERANK_URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
-RERANK_MODEL = "qwen3-vl-rerank"
-
-# 共用一个带 keep-alive 的连接池：`httpx.post` 每次都新建连接，光 TLS 握手就要几百毫秒，
-# 而这段跑在首字之前。客户端本身线程安全，多路检索并发调用没问题。
-_rerank_client: httpx.Client | None = None
-_rerank_lock = threading.Lock()
-
-
-def _client() -> httpx.Client:
-    global _rerank_client
-    if _rerank_client is None:
-        with _rerank_lock:
-            if _rerank_client is None:
-                _rerank_client = httpx.Client(
-                    timeout=12,
-                    limits=httpx.Limits(max_keepalive_connections=8,
-                                         keepalive_expiry=60.0),
-                )
-    return _rerank_client
-
-
-def warmup() -> None:
-    """把重排接口的 DNS/TLS 挪到启动时（实测冷调 ~1.0s，热连接 ~0.3s）。失败静默。"""
-    from starforge.config import settings
-    try:
-        _client().post(
-            RERANK_URL,
-            headers={"Authorization": f"Bearer {settings.embedding_api_key}"},
-            json={"model": RERANK_MODEL,
-                  "input": {"query": "预热", "documents": ["预热"]},
-                  "parameters": {"return_documents": False}},
-        )
-    except Exception:
-        logger.warning("[retrieval] 重排预热失败（不影响请求）")
 # ── 重排（照搬源项目 `embkb/core/reranker.py` + `vectorstore._finish`）─────
 # 为什么必须有这一段：混合召回会带进纯词面命中的噪音（问"大红斑是什么"能召回
 # "大红斑与费米悖论共享同一种认知结构"）。源项目靠**重排**给它们重新打分，
 # 只搬召回不搬重排，结果会比原来的纯向量更差（实测过）。
+#
+# 用 httpx 直连百炼的 rerank 接口，**不依赖 dashscope SDK**（装了也用不上）；
+# 鉴权走 `EMBEDDING_API_KEY`，任何失败都退回 RRF 顺序，不影响可用性。
 
 RERANK_URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 RERANK_MODEL = "qwen3-vl-rerank"

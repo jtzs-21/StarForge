@@ -114,14 +114,13 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
-# L3 语义缓存是"全量读回再逐条算余弦"，没有用户维度也没有索引 —— 条目一多，
-# 每个问题都要把上一小时的搜索缓存整个搬回内存。留一条一次性告警，
-# 让它在变慢之前就出现，而不是等到用户抱怨首字。
+# L3 是全量读回再算余弦，条目多了会直接压在首字上，所以超阈值喊一次。
 _SEMANTIC_WARN_LIMIT = 200
 _SEMANTIC_WARNED = False
 
 
 def _warn_semantic_growth(count: int, nbytes: int) -> None:
+    """条目过多时打一次性告警（带本轮读回的字节数）。"""
     global _SEMANTIC_WARNED
     if _SEMANTIC_WARNED or count < _SEMANTIC_WARN_LIMIT:
         return
@@ -147,9 +146,7 @@ def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, 
     if not keys:
         return None, {"candidates": 0, "best": None, "threshold": threshold,
                       "hit": False, "embed_fail": False}
-    # 一次 MGET 取回全部：原来是在 scan 循环里逐条 `r.get(key)`，那是 N 次往返。
-    # 这段跑在**首字之前**（记忆加载与安全门并行），N 一大就直接变成首字延迟；
-    # 而一条 entry 带 1024 维向量 + 正文，单个就有几十 KB，读回成本是双份的。
+    # 一次 MGET 取回：逐条 get 是 N 次往返，而这段跑在首字之前。
     try:
         raws = r.mget(keys)
     except Exception:
@@ -296,23 +293,7 @@ def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old
 
 
 def warn_if_eviction_unsafe() -> None:
-    """启动自检：内存写满时 Redis 会不会**直接拒写**（`noeviction`）。只读，失败静默。
-
-    为什么值得查：我们所有写缓存的地方都把异常吞掉了（`except: pass`），
-    所以策略是 `noeviction` 时的表现不是报错，而是"缓存不再更新、悄悄变慢"。
-
-    **为什么不直接在代码里 `CONFIG SET volatile-lru`**：
-      1. `maxmemory-policy` 是**实例级**的，不是 per-db、也不是 per-key-prefix；
-      2. 默认部署里这个 Redis 还存着 LangGraph 的**会话检查点**，而检查点同样带 TTL
-         （`checkpoint_ttl_minutes`，默认 30 天）—— 也就是说它们**也在 volatile 集合里**；
-      3. `volatile-lru` 按"最近使用"淘汰，缓存每分钟都在写（很"新"），而三天没聊的
-         会话很"旧" —— 内存一紧，先被淘汰的会是用户的会话，留下的却是能重算的缓存。
-         方向正好是反的。
-    所以正确顺序是**先隔离再设**：把缓存指到独立实例（`CACHE_REDIS_URL`），
-    再在那个实例上设 `volatile-lru`。改服务器配置属于部署动作，不该由应用启动偷偷做。
-
-    托管 Redis 常常禁掉 `CONFIG GET`，读不到就跳过，不当成错误。
-    """
+    """启动自检：noeviction 且设了上限时告警（写缓存失败会被吞，表现只是变慢）。"""
     r = _get_redis()
     if r is None:
         return

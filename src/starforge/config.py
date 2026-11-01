@@ -23,8 +23,7 @@ class Settings(BaseSettings):
     apihz_id: str = ""
     apihz_key: str = ""
     redis_url: str = "redis://localhost:6379"
-    # 缓存专用 Redis。留空 = 复用 `redis_url`，此时缓存与 LangGraph 的会话检查点
-    # **同实例**：淘汰策略是实例级的，两者会抢同一份内存（见 cache.py 的淘汰策略自检）。
+    # 缓存专用 Redis；留空 = 复用 redis_url（此时与会话检查点同实例，抢同一份内存）。
     cache_redis_url: str = ""
     judge_api_key: str = ""
     judge_base_url: str = "https://api.xiaomimimo.com/v1"

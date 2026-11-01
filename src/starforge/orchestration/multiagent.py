@@ -1186,18 +1186,7 @@ async def _run_expert(worker: str, task: str, context: str = "") -> str:
     if agent is None:
         logger.warning("[team] 没有名为 %s 的专家", worker)
         return _PART_FAILED
-    # 总指挥常常**不填** `context`（实测单部分请求基本都留空）—— 那库里的记忆就白存了。
-    # 这里只补"最少该给的那点"（几条最相关的），不是把记忆整段倒过去。
-    #
-    # 为什么不让专家自己调 `personal_memory_search` 补？专家补一次要：先出一轮工具调用
-    # （思考 1~3s）→ 再跑 embed + 混合召回 + 重排（实测 0.3~2.6s）→ 再用一轮模型接着写，
-    # 一轮下来 2~5s，全压在首字之前。而这里补的是**本轮已经算好**的切片
-    # （`load_memory_node` 跑过一次，命中三级缓存时是 0ms）。预取注入覆盖大多数，
-    # 工具留给"任务背景里没有的用户本人事实"那条尾巴。
-    #
-    # 兜底**不看 `_MEMORY_MODE`**：那个开关决定的是"要不要用记忆回答版提示词"，
-    # 不是"能不能带上背景"。以前把它们绑在一起，于是记忆没命中（或复合题）时
-    # 总指挥一留空，专家就真的一点背景都拿不到 —— 记了也白记。
+    # 总指挥常留空，补几条最相关的；不让专家自己搜是因为一轮工具往返要多花 2~5s。
     context = (context or "").strip()
     if not context:
         context = _fallback_context(_MEMORY_SLICE.get())
@@ -1455,8 +1444,7 @@ class JevFastPath(AgentMiddleware):
         logger.info("%s jev_fastpath 0.00s（顶替首调 → transfer_to_%s）",
                     timing_prefix(*state_ids(state)), reply["worker"])
         args: dict = {"task": reply["task"]}
-        # 顶替的是**总指挥的首调**，所以 `context` 也得一起补上：这条路径不经过 LLM，
-        # 没人会填这个参数，不在这里给就等于"快路径上的专家永远拿不到记忆"。
+        # 快路径不经过 LLM，context 只能在这里补，否则专家永远拿不到记忆。
         context = _fallback_context(_MEMORY_SLICE.get())
         if context:
             args["context"] = context
@@ -1765,17 +1753,15 @@ async def build_multiagent(checkpointer=None):
 
 _DELTA_CHUNK = 120
 
-# 首段正文先攥住的字数门槛：短于此、且不像正文开头的，多半是"好的/收到/资料已获取"
-# 这类衬词而不是正文；够长（或一看就是 Markdown 正文）就放行。见 `_lead_buf`。
+# 首段正文先攥到这个字数再放行：太短又不像开头，多半是"好的"这类衬词。
 _LEAD_HOLD_CHARS = 20
 
-# 一眼能认出"这是正文开头"的结构标记：报告/传记/评测都是这种开头，
-# 见到就立刻放行，别为了防衬词把真正的首字也一起拖慢。
+# 一眼能认出"这是正文开头"的结构标记，见到就立刻放行。
 _BODY_MARKS = ("#", ">", "-", "*", "|", "**", "【", "「", "1.", "2.")
 
 
 def _looks_like_body(text: str) -> bool:
-    """这段开头像正文吗（有换行，或者以 Markdown 结构标记起头）。"""
+    """这段开头像正文吗（有换行或以 Markdown 结构标记起头）。"""
     if "\n" in text:
         return True
     return text.lstrip().startswith(_BODY_MARKS)
@@ -1860,10 +1846,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     }
 
     _lead_done: set[str] = set()
-    # 首段正文的暂存区：路径 → 已收到的那几个字。
-    # 模型在工具循环里常先吐半句衬词（"好的""资料已获取，这就汇总"），前端一收到 delta
-    # 就切到"正文模式"（思考气泡消失），可它接着**还要再想几秒**才真正开写 ——
-    # 用户看到的就是"说完 write it 之后干等"。攒到像个开头再放行，见 `_flush_leads`。
+    # 首段正文的暂存区（路径 → 已收到的字）：衬词先攒着，别让前端以为正文开始了。
     _lead_buf: dict[str, str] = {}
     _t_model: dict[str, float] = {}
     _t_tool: dict[str, float] = {}
@@ -1884,15 +1867,11 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         return _t_tool_span.pop(key, 0)
 
     def _drop_lead(path_str: str) -> str:
-        """丢掉正在攒的首段 —— 它是过程话（模型接着又去思考/调工具了）。"""
+        """丢掉正在攒的首段（模型又去思考/调工具了，说明它是过程话）。"""
         return _lead_buf.pop(path_str, "")
 
     async def _flush_leads():
-        """把还攥着的首段全部放行（按收到的顺序）。
-
-        **必须在任何后续输出之前调**：合成答案/收尾补发一旦先发出去，这些字就排到后面
-        变成了"答案读完了又来一句"，顺序错乱比晚 100ms 严重得多。
-        """
+        """放行还攥着的首段；必须早于合成答案，否则顺序会乱。"""
         for path_str, rest in list(_lead_buf.items()):
             _lead_buf.pop(path_str, None)
             if (rest or "").strip():
@@ -2009,9 +1988,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 if "memory_creator" in path_str or "memory_updater" in path_str:
                     continue
                 if getattr(msg, "type", "") == "tool":
-                    # 工具返回本身**不作判据**：交接回执（专家的产出被回填成 ToolMessage）
-                    # 走的是同一条类型，短答案会被当成铺垫丢掉。真正的"模型还在干活"
-                    # 信号是思考块和工具调用分片，见下面两处。
+                    # 不作判据：交接回执也是 tool，短答案会被当成铺垫丢掉。
                     continue
                 if owner == "supervisor":
                     continue
@@ -2021,15 +1998,13 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     "reasoning_content"
                 )
                 if _reasoning:
-                    # 模型**又回去想了** → 刚攒的"我先说说…"不是正文，扔掉；
-                    # 思考气泡因此不会被误关掉，用户能继续看到它想的是什么。
+                    # 模型又回去想了：刚攒的那半句不是正文。
                     if _drop_lead(path_str):
                         logger.info("[stream][path=%s] 丢掉工具循环里的首段过程话", path_str)
                     yield {"thinking": _reasoning}
                 c = getattr(msg, "content", "") or ""
                 if not c:
-                    # 空块（工具调用分片、纯用量块）：同样意味着"这句话说完了"，
-                    # 若因此判定了过程话，见上。
+                    # 空块（工具调用分片、纯用量块）也算"这句话说完了"。
                     _drop_lead(path_str)
                     continue
                 if _suppress:
@@ -2042,8 +2017,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 held = _lead_buf.pop(path_str, None)
                 if held is not None:
                     c = held + c
-                # 开头太短（"好的""收到"这种）先攥着：真正的报告/传记一上来就是标题，
-                # 一眼就认得出，立刻放行；用户对这点延迟没有感知。
+                # 太短又不像开头就先攥着；真正的报告一上来就是标题，立刻放行。
                 if len(c) < _LEAD_HOLD_CHARS and not _looks_like_body(c):
                     _lead_buf[path_str] = c
                     continue
@@ -2062,7 +2036,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                         yield _fr
         except Exception:
             continue
-    # 还攥在手里的首段（模型只说了几个字就收工）：必须补发，否则这几位专家对用户等于没说话。
+    # 模型只说了几个字就收工：补发，否则这几位专家对用户等于没说话。
     async for _fr in _flush_leads():
         yield _fr
     for _k in list(_t_tool_span):

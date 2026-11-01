@@ -78,15 +78,7 @@ _DEFAULT_BUDGET = 2.5
 
 
 def budget() -> float:
-    """分诊最多等多久（秒），不超过配置的 `JEV_TIMEOUT`。
-
-    JEV 跑在**首字之前**：安全门那个并行窗口要等三路都回来才放行总指挥。
-    所以 `JEV_TIMEOUT=8` 的实际含义是"最坏情况下首字要多等 8 秒"，
-    而 2 秒以后才到的分诊结论已经没有价值了 —— 它省下的是总指挥的一次 LLM 调用
-    （约 0.7s），却让用户先多等 2 秒。宁可放弃快路径，走正常路由。
-
-    默认 2.5s 覆盖实测的 0.9~2.3s；要恢复"等到底"就设 `JEV_BUDGET=8`。
-    """
+    """分诊最多等多久（秒）：min(JEV_TIMEOUT, JEV_BUDGET)；它跑在首字之前。"""
     raw = (os.environ.get(BUDGET_ENV) or "").strip()
     cap = _DEFAULT_BUDGET
     if raw:
@@ -98,22 +90,13 @@ def budget() -> float:
     return min(timeout, cap)
 
 
-# ── 结果缓存：分诊是**纯函数**，同一句话问第二遍不该再花一次 1 秒 ──────────────
-#
-# 端点（openrouter `/api/alpha/decisions`）实测**不认** `X-OpenRouter-Cache` 头：
-# 连打三次同样请求，1.03 / 1.16 / 1.07 秒，没有 80~300ms 的缓存命中特征。
-# 而 OpenRouter 那些路由参数（`:nitro` / `preferred_max_latency`）对它也没用 ——
-# `typesafe/jev-1.14` 在那边只有 **1 个** provider（TypeSafe），无可挑选。
-# 所以一份在**我们自己进程里**的缓存才是真正省时间的那一环：
-# 重试、评测套件反复跑同一批题、用户重复问同一句话，都直接 0ms。
-#
-# 缓存键带上模型与判据（判据改了，路由结论就可能变），失败（None）不缓存。
+# 结果缓存：分诊是纯函数，同一句话问第二遍不该再花 1 秒（端点不认缓存头）。
 _DEFAULT_CACHE_TTL = 3600.0
 _CACHE_MAX = 512
 
 
 def cache_ttl() -> float:
-    """缓存寿命（秒）；0 关闭。非法值按 0 处理 —— 宁可多算一次也别缓存错。"""
+    """缓存寿命（秒）；0 关闭，非法值按 0。"""
     raw = (os.environ.get(CACHE_TTL_ENV) or "").strip()
     if not raw:
         return _DEFAULT_CACHE_TTL
@@ -129,11 +112,12 @@ _cache: OrderedDict[tuple, tuple[float, "JevHint"]] = OrderedDict()
 
 
 def reset_cache() -> None:
-    """清空缓存（测试与手工排查用）。"""
+    """清空分诊缓存（测试与排查用）。"""
     _cache.clear()
 
 
 def _cache_key(model: str, request: str, criteria: dict[str, str]) -> tuple:
+    """缓存键：模型 + 请求 + 判据（判据换了，结论可能就换）。"""
     return (model, (request or "").strip(), tuple(sorted(criteria.items())))
 
 

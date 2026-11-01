@@ -1,9 +1,8 @@
 """记忆检索：稠密 + BM25 稀疏双路召回，RRF 融合，去重与主题多样化。
 
 - **保留**：双路召回 + RRF 融合、跨路去重、同一主题限条数（diversify）
-- **重排常开**：百炼 `qwen3-vl-rerank`，**用 httpx 直连、不依赖 `dashscope` SDK**；
-  阈值 0.7，一条都不达标时保底留最相关那条；接口失败就沿用 RRF 顺序（不影响可用性）。
-  鉴权复用 `EMBEDDING_API_KEY`。没有 `MEMORY_RERANK` 这类开关 —— 想关只能改代码。
+- **重排常开**：百炼 `qwen3-vl-rerank`（httpx 直连，不依赖 `dashscope` SDK；鉴权用
+  `EMBEDDING_API_KEY`）。阈值 0.7，失败沿用 RRF 顺序；没有开关，想关只能改代码。
 - **不用**：HyDE / step-back / 关键词改写 —— 它们都要多一次 LLM 调用，而这套检索
   跑在首字之前（记忆加载与安全门并行），加一次模型往返就是直接拖慢 TTFT。
   查询扩展由 `_split_queries` 的确定性多路拆分承担，零延迟。
@@ -225,9 +224,7 @@ def diversify(rows: list[dict], max_per_topic: int = MAX_PER_TOPIC) -> list[dict
 # 为什么必须有这一段：混合召回会带进纯词面命中的噪音（问"大红斑是什么"能召回
 # "大红斑与费米悖论共享同一种认知结构"）。源项目靠**重排**给它们重新打分，
 # 只搬召回不搬重排，结果会比原来的纯向量更差（实测过）。
-#
-# 用 httpx 直连百炼的 rerank 接口，**不依赖 dashscope SDK**（装了也用不上）；
-# 鉴权走 `EMBEDDING_API_KEY`，任何失败都退回 RRF 顺序，不影响可用性。
+# 直连百炼（不依赖 dashscope SDK），鉴权用 EMBEDDING_API_KEY，失败退回 RRF 序。
 
 RERANK_URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
 RERANK_MODEL = "qwen3-vl-rerank"

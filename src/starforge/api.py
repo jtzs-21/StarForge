@@ -62,8 +62,7 @@ def _warm_embed() -> None:
     except Exception:
         logger.warning("[启动] embedding 预热失败（不影响请求）", exc_info=True)
     retrieval.warmup()
-    # Redis 淘汰策略自检：写缓存失败被一层层吞掉，表现只是"悄悄变慢"，
-    # 所以只能在启动时喊一次（同样放在线程里，不占启动路径）。
+    # 淘汰策略自检：写缓存失败被吞掉，只会悄悄变慢，所以启动时喊一次。
     try:
         warn_if_eviction_unsafe()
     except Exception:

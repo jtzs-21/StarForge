@@ -21,24 +21,14 @@ from starforge.tools.nasa_tools import nasa_apod, nasa_neo
 from starforge.tools.observe_tools import observe_sky, suggest_tonight
 from starforge.tools.web_tools import fetch_web_page, search_web
 
-# ── 连接复用：LLM 客户端是**进程级复用**的，不是每次调用新建 ────────────────
-#
-# 原来每次 `_build_llm()` 都新建 `httpx.Client`，而 `_build_llm()` 在**每次请求**的
-# 好几个节点上都要调一遍（安全门、评审、记忆决策、收尾），于是每个节点都重来一次
-# TCP 建连 + TLS 握手（社区实测 100~200ms/次，冷 DNS 更贵）。
-#
-# 还有一处更隐蔽：`langchain_openai` 只把 `http_client` 交给**同步**栈，异步栈会用
-# `http_async_client`，没给就自己新建一个（默认 `trust_env=True`）—— 也就是说
-# 异步路径既没有复用，也没吃到 `trust_env=False`。这里两个都给，并且都进程内共用。
-#
-# 缓存按**事件循环**分桶：httpx.AsyncClient 绑循环，跨循环用会炸（测试里每条
-# `asyncio.run` 就是一个新循环）。每个 `thinking` 只留最近的循环一份，不会随测试增长。
+# LLM 客户端进程内复用；AsyncClient 绑循环（测试里每条 asyncio.run 都换一个），故按循环分桶。
 
 _HTTP_LIMITS = httpx.Limits(max_connections=64, max_keepalive_connections=16,
                             keepalive_expiry=60.0)
 
 
 def _llm_timeout() -> httpx.Timeout:
+    """LLM 请求的超时（连接/读写/池）。"""
     return httpx.Timeout(
         connect=settings.llm_timeout_connect,
         read=settings.llm_timeout_read,
@@ -61,6 +51,7 @@ _llm_cache: dict[bool, tuple[object, ChatDeepSeek]] = {}
 
 
 def _shared_sync_http() -> httpx.Client:
+    """进程内共用的同步客户端。"""
     global _sync_http
     if _sync_http is None:
         _sync_http = httpx.Client(trust_env=False, limits=_HTTP_LIMITS, timeout=_llm_timeout())
@@ -68,7 +59,7 @@ def _shared_sync_http() -> httpx.Client:
 
 
 def _shared_async_http(loop) -> httpx.AsyncClient | None:
-    """当前循环的共享异步客户端；没有循环就不给（让它走 SDK 默认）。"""
+    """当前循环的共享异步客户端；没有循环就返回 None（走 SDK 默认）。"""
     global _async_http
     if loop is None:
         return None
@@ -79,7 +70,7 @@ def _shared_async_http(loop) -> httpx.AsyncClient | None:
 
 
 async def aclose_llm_clients() -> None:
-    """关停时释放连接池（不关的话进程退出时 socket 会被硬掐）。"""
+    """关停时释放 LLM 的异步连接池。"""
     global _async_http
     if _async_http is not None:
         client = _async_http[1]
@@ -88,10 +79,7 @@ async def aclose_llm_clients() -> None:
 
 
 def _build_llm(thinking: bool = True) -> ChatDeepSeek:
-    """构建 LLM（**按循环缓存**，同一个循环里复用同一个实例与连接池）。
-
-    `thinking=False` 关掉思考模式。
-    """
+    """构建 LLM；按事件循环缓存，同循环内复用实例与连接池。"""
     loop = _running_loop()
     hit = _llm_cache.get(thinking)
     if hit is not None and hit[0] is loop:

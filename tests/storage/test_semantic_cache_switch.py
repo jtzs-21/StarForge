@@ -144,7 +144,7 @@ def test_eviction_selfcheck_warns_on_noeviction(monkeypatch, caplog):
     _policy_redis(monkeypatch, "noeviction", 256 * 1024 * 1024)
     with caplog.at_level("WARNING"):
         C.warn_if_eviction_unsafe()
-    assert any("volatile-lru" in r.message for r in caplog.records), \
+    assert any("volatile-ttl" in r.message for r in caplog.records), \
         f"noeviction 且设了上限却没告警: {[r.message for r in caplog.records]}"
 
 

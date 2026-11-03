@@ -310,8 +310,8 @@ def warn_if_eviction_unsafe() -> None:
         return
     logger.warning(
         "[cache] Redis 是 noeviction 且设了 maxmemory（%.0fMB）：写满后**新增缓存会全部失败**，"
-        "而下游把异常吞了，表现出来只是越来越慢。建议：CONFIG SET maxmemory-policy volatile-lru"
-        "（本项目所有 key 都带 TTL）。",
+        "而下游把异常吞了，表现出来只是越来越慢。建议 CONFIG SET maxmemory-policy volatile-ttl"
+        "（按剩余 TTL 淘汰：1h 缓存先走，30d 会话最后）。",
         maxmem / 1048576,
     )
 

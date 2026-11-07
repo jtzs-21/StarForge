@@ -2,6 +2,7 @@
 import asyncio
 import time
 
+import fastapi.routing as fastapi_routing
 import httpx
 import pytest
 
@@ -11,11 +12,11 @@ from starforge.config import settings
 
 
 @pytest.fixture(autouse=True)
-def _reset_gate(monkeypatch):
-    """每个用例都把闸门重置。"""
-    monkeypatch.setattr(ask_mod, "_ask_gate", None)
+def _reset_gate():
+    """每个用例都把闸门重置：信号量会绑定到上一个 `asyncio.run` 的循环。"""
+    app.state.ask_gate = None
     yield
-    ask_mod._ask_gate = None
+    app.state.ask_gate = None
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +24,7 @@ def _stub_graph(monkeypatch):
     """流式端点会先取**进程级图单例**（`_get_multiagent`）再交给 `stream_answer`。"""
     sentinel = object()
 
-    async def _fake_get():
+    async def _fake_get(request):
         return sentinel
 
     monkeypatch.setattr(ask_mod, "_get_multiagent", _fake_get)
@@ -156,7 +157,7 @@ def test_non_stream_timeout_is_504(monkeypatch):
         async def ainvoke(self, *a, **kw):
             await asyncio.sleep(10.0)
 
-    async def _fake_get():
+    async def _fake_get(request):
         return _HungGraph()
 
     monkeypatch.setattr(ask_mod, "_get_multiagent", _fake_get)
@@ -200,11 +201,14 @@ def test_gate_allows_up_to_the_limit(monkeypatch):
 
 
 # ── SSE 心跳 ──
+#
+# 心跳现在是**框架**发的（`fastapi.routing` 的 `_PING_INTERVAL`，默认 15s），
+# 所以这里改的是框架的间隔常量，而不是项目自己的变量。
 
 
 def test_heartbeat_fills_a_silent_gap(monkeypatch):
     """空档里要发心跳，否则中间有网关时连接会被判空闲掐断。"""
-    monkeypatch.setattr(ask_mod, "_SSE_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(fastapi_routing, "_PING_INTERVAL", 0.05)
     # 静默 0.4 秒才出第一个事件 → 按 0.05 的间隔该发好几个心跳
     monkeypatch.setattr(ask_mod, "stream_answer", _fake_stream(first_delay=0.4, n=1))
 
@@ -215,11 +219,7 @@ def test_heartbeat_fills_a_silent_gap(monkeypatch):
     r = asyncio.run(_go())
     assert ": ping" in r.text, f"空档里一个心跳都没发：{r.text!r}"
     assert "块0" in r.text, f"心跳把正文挤掉了：{r.text!r}"
-    # **必须真的是注释帧**，不能是 `data: ": ping"`。
-    #
-    # 这条断言是补的：原先只查 `": ping" in r.text`，而**旧实现两种写法都能通过** ——
-    # 它把心跳也交给 `_sse()` 编码，实际发出去的是 `data: ": ping\n\n"`，前端
-    # `JSON.parse` 出来是个**字符串**（合法 JSON！）当帧用，注释语义完全没生效。
+    # **必须真的是注释帧**，不能是 `data: ": ping"`：后者会被前端当帧解析。
     assert 'data: ": ping' not in r.text, (
         f"心跳被包成了 data 帧 —— 前端会把它当帧解析：{r.text!r}"
     )
@@ -249,22 +249,55 @@ def test_stream_response_is_not_cacheable(monkeypatch):
     assert "no-store" in cc, f"少了 no-store，中间层可以存下来：{cc!r}"
 
 
-def test_heartbeat_wrapper_closes_upstream_while_a_wait_is_in_flight():
-    """**挂在心跳帧上被关闭**时，收尾必须先收掉在飞的那次 `__anext__` 再关上游。"""
+def test_client_cancel_closes_the_upstream_generator(monkeypatch):
+    """客户端断开要真的把上游生成器收掉，否则这一轮会一直烧到墙钟上界。"""
     closed = []
 
-    async def _src():
+    async def _hanging(request, thread_id="web-1", graph=None):
         try:
-            await asyncio.sleep(30.0)   # 一直不产出，逼包装层走到心跳分支
-            yield {"delta": 0}
+            await asyncio.sleep(30.0)   # 一直不产出，模拟模型卡住
+            yield {"delta": "块0"}
         finally:
             closed.append(True)
 
+    monkeypatch.setattr(ask_mod, "stream_answer", _hanging)
+
     async def _go():
-        agen = ask_mod._with_heartbeat(_src(), 0.05)
-        frame = await agen.__anext__()
-        assert frame == ask_mod._SSE_HEARTBEAT, f"没挂在心跳上，这条测试失去意义: {frame!r}"
-        await agen.aclose()            # ← 正是在"有等待在飞"的状态下关闭
+        async with _client() as c:
+            task = asyncio.create_task(
+                c.post("/api/ask/stream", json={"request": "你好", "thread_id": "d1"})
+            )
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
     asyncio.run(_go())
     assert closed == [True], "上游没被关掉 —— 取消传不进 graph.astream，本轮不会停下"
+
+
+# ── 线格式与契约 ──
+
+
+def test_frames_are_plain_data_lines(monkeypatch):
+    """每帧仍是 `data: {json}`，前端那套手写解析不用改。"""
+    monkeypatch.setattr(ask_mod, "stream_answer", _fake_stream(n=1))
+
+    async def _go():
+        async with _client() as c:
+            return await c.post("/api/ask/stream", json={"request": "你好", "thread_id": "w1"})
+
+    text = asyncio.run(_go()).text
+    assert 'data: {"delta":"块0"}\n\n' in text, f"线格式变了：{text!r}"
+    # 中文不能变成 \uXXXX：流式回答大部分是中文，转义会让每帧胖好几倍。
+    assert "\\u" not in text, f"中文被转义了：{text!r}"
+
+
+def test_stream_contract_is_in_openapi():
+    """流式契约要进 `/docs` —— 前端照着生成类型，不必再手写字段校验。"""
+    spec = app.openapi()
+    content = spec["paths"]["/api/ask/stream"]["post"]["responses"]["200"]["content"]
+    assert "text/event-stream" in content, content
+    data = content["text/event-stream"]["itemSchema"]["properties"]["data"]
+    assert data["contentSchema"]["$ref"].endswith("/AskEvent"), data
+    assert "AskEvent" in spec["components"]["schemas"]

@@ -1,5 +1,6 @@
 """评审只出建议，不打回研究员（research/teach/person 三条路由）。"""
 import asyncio
+from types import SimpleNamespace
 from typing import TypedDict
 
 from langchain_core.messages import AIMessage
@@ -280,12 +281,14 @@ def test_ask_endpoint_appends_review_only_when_failed(monkeypatch):
         async def ainvoke(self, state, config=None):
             return {"next": "research", "answer": "正文", "memory_hits": 0, **review}
 
-    async def _get():
+    async def _get(request):
         return _FakeGraph()
 
     monkeypatch.setattr(ask_mod, "_get_multiagent", _get)
+    # 直接调端点函数，省掉造一个 ASGI 请求；闸门只认 `request.app.state`。
+    fake_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
     call = lambda: asyncio.run(  # noqa: E731
-        ask_mod.ask(AskRequest(request="q", thread_id="t"))
+        ask_mod.ask(AskRequest(request="q", thread_id="t"), fake_request)
     )
 
     review.update(review_pass=False, review_comment="建议补充来源")

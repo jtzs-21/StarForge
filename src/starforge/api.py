@@ -10,7 +10,6 @@ from fastapi.staticfiles import StaticFiles
 
 from starforge.config import settings
 from starforge.core.exception_handlers import register_exception_handlers
-from starforge.middleware.auth import BearerAuthMiddleware
 from starforge.routers import ask, memory
 
 WEB_DIST = Path(__file__).parent.parent.parent / "web" / "dist"
@@ -74,6 +73,12 @@ async def close_jev() -> None:
     await jev_router.close_client()
 
 
+async def _warm_graph():
+    """建图（编译 + AsyncRedisSaver 连接）挪到启动：首个提问不再替我们等这一次。"""
+    from starforge.orchestration.multiagent import build_multiagent
+    return await build_multiagent()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动自检：核心密钥缺失直接报错（uvicorn 启动失败并给出指引），可选能力缺失打印 warning。"""
@@ -81,6 +86,9 @@ async def lifespan(app: FastAPI):
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
     from starforge.sources.memory import COLLECTION
+    # 进程级单例放 app.state：别再靠模块级全局 + 懒加载（并发首请求会各建一份）。
+    app.state.ask_gate = asyncio.Semaphore(settings.max_concurrent_asks)
+    app.state.graph_task = asyncio.create_task(_warm_graph())
     _warm_task = asyncio.create_task(asyncio.to_thread(_warm_apod))
     # embedding 的冷启动是秒级的（实测 2.0s → 热连接 0.14s），而每个问题都要先向量化
     _embed_warm = asyncio.create_task(asyncio.to_thread(_warm_embed))
@@ -90,6 +98,12 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        try:
+            graph_task = getattr(app.state, "graph_task", None)
+            if graph_task is not None and not graph_task.done():
+                graph_task.cancel()
+        except Exception:
+            logger.warning("图构建任务取消失败", exc_info=True)
         try:
             if _warm_task is not None and not _warm_task.done():
                 _warm_task.cancel()
@@ -123,7 +137,6 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="StarForge API", lifespan=lifespan)
 
 _origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()] or ["*"]
-app.add_middleware(BearerAuthMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,

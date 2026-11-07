@@ -24,6 +24,8 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "message": str(exc.detail),
                 "detail": None,
             },
+            # 别把 headers 丢了：401 的 WWW-Authenticate、429 的 Retry-After 都靠它。
+            headers=getattr(exc, "headers", None),
         )
 
     @app.exception_handler(RequestValidationError)

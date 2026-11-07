@@ -1,5 +1,6 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
+from starforge.core.security import require_token
 from starforge.schemas.memory import MemoryCountResponse, MemoryDeleteResponse, MemoryListResponse, MemoryProfileDeleteResponse, MemoryProfileResponse, MemorySearchRequest, MemorySearchResponse, MemoryTopicDetailResponse, MemoryTopicsResponse
 from starforge.sources.memory import (
     delete_profile,
@@ -12,7 +13,8 @@ from starforge.sources.memory import (
     search_research,
 )
 
-router = APIRouter(prefix="/api/memory", tags=["memory"])
+router = APIRouter(prefix="/api/memory", tags=["memory"],
+                   dependencies=[Depends(require_token)])
 
 
 @router.get("/count", response_model=MemoryCountResponse)

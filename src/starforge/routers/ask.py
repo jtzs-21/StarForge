@@ -1,14 +1,15 @@
 import asyncio
-import json
 import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import aclosing
 
-from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
-from fastapi.sse import KEEPALIVE_COMMENT, format_sse_event
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.sse import EventSourceResponse
 
 from starforge.config import settings
-from starforge.schemas.ask import AskRequest, AskResponse, ThreadsExistRequest
+from starforge.core.security import require_token
+from starforge.schemas.ask import AskEvent, AskRequest, AskResponse, ThreadsExistRequest
 from starforge.orchestration.multiagent import (
     build_multiagent,
     stream_answer,
@@ -20,70 +21,41 @@ from starforge.orchestration.multiagent import (
 
 logger = logging.getLogger("starforge")
 
-router = APIRouter(prefix="/api/ask", tags=["ask"])
-_multiagent = None
-_ask_gate = None
+router = APIRouter(prefix="/api/ask", tags=["ask"], dependencies=[Depends(require_token)])
 
 
-async def _get_multiagent():
-    """懒加载异步图（首个请求时构建 AsyncRedisSaver 持久连接，避免 import 期起事件循环）。"""
-    global _multiagent
-    if _multiagent is None:
-        _multiagent = await build_multiagent()
-    return _multiagent
+def _no_store(response: Response) -> None:
+    """逐次生成的流不能被任何中间层落盘（框架默认只给 no-cache）。"""
+    response.headers["Cache-Control"] = "no-store"
 
 
-def _gate() -> asyncio.Semaphore:
-    """进程级并发闸：同时在跑的回答轮数上界（见 config 的 `max_concurrent_asks`）。"""
-    global _ask_gate
-    if _ask_gate is None:
-        _ask_gate = asyncio.Semaphore(settings.max_concurrent_asks)
-    return _ask_gate
-
-
-def _sse(obj: dict) -> bytes:
-    """把一条事件编码成 SSE 线格式。"""
-    return format_sse_event(data_str=json.dumps(obj, ensure_ascii=False))
-
-
-_SSE_HEARTBEAT = KEEPALIVE_COMMENT
-
-_SSE_HEARTBEAT_SECONDS = 15.0
-
-
-async def _with_heartbeat(agen, every: float):
-    """在事件之间的空档里补发心跳，让 SSE 连接不至于被判空闲而掐断。"""
-    it = agen.__aiter__()
-    pending = None
+async def _get_multiagent(request: Request):
+    """取进程级图单例：lifespan 里起好的 task，多个请求 await 同一个，不会各建一张。"""
+    task = getattr(request.app.state, "graph_task", None)
+    if task is None:  # 没跑 lifespan（脚本、测试直连 ASGI）时现建
+        return await build_multiagent()
     try:
-        while True:
-            if pending is None:
-                pending = asyncio.ensure_future(it.__anext__())
-            done, _ = await asyncio.wait({pending}, timeout=every)
-            if not done:
-                yield _SSE_HEARTBEAT
-                continue
-            pending = None
-            try:
-                yield done.pop().result()
-            except StopAsyncIteration:
-                return
-    finally:
-        if pending is not None:
-            pending.cancel()
-            try:
-                await pending
-            except (asyncio.CancelledError, StopAsyncIteration):
-                pass
-        await agen.aclose()
+        return await task
+    except Exception:
+        # 建图失败别变成永久故障：清掉，下个请求重试一次。
+        request.app.state.graph_task = None
+        raise
+
+
+def _gate(request: Request) -> asyncio.Semaphore:
+    """进程级并发闸：同时在跑的回答轮数上界（见 config 的 `max_concurrent_asks`）。"""
+    gate = getattr(request.app.state, "ask_gate", None)
+    if gate is None:
+        gate = request.app.state.ask_gate = asyncio.Semaphore(settings.max_concurrent_asks)
+    return gate
 
 
 @router.post("", response_model=AskResponse)
-async def ask(req: AskRequest):
+async def ask(req: AskRequest, request: Request):
     """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
-    graph = await _get_multiagent()
+    graph = await _get_multiagent(request)
     try:
-        async with _gate(), asyncio.timeout(settings.answer_deadline_seconds):
+        async with _gate(request), asyncio.timeout(settings.answer_deadline_seconds):
             result = await graph.ainvoke(
                 {"request": req.request, "user_id": settings.user_id,
                  "request_id": uuid.uuid4().hex, "thread_id": req.thread_id},
@@ -112,39 +84,32 @@ async def ask(req: AskRequest):
     )
 
 
-@router.post("/stream")
-async def ask_stream(req: AskRequest, request: Request):
-    """SSE 流式：按 thread_id 挂上下文，逐字推送 agent 回答。"""
-    async def gen():
-        graph = await _get_multiagent()
-        evs = _with_heartbeat(
-            stream_answer(req.request, thread_id=req.thread_id, graph=graph),
-            _SSE_HEARTBEAT_SECONDS,
-        )
-        try:
-            async with _gate(), asyncio.timeout(settings.answer_deadline_seconds):
+@router.post("/stream", response_class=EventSourceResponse,
+             response_model_exclude_none=True, dependencies=[Depends(_no_store)])
+async def ask_stream(req: AskRequest, request: Request) -> AsyncIterator[AskEvent]:
+    """SSE 流式：按 thread_id 挂上下文，逐字推送 agent 回答。
+
+    线格式、空档里补 `: ping` 的心跳、`/docs` 里的流式契约都交给框架，
+    这里只产出事件；每个事件按 `AskEvent` 校验后再发。
+    """
+    try:
+        graph = await _get_multiagent(request)
+        async with _gate(request), asyncio.timeout(settings.answer_deadline_seconds):
+            async with aclosing(
+                stream_answer(req.request, thread_id=req.thread_id, graph=graph)
+            ) as evs:
                 async for ev in evs:
                     if await request.is_disconnected():
                         logger.info("[stream] 客户端断开，中断本轮（on_disconnect=cancel）")
                         break
-                    yield _sse(ev) if isinstance(ev, dict) else ev
-        except TimeoutError:
-            logger.warning("[stream] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
-            yield _sse({"error": "回答超时，已中止本轮"})
-        except Exception as exc:
-            yield _sse({"error": str(exc)})
-        finally:
-            schedule_prune(req.thread_id)
-            await evs.aclose()
-
-    return StreamingResponse(
-        gen(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache, no-store, must-revalidate",
-            "X-Accel-Buffering": "no",
-        },
-    )
+                    yield ev
+    except TimeoutError:
+        logger.warning("[stream] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
+        yield {"error": "回答超时，已中止本轮"}
+    except Exception as exc:
+        yield {"error": str(exc)}
+    finally:
+        schedule_prune(req.thread_id)
 
 
 @router.delete("/threads/{thread_id}")
@@ -158,4 +123,3 @@ async def delete_session(thread_id: str):
 async def threads_exist(req: ThreadsExistRequest):
     """批量问"这些会话在后端还有上下文吗"。"""
     return {"exists": {t: await thread_exists(t) for t in req.thread_ids}}
-

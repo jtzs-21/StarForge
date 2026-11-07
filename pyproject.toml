@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "StarForge：太空研究 Agent 平台"
 requires-python = ">=3.14"
 dependencies = [
-    "fastapi>=0.141.1",
+    "fastapi>=0.162.0",
     "firecrawl-py>=4.37.0",
     "grandalf>=0.8",
     "httpx>=0.28.1",

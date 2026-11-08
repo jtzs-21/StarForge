@@ -1776,7 +1776,7 @@ def _is_process_text(text: str) -> bool:
 
 _TOOL_STATUS = {
     "search_web": "🔍 正在联网搜索…",
-    "fetch_web_page": "📄 正在读取网页原文…",
+    "fetch_web_page": "📄 正在读取网页/PDF 原文…",
     "observe_sky": "🔭 正在计算天象…",
     "nasa_apod": "🖼️ 正在获取今日天文图…",
     "nasa_neo": "☄️ 正在查询近地小行星…",

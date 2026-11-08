@@ -130,7 +130,7 @@ _PAGE_CACHE_MIN = 200      # 太短的片段不值得进缓存（多半是导航
 
 @tool
 def fetch_web_page(url: str) -> str:
-    """抓取单个网页正文。仅在用户直接给出网址时调用；搜索结果已自带正文，无需再抓。"""
+    """抓取单个网页或 PDF 的正文。仅在用户直接给出网址时调用；搜索结果已自带正文，无需再抓。"""
     cached = page_get(url)
     if cached and cached.get("text"):
         # **搜索已带回的正文也直接用**（source="search"）：DeepSeek 搜索一次就带正文，

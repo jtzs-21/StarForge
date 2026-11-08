@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     api_token: str = ""
     cors_origins: str = "*"
     fetch_timeout: float = 10.0
+    fetch_pdf_timeout: float = 30.0
     fetch_dns_timeout: float = 10.0
     fetch_connect_timeout: float = 3.0
     fetch_cloud_timeout_ms: int = 30000

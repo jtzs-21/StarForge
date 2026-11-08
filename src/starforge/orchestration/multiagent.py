@@ -63,7 +63,12 @@ from starforge.sources.memory import (
     search_research,
     write_guard,
 )
-from starforge.core.textutil import extract_json
+from starforge.core.structured import (
+    GateVerdict,
+    MemoryDecision,
+    ReviewResult,
+    astructured,
+)
 from starforge.tools.calendar_tools import get_date_info
 from starforge.tools.contract import is_failure, wrap_untrusted, UNTRUSTED_NOTE
 from starforge.tools.memory_tools import reset_memory_user, set_memory_user
@@ -502,22 +507,21 @@ SAFETY_GATE_SYSTEM = (
 
 
 async def _gate_verdict(state: AgentState) -> dict:
-    """安全门判定本体：prompt → LLM → 解析；unsafe 时顺带生成拒绝语。"""
+    """安全门判定本体：prompt → LLM → 结构化结果；unsafe 时顺带生成拒绝语。"""
     prompt = SAFETY_GATE_SYSTEM + f"\n\n用户请求：{state.request}{_history_text(state)}"
     t0 = time.monotonic()
-    data = extract_json((await _build_llm(thinking=False).ainvoke(prompt)).content)
-    if not isinstance(data, dict):
+    verdict = await astructured(_build_llm(thinking=False), GateVerdict, prompt)
+    if verdict is None:
         logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）"
                        "—— 但 verdict 记 unknown：JEV 直答只认明确 safe")
         logger.info("%s safety_gate %.2fs（判定不可解析）",
                     timing_prefix(*state_ids(state)), time.monotonic() - t0)
         return {"safety_verdict": "unknown"}
-    if not bool(data.get("unsafe", False)):
+    if not verdict.unsafe:
         logger.info("%s safety_gate %.2fs（safe）",
                     timing_prefix(*state_ids(state)), time.monotonic() - t0)
         return {"safety_verdict": "safe"}
-    reason = str(data.get("reason") or "").strip()
-    logger.info("[safety] 前置门判定整句不安全：%s", reason[:80])
+    logger.info("[safety] 前置门判定整句不安全：%s", verdict.reason[:80])
     logger.info("%s safety_gate %.2fs（unsafe，拒绝语另计）",
                 timing_prefix(*state_ids(state)), time.monotonic() - t0)
     return {**(await refuse_node(state)), "next": "refuse", "safety_verdict": "unsafe"}
@@ -652,16 +656,13 @@ async def reviewer_node(state: AgentState) -> dict:
             "那是真实信息（来自历法接口），**不要判为编造**：\n" + today + "\n"
         )
     prompt += '只输出 JSON：{"pass": true 或 false, "comment": "一句中文建议（≤50字）"}'
-    resp = await llm.ainvoke(prompt)
-    data = extract_json(resp.content)
-    if data is None:
+    result = await astructured(llm, ReviewResult, prompt)
+    if result is None:
         logger.warning("[review] %s 评审输出无法解析为 JSON，本次按通过处理", state.next or "?")
-        data = {}
-    passed = bool(data.get("pass", True))
-    comment = str(data.get("comment", "")).strip()
+        return {"review_pass": True, "review_comment": ""}
     logger.info("[review] %s 判定 %s | %s", state.next or "?",
-                "通过" if passed else "未通过（仅建议，不重做）", comment[:80])
-    return {"review_pass": passed, "review_comment": comment}
+                "通过" if result.passed else "未通过（仅建议，不重做）", result.comment[:80])
+    return {"review_pass": result.passed, "review_comment": result.comment.strip()}
 
 
 def review_suffix(comment: str, passed: bool) -> str:
@@ -718,20 +719,18 @@ async def memory_postprocess_node(state: AgentState) -> dict:
         "profiles 无提取到时为空数组 []。"
         "只输出 JSON"
     )
-    resp = await llm.ainvoke(prompt)
-    data = extract_json(resp.content)
-    if data is None:
+    decision = await astructured(llm, MemoryDecision, prompt)
+    if decision is None:
         logger.warning("[memory] 决策输出无法解析为 JSON（%s），按 skip 保守处理", state.next)
-        data = {}
-    topic = str(data.get("topic", "")).strip() or derive_topic(state.answer, state.request)
-    save_type = data.get("save_type", "skip")
-    if save_type == "skip":
-        logger.info("[memory] 决策不沉淀（%s）：%s", state.next,
-                    str(data.get("reason") or "").strip() or "未给理由")
+        return {"save_type": "skip", "topic": derive_topic(state.answer, state.request),
+                "profiles": []}
+    topic = decision.topic.strip() or derive_topic(state.answer, state.request)
+    if decision.save_type == "skip":
+        logger.info("[memory] 决策不沉淀（%s）：未给理由", state.next)
     return {
-        "save_type": save_type,
+        "save_type": decision.save_type,
         "topic": topic,
-        "profiles": data.get("profiles", []),
+        "profiles": [p.model_dump() for p in decision.profiles],
     }
 
 

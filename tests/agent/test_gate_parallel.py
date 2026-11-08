@@ -5,17 +5,21 @@ import threading
 import time
 
 import starforge.orchestration.multiagent as MA
+from starforge.core.structured import GateVerdict
 
 # JEV 第三路离线由根 conftest 统一保证（清空 JEV_API_URL / JEV_API_KEY → classify 恒 None），
 # 本文件不再单独桩 —— 单一来源，免得两处口径漂移。
 
 
 class _FakeLLM:
-    """判定恒 safe 的假 LLM。"""
+    """判定恒 safe 的假 LLM（结构化输出直出 verdict）。"""
+
+    def with_structured_output(self, schema, **_kw):
+        return self
 
     async def ainvoke(self, _prompt):
         await asyncio.sleep(0.25)
-        return type("R", (), {"content": '{"unsafe": false, "reason": ""}'})()
+        return GateVerdict(unsafe=False)
 
 
 def test_memory_and_gate_run_in_parallel(monkeypatch):
@@ -30,13 +34,16 @@ def test_memory_and_gate_run_in_parallel(monkeypatch):
         return {"memory_text": "- 记忆片段", "memory_hits": 1}
 
     class OverlapLLM:
+        def with_structured_output(self, schema, **_kw):
+            return self
+
         async def ainvoke(self, _prompt):
             gate_started.set()
             # 串行实现（先门后记忆）走到这里时记忆还没开跑 → 1s 超时断言红。
             # 事件由另一线程 set，阻塞本协程最多 1s，正常并行下几乎立即返回。
             assert mem_started.wait(timeout=1.0), \
                 "记忆未与安全门同时开跑（退回串行了）"
-            return type("R", (), {"content": '{"unsafe": false, "reason": ""}'})()
+            return GateVerdict(unsafe=False)
 
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: OverlapLLM())
     monkeypatch.setattr(MA, "load_memory_node", slow_memory)
@@ -62,9 +69,12 @@ def test_memory_failure_fails_fast_without_waiting_for_the_llm(monkeypatch):
     """记忆立即失败 → 节点**尽快**抛错，不陪 LLM 判定等满几秒。"""
 
     class SlowLLM:
+        def with_structured_output(self, schema, **_kw):
+            return self
+
         async def ainvoke(self, _prompt):
             await asyncio.sleep(5)          # 旧实现下要陪跑这 5 秒
-            return type("R", (), {"content": '{"unsafe": false}'})()
+            return GateVerdict(unsafe=False)
 
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: SlowLLM())
 
@@ -91,6 +101,9 @@ def test_outer_cancellation_cancels_the_running_children(monkeypatch):
     gate_saw_cancel = threading.Event()
 
     class SleepyLLM:
+        def with_structured_output(self, schema, **_kw):
+            return self
+
         async def ainvoke(self, _prompt):
             try:
                 await asyncio.sleep(30)

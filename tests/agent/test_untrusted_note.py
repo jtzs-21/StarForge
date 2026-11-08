@@ -5,6 +5,7 @@ import re
 
 import starforge.orchestration.agents as A
 import starforge.orchestration.multiagent as MA
+from starforge.core.structured import MemoryDecision
 from starforge.tools.contract import UNTRUSTED_NOTE
 
 
@@ -78,9 +79,12 @@ def test_memory_postprocess_prompt_has_the_rule(monkeypatch):
     captured = {}
 
     class FakeLLM:
+        def with_structured_output(self, schema, **_kw):
+            return self
+
         async def ainvoke(self, prompt):
             captured["prompt"] = prompt
-            return type("R", (), {"content": '{"save_type": "skip"}'})()
+            return MemoryDecision(save_type="skip")
 
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: FakeLLM())
 

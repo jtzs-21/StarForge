@@ -1,6 +1,8 @@
 """记忆链路已定位缺陷的回归测试（全部离线，假对象替掉 LLM / Milvus / Redis）。"""
 
 import asyncio
+import json
+
 import starforge.orchestration.multiagent as MA
 
 # ── 缺陷 1：memory_postprocess 生成的 topic 被丢弃 ─────────────────────────
@@ -8,13 +10,18 @@ import starforge.orchestration.multiagent as MA
 class _FakeLLM:
     def __init__(self, payload):
         self.payload = payload
+        self.schema = None
 
     def invoke(self, _prompt):
         return type("R", (), {"content": self.payload})()
 
+    def with_structured_output(self, schema, **_kw):
+        self.schema = schema
+        return self
+
     async def ainvoke(self, _prompt):
-        # 节点现在是 async、走 ainvoke（主图统一成异步之后）
-        return self.invoke(_prompt)
+        # 节点走 with_structured_output：把脚本里的 JSON 按 schema 校验
+        return self.schema.model_validate(json.loads(self.payload))
 
 def test_memory_postprocess_returns_topic(monkeypatch):
     """LLM 给的 topic 必须透传（丢了下游会现编主题，缓存失效/删除都漏）。"""

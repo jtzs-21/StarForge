@@ -4,7 +4,7 @@ import asyncio
 
 import httpx
 from langchain.agents import create_agent
-from langchain.agents.middleware import ToolCallLimitMiddleware
+from langchain.agents.middleware import ModelRetryMiddleware, ToolCallLimitMiddleware
 from langchain_deepseek import ChatDeepSeek
 
 from starforge.config import settings
@@ -154,9 +154,15 @@ _CELEB_MEMORY_FLOW = (
 )
 
 
+def _model_guard() -> list:
+    """模型调用的兜底链：一次抖动重试两次，仍失败才抛（由调用方决定怎么收场）。"""
+    return [ModelRetryMiddleware(max_retries=2, backoff_factor=1.5, on_failure="error")]
+
+
 def _build_middleware(enable_search: bool, route: str):
     """构建中间件链。搜索版 agent 加工具调用次数限制（防无限搜索拖慢响应）。"""
-    base = [safety_middleware, tool_monitor, usage_log, make_model_log(route)]
+    base = [safety_middleware, tool_monitor, usage_log, make_model_log(route),
+            *_model_guard()]
     if not enable_search:
         return base
     return [
@@ -272,7 +278,8 @@ def build_memory_creator():
     return create_agent(
         model=model,
         tools=[memory_save],
-        middleware=[safety_middleware, tool_monitor, make_model_log("memory_creator")],
+        middleware=[safety_middleware, tool_monitor, make_model_log("memory_creator"),
+                    *_model_guard()],
         system_prompt=(
             "你是记忆创建专家。用户会给你一段研究回答，请**压缩成精炼摘要**后存入记忆库。\n"
             "务必保留：核心结论、关键数据、重要发现；能覆盖问题即可，**不要过度展开**。\n"
@@ -290,7 +297,8 @@ def build_memory_updater():
     return create_agent(
         model=model,
         tools=[memory_save, memory_search],
-        middleware=[safety_middleware, tool_monitor, make_model_log("memory_updater")],
+        middleware=[safety_middleware, tool_monitor, make_model_log("memory_updater"),
+                    *_model_guard()],
         system_prompt=(
             "你是记忆更新专家。用户会给你旧记忆和新内容。\n"
             "请把两者**合并**成一个更完整、更精炼的版本：保留旧记忆的重要信息，"

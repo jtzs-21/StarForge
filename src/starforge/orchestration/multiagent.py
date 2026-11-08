@@ -41,6 +41,7 @@ from starforge.orchestration.agents import (
     OBSERVER_PROMPT,
     _build_llm,
     _build_middleware,
+    _model_guard,
     build_celebrity,
     build_data_researcher,
     build_observer,
@@ -1465,7 +1466,7 @@ def _build_team_graph():
         system_prompt=_SUPERVISOR_PROMPT,
         state_schema=TeamState,
         middleware=[_SupervisorContext(), JevFastPath(), _HandoffCap(),
-                    make_model_log("supervisor")],
+                    make_model_log("supervisor"), *_model_guard()],
         name="supervisor",
     )
 

@@ -8,7 +8,7 @@ import threading
 from functools import lru_cache
 
 import redis
-from openai import OpenAI
+from langchain.embeddings import init_embeddings
 
 from starforge.config import settings
 
@@ -78,28 +78,32 @@ SEMANTIC_PREFIX = "semantic:"
 
 _SCAN_COUNT = 500
 
-_embed_client = None
+_embed_model = None
 _embed_lock = threading.Lock()
 
 
-def _get_embed_client() -> OpenAI:
-    """懒加载 embedding 客户端（双检锁，线程安全）。"""
-    global _embed_client
-    if _embed_client is None:
+def _get_embed_model():
+    """懒加载 embedding 模型（双检锁，线程安全）。"""
+    global _embed_model
+    if _embed_model is None:
         with _embed_lock:
-            if _embed_client is None:
-                _embed_client = OpenAI(
+            if _embed_model is None:
+                # DashScope 走 OpenAI 兼容口，但它不吃 token 数组：必须关掉
+                # 本地分词（check_embedding_ctx_length），否则请求直接被拒。
+                _embed_model = init_embeddings(
+                    settings.embedding_model,
+                    provider="openai",
                     api_key=settings.embedding_api_key,
                     base_url=settings.embedding_base_url,
+                    check_embedding_ctx_length=False,
                 )
-    return _embed_client
+    return _embed_model
 
 
 @lru_cache(maxsize=512)
 def _embed_cached(query: str) -> tuple[float, ...]:
     """带进程内记忆化的 embedding。"""
-    resp = _get_embed_client().embeddings.create(model=settings.embedding_model, input=query)
-    return tuple(resp.data[0].embedding)
+    return tuple(_get_embed_model().embed_query(query))
 
 
 def _embed(query: str) -> list[float]:

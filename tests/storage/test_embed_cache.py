@@ -5,20 +5,16 @@ import starforge.core.cache as C
 
 @pytest.fixture
 def fake_client(monkeypatch):
-    """替掉 embedding 客户端，记录每次调用的输入。"""
+    """替掉 embedding 模型，记录每次调用的输入。"""
     seen: list[str] = []
 
     class FakeEmbeddings:
-        @staticmethod
-        def create(**kw):
-            seen.append(kw["input"])
+        def embed_query(self, text):
+            seen.append(text)
             # 向量内容与文本长度挂钩，便于验证"不同文本拿到不同向量"
-            return type("R", (), {"data": [type("D", (), {"embedding": [len(kw["input"])] * 4})()]})()
+            return [len(text)] * 4
 
-    class FakeClient:
-        embeddings = FakeEmbeddings()
-
-    monkeypatch.setattr(C, "_embed_client", FakeClient())
+    monkeypatch.setattr(C, "_embed_model", FakeEmbeddings())
     C._embed_cached.cache_clear()
     yield seen
     C._embed_cached.cache_clear()

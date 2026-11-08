@@ -63,29 +63,26 @@ def test_get_redis_returns_single_instance(monkeypatch):
     assert len({id(x) for x in got}) == 1
 
 
-def test_embed_client_created_once(monkeypatch):
-    """并发首次调用 _embed 只应创建一个 OpenAI 客户端（调用本身被假客户端吸收）。"""
+def test_embed_model_created_once(monkeypatch):
+    """并发首次调用 _embed 只应创建一个 embedding 模型（调用本身被假模型吸收）。"""
     import starforge.core.cache as C
 
     created = []
 
-    class FakeResp:
-        data = [type("D", (), {"embedding": [0.1, 0.2]})()]
-
-    class FakeOpenAI:
-        def __init__(self, **k):
-            time.sleep(_SLOW)       # 模拟真实客户端构造耗时，撑开竞态窗口
+    class FakeEmbeddings:
+        def __init__(self, *a, **kw):
+            time.sleep(_SLOW)       # 模拟真实模型构造耗时，撑开竞态窗口
             created.append(1)
-            self.embeddings = type("E", (), {
-                "create": staticmethod(lambda **kw: FakeResp()),
-            })()
+
+        def embed_query(self, _text):
+            return [0.1, 0.2]
 
     C._embed_cached.cache_clear()   # lru_cache 跨测试存活，先清干净
-    monkeypatch.setattr(C, "_embed_client", None)
-    monkeypatch.setattr(C, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr(C, "_embed_model", None)
+    monkeypatch.setattr(C, "init_embeddings", lambda *a, **kw: FakeEmbeddings())
 
     seq = itertools.count()          # _hammer 只传 fn()，用闭包给每次调用一个不同文本
     got = _hammer(lambda: C._embed(f"测试文本{next(seq)}"), n=8)
-    assert len(created) == 1, f"OpenAI 客户端被创建了 {len(created)} 次，期望 1 次"
+    assert len(created) == 1, f"embedding 模型被创建了 {len(created)} 次，期望 1 次"
     assert all(g == [0.1, 0.2] for g in got)
     C._embed_cached.cache_clear()

@@ -74,20 +74,13 @@ def test_mem0_embedding_routed_through_our_cache(monkeypatch):
     import starforge.core.cache as C
     import starforge.sources.memory as M
 
-    class _FakeEmbeddings:
-        def __init__(self, owner):
-            self.owner = owner
-
-        def create(self, *, model, input):
-            self.owner.calls += 1
-            return SimpleNamespace(
-                data=[SimpleNamespace(embedding=[1.0, 0.0, 0.0])]
-            )
-
     class _FakeEmbedClient:
         def __init__(self):
             self.calls = 0
-            self.embeddings = _FakeEmbeddings(self)
+
+        def embed_query(self, _text):
+            self.calls += 1
+            return [1.0, 0.0, 0.0]
 
     class _FakeMemory:
         class _Emb:
@@ -102,7 +95,7 @@ def test_mem0_embedding_routed_through_our_cache(monkeypatch):
     monkeypatch.setattr(M, "_ensure_collection", lambda _client: None)
     monkeypatch.setattr(M.Memory, "from_config",
                         staticmethod(lambda _cfg: _FakeMemory()))
-    monkeypatch.setattr(C, "_get_embed_client", lambda: client)
+    monkeypatch.setattr(C, "_embed_model", client)
 
     C._embed_cached.cache_clear()
     M.reset_memory()

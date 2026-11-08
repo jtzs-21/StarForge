@@ -178,7 +178,8 @@ def test_the_expert_receives_no_team_state(monkeypatch):
 
 
 def test_an_empty_context_means_the_expert_sees_nothing_else():
-    assert MA._run_expert.__defaults__ == ("",), MA._run_expert.__defaults__
+    """context 缺省是空串；第二个缺省位是本轮的运行上下文（内部注入，不是给专家的输入）。"""
+    assert MA._run_expert.__defaults__ == ("", None), MA._run_expert.__defaults__
 
 
 # ── 合成 ──────────────────────────────────────────────────────────────────

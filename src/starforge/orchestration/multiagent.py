@@ -1,5 +1,4 @@
 import asyncio
-import contextvars
 import logging
 import operator
 import re
@@ -27,6 +26,7 @@ from langchain.agents.middleware import AgentState as LibraryAgentState
 from langchain.agents.middleware import AgentMiddleware, hook_config
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
+from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
@@ -36,6 +36,7 @@ from pydantic import BaseModel, Field
 from typing_extensions import NotRequired
 
 from starforge.orchestration import jev_router
+from starforge.orchestration.runcontext import TeamContext
 from starforge.orchestration.agents import (
     DATA_RESEARCHER_PROMPT,
     OBSERVER_PROMPT,
@@ -191,19 +192,8 @@ def _history_text(state) -> str:
 
 
 
-# 「记忆回答版」开关：专家是按名字预先构建的单例，`memory_high` 又是**每轮**才定的，
-# 绑不进闭包 —— 只能由 `team_node` 放进上下文、专家侧的 `_memory_variant` 读。
-_MEMORY_MODE: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "sf_memory_mode", default=False)
-
-# 本轮记忆的**紧凑切片**（给"总指挥忘了填 context"时兜底用）。
-_MEMORY_SLICE: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "sf_memory_slice", default="")
-
-# 本轮专家用过的工具名：`team_node` 开一轮清一次，`_run_expert` 往里加。
-# 沉淀判据靠它 —— 产品规则：**命中记忆且没联网才不沉淀**，只要联网过就存。
-_USED_TOOLS: contextvars.ContextVar[set | None] = contextvars.ContextVar(
-    "sf_used_tools", default=None)
+# 每轮的身份（记忆版开关、记忆切片、专家用过的工具）随 `context=` 传进团队图，
+# 工具与中间件从 `runtime.context` 读 —— 不再用模块级 contextvars 兜这一层。
 
 # "联网"就是这两个工具；observe_sky / nasa_* 是本地或自家 API，不算。
 _WEB_TOOL_NAMES = frozenset({"search_web", "fetch_web_page"})
@@ -1176,27 +1166,25 @@ def _read_transcript(messages: list) -> list[dict]:
 _PART_FAILED = "（这一部分没能查到结果）"
 
 
-async def _run_expert(worker: str, task: str, context: str = "") -> str:
-    """跑**一位**专家，返回它的正文。
-
-    ⚠️ 标准 supervisor 范式的要求：专家能拿到的**全部**输入就是 `task` 和 `context`。
-    这里不再从团队状态里读 request / 记忆 / 对话历史 —— 那等于让上下文绕过总指挥的决策。
-    """
+async def _run_expert(worker: str, task: str, context: str = "",
+                      ctx: TeamContext | None = None) -> str:
+    """跑**一位**专家，返回它的正文。"""
     agent = _TEAM_WORKERS.get(worker)
     if agent is None:
         logger.warning("[team] 没有名为 %s 的专家", worker)
         return _PART_FAILED
+    ctx = ctx or TeamContext()
     # 总指挥常留空，补几条最相关的；不让专家自己搜是因为一轮工具往返要多花 2~5s。
     context = (context or "").strip()
     if not context:
-        context = _fallback_context(_MEMORY_SLICE.get())
+        context = _fallback_context(ctx.memory_slice)
         if context:
             logger.info("[team] 总指挥没给 context，按记忆切片兜底 %d 条",
                         context.count("\n- ") + 1)
     logger.info("[team] 交给 %s：task %d 字 / context %d 字",
                 worker, len(task or ""), len(context))
     # 记忆版只在**真的拿到记忆**时才开：否则一个没有工具的专家对着空 context 硬答。
-    from_memory = bool(_MEMORY_MODE.get()) and bool((context or "").strip())
+    from_memory = bool(ctx.memory_mode) and bool((context or "").strip())
     try:
         out = await agent.ainvoke({
             "messages": [],
@@ -1209,12 +1197,10 @@ async def _run_expert(worker: str, task: str, context: str = "") -> str:
         logger.warning("[team] %s 失败：%s", worker, exc)
         return _PART_FAILED
     # 记下这位专家实际用过的工具 —— 沉淀判据看"有没有联网"，不看记忆命中度
-    bucket = _USED_TOOLS.get()
-    if bucket is not None:
-        for m in out.get("messages") or []:
-            name = getattr(m, "name", "") or ""
-            if name:
-                bucket.add(name)
+    for m in out.get("messages") or []:
+        name = getattr(m, "name", "") or ""
+        if name:
+            ctx.used_tools.add(name)
     return (out["messages"][-1].content or "").strip()
 
 
@@ -1223,7 +1209,8 @@ def _worker_tool(worker: str, description: str):
     tool_name = f"transfer_to_{worker}"
 
     @tool(tool_name, description=description)
-    async def _call(task: str, context: str = "") -> str:
+    async def _call(task: str, runtime: ToolRuntime[TeamContext],
+                    context: str = "") -> str:
         """把任务交给该专家。
 
         Args:
@@ -1231,7 +1218,7 @@ def _worker_tool(worker: str, description: str):
             context: **你**决定交给它的背景（相关记忆、前一轮结论里的关键数据）。
                 不填它就只看得到 task —— 给多少上下文由你定。
         """
-        return await _run_expert(worker, task, context)
+        return await _run_expert(worker, task, context, runtime.context)
 
     return _call
 
@@ -1423,7 +1410,7 @@ class JevFastPath(AgentMiddleware):
         if jev_router.fastpath_mode() == "shadow":
             self._log_shadow(request.state, reply)
             return handler(request)
-        return self._synthesize(request.state, reply)
+        return self._synthesize(request.state, reply, request.runtime.context)
 
     async def awrap_model_call(self, request, handler):
         reply = jev_fast_reply(request.state, request.messages)
@@ -1432,7 +1419,7 @@ class JevFastPath(AgentMiddleware):
         if jev_router.fastpath_mode() == "shadow":
             self._log_shadow(request.state, reply)
             return await handler(request)
-        return self._synthesize(request.state, reply)
+        return self._synthesize(request.state, reply, request.runtime.context)
 
     @staticmethod
     def _log_shadow(state, reply: dict) -> None:
@@ -1440,12 +1427,12 @@ class JevFastPath(AgentMiddleware):
                     timing_prefix(*state_ids(state)), reply["worker"])
 
     @staticmethod
-    def _synthesize(state, reply: dict) -> AIMessage:
+    def _synthesize(state, reply: dict, ctx: TeamContext | None = None) -> AIMessage:
         logger.info("%s jev_fastpath 0.00s（顶替首调 → transfer_to_%s）",
                     timing_prefix(*state_ids(state)), reply["worker"])
         args: dict = {"task": reply["task"]}
         # 快路径不经过 LLM，context 只能在这里补，否则专家永远拿不到记忆。
-        context = _fallback_context(_MEMORY_SLICE.get())
+        context = _fallback_context((ctx or TeamContext()).memory_slice)
         if context:
             args["context"] = context
             logger.info("[team] jev 快路径带上记忆切片 %d 条", context.count("\n- ") + 1)
@@ -1467,6 +1454,7 @@ def _build_team_graph():
         state_schema=TeamState,
         middleware=[_SupervisorContext(), JevFastPath(), _HandoffCap(),
                     make_model_log("supervisor"), *_model_guard()],
+        context_schema=TeamContext,
         name="supervisor",
     )
 
@@ -1482,10 +1470,8 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     # 专家手里的 `personal_memory_search` 要按用户隔离，而专家是按名字预先构建的
     # 单例 —— 只能把本轮用户放进上下文，团队跑完立即复位。
     memory_token = set_memory_user(state.user_id)
-    memory_mode_token = _MEMORY_MODE.set(_use_memory_agent(state))
-    memory_slice_token = _MEMORY_SLICE.set(state.memory_text or "")
-    used_tools: set[str] = set()
-    used_tools_token = _USED_TOOLS.set(used_tools)
+    ctx = TeamContext(memory_mode=_use_memory_agent(state),
+                      memory_slice=state.memory_text or "")
     try:
         result = await _team_graph.ainvoke(
             {
@@ -1503,12 +1489,10 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
                 "safety_verdict": state.safety_verdict,
             },
             {**config, "recursion_limit": TEAM_RECURSION_LIMIT},
+            context=ctx,
         )
     finally:
         reset_memory_user(memory_token)
-        _MEMORY_MODE.reset(memory_mode_token)
-        _MEMORY_SLICE.reset(memory_slice_token)
-        _USED_TOOLS.reset(used_tools_token)
     messages = result.get("messages", [])
     records = _read_transcript(messages)
     workers = [r["worker"] for r in records]
@@ -1520,7 +1504,7 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
                       "worker": r["worker"], "request": r["task"]} for r in records],
         "subtask_answers": [r["answer"] for r in records],
         "declared_parts": _declared_parts_of(records),
-        "used_tools": sorted(used_tools),
+        "used_tools": sorted(ctx.used_tools),
         "answer": _supervisor_final(messages),
     }
 

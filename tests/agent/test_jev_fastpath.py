@@ -78,9 +78,10 @@ def test_fast_reply_reads_pydantic_agent_state():
 # ── middleware 的短路行为 ──────────────────────────────────────────────────
 
 class _Req:
-    def __init__(self, state, messages):
+    def __init__(self, state, messages, ctx=None):
         self.state = state
         self.messages = messages
+        self.runtime = type("R", (), {"context": ctx if ctx is not None else MA.TeamContext()})()
 
 
 def test_wrap_short_circuits_with_hint_and_calls_handler_without():
@@ -112,13 +113,10 @@ def test_synthesize_carries_memory_slice_as_context():
     这条路径不经过 LLM，提示词里"单部分也要填 context"对它完全不生效：
     线上日志里"总指挥没给 context"绝大多数就是这条路径造成的。
     """
-    token = MA._MEMORY_SLICE.set(
-        "- [记忆] 木星大红斑东西长约 24000 公里\n- [记忆] 风速约 430 公里/小时")
-    try:
-        msg = MA.JevFastPath._synthesize({"request_id": "r", "thread_id": "t"},
-                                         {"worker": "researcher", "task": "大红斑多大"})
-    finally:
-        MA._MEMORY_SLICE.reset(token)
+    ctx = MA.TeamContext(memory_slice=(
+        "- [记忆] 木星大红斑东西长约 24000 公里\n- [记忆] 风速约 430 公里/小时"))
+    msg = MA.JevFastPath._synthesize({"request_id": "r", "thread_id": "t"},
+                                     {"worker": "researcher", "task": "大红斑多大"}, ctx)
     args = msg.tool_calls[0]["args"]
     assert args["task"] == "大红斑多大"
     assert "24000" in args["context"], f"快路径没把记忆带上: {args}"
@@ -126,12 +124,9 @@ def test_synthesize_carries_memory_slice_as_context():
 
 def test_synthesize_omits_context_without_memory():
     """没有可给的记忆就别塞空串 —— 空 context 与不填等价，但会多占 token。"""
-    token = MA._MEMORY_SLICE.set("")
-    try:
-        msg = MA.JevFastPath._synthesize({"request_id": "r", "thread_id": "t"},
-                                         {"worker": "observer", "task": "看土星"})
-    finally:
-        MA._MEMORY_SLICE.reset(token)
+    msg = MA.JevFastPath._synthesize({"request_id": "r", "thread_id": "t"},
+                                     {"worker": "observer", "task": "看土星"},
+                                     MA.TeamContext())
     assert "context" not in msg.tool_calls[0]["args"]
 
 

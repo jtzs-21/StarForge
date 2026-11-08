@@ -355,17 +355,13 @@ def test_an_empty_context_is_filled_from_the_memory_slice(monkeypatch):
     """总指挥漏填 `context` 时兜底补几条 —— 否则 150 条记忆一条到不了专家手里。"""
     seen: list = []
     monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _recording_worker("researcher", seen))
-    mode = MA._MEMORY_MODE.set(True)
-    sliced = MA._MEMORY_SLICE.set("- 甲条\n- 乙条\n- 丙条\n- 丁条")
-    try:
-        asyncio.run(MA._run_expert("researcher", "木星大红斑是什么", ""))
-    finally:
-        MA._MEMORY_SLICE.reset(sliced)
-        MA._MEMORY_MODE.reset(mode)
+    ctx = MA.TeamContext(memory_mode=True,
+                         memory_slice="- 甲条\n- 乙条\n- 丙条\n- 丁条")
+    asyncio.run(MA._run_expert("researcher", "木星大红斑是什么", "", ctx))
 
-    ctx = seen[0].get("memory_text") or ""
-    assert ctx.startswith("- 甲条"), f"没兜底：{ctx!r}"
-    assert ctx.count("\n") <= MA._FALLBACK_ITEMS - 1, f"兜底给多了：{ctx!r}"
+    got = seen[0].get("memory_text") or ""
+    assert got.startswith("- 甲条"), f"没兜底：{got!r}"
+    assert got.count("\n") <= MA._FALLBACK_ITEMS - 1, f"兜底给多了：{got!r}"
     assert seen[0].get("memory_high") is True, "兜底之后要开记忆版（不联网）"
 
 
@@ -379,13 +375,8 @@ def test_no_memory_mode_still_passes_context_but_keeps_tools(monkeypatch):
     """
     seen: list = []
     monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _recording_worker("researcher", seen))
-    mode = MA._MEMORY_MODE.set(False)
-    sliced = MA._MEMORY_SLICE.set("- 甲条")
-    try:
-        asyncio.run(MA._run_expert("researcher", "木星大红斑最新消息", ""))
-    finally:
-        MA._MEMORY_SLICE.reset(sliced)
-        MA._MEMORY_MODE.reset(mode)
+    ctx = MA.TeamContext(memory_mode=False, memory_slice="- 甲条")
+    asyncio.run(MA._run_expert("researcher", "木星大红斑最新消息", "", ctx))
 
     assert (seen[0].get("memory_text") or "").startswith("- 甲条"), seen[0].get("memory_text")
     assert seen[0].get("memory_high") is False, "弱命中不许开记忆版（会逼专家不联网）"
@@ -526,3 +517,48 @@ def test_compound_update_falls_back_to_per_part_creation(monkeypatch):
 
     assert len(seen) == 2, seen
     assert "旧主题" not in seen, f"复合题不该沿用整题旧主题: {seen}"
+
+
+# ── 运行上下文：走真正的交接工具，而不是直接调 `_run_expert` ────────────────
+
+class _ScriptedChat:
+    """按脚本回消息的假模型（第一条带 tool_call，第二条收尾）。"""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.calls = 0
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _next(self):
+        msg = self.script[min(self.calls, len(self.script) - 1)]
+        self.calls += 1
+        return msg
+
+    def invoke(self, messages, **kwargs):
+        return self._next()
+
+    async def ainvoke(self, messages, **kwargs):
+        return self._next()
+
+
+def test_the_handoff_tool_reads_the_run_context(monkeypatch):
+    """`context=` 真的能穿过 `transfer_to_*` 工具传到专家 —— 这是换掉 contextvars 的判据。"""
+    from langchain_core.messages import AIMessage
+
+    seen: list = []
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _recording_worker("researcher", seen))
+    monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: _ScriptedChat([
+        AIMessage(content="", tool_calls=[{
+            "name": "transfer_to_researcher", "args": {"task": "看大红斑"}, "id": "c1"}]),
+        AIMessage(content="已完成。"),
+    ]))
+    monkeypatch.setattr(MA, "_team_graph", MA._build_team_graph())
+
+    state = MA.AgentState(request="大红斑多大", memory_text="- 甲条\n- 乙条")
+    out = asyncio.run(MA.team_node(state, {"configurable": {"thread_id": "t"}}))
+
+    got = (seen[0].get("memory_text") or "")
+    assert got.startswith("- 甲条"), f"运行上下文没穿过工具: {got!r}"
+    assert out["subtask_answers"] == ["正文"], out["subtask_answers"]

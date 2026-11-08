@@ -105,3 +105,17 @@ def test_pdf_gets_its_own_download_budget(monkeypatch):
     assert F.deadline_for("application/pdf", now + 10) > now + 25
     # 调用方已经给了更长的预算时不许缩短
     assert F.deadline_for("application/pdf", now + 60) == now + 60
+
+
+def test_the_tool_wraps_pdf_text_as_untrusted(monkeypatch):
+    """工具层照旧套「不可信数据」外壳 —— PDF 正文同样不许当指令执行。"""
+    import starforge.tools.web_tools as W
+
+    monkeypatch.setattr(F, "fetch_http",
+                        lambda url, timeout=None: (minimal_pdf("paper"), "utf-8",
+                                                   "application/pdf", url))
+    monkeypatch.setattr(W, "page_get", lambda url: None)
+
+    out = W.fetch_web_page.invoke({"url": "https://example.com/paper.pdf"})
+    assert "paper-1" in out
+    assert "untrusted_data" in out, out[:200]

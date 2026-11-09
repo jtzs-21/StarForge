@@ -624,33 +624,162 @@ class _TraceCtx:
         self.M = __import__("starforge.middleware.logger", fromlist=["x"])
         self.run_trees = run_trees
         self.lsctx = lsctx
+        # `_GLOBAL_TRACING_ENABLED` 是模块级全局：fail-closed 会把它置 False，
+        # 不还原就会让后面的测试以为追踪整体关着。
+        monkeypatch.setattr(lsctx, "_GLOBAL_TRACING_ENABLED", None)
         monkeypatch.setenv("LANGSMITH_TRACING", "true")
+        # conftest 为了不让测试外传把 LANGCHAIN_TRACING_V2 钉成 false，
+        # 而 SDK 的 tracing_is_enabled() **先读它**、命中了就不再降级到
+        # LANGSMITH_TRACING。要测"开启态"必须两处一致。
+        monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
         monkeypatch.setenv("LANGSMITH_API_KEY", "test-key")
+        # `langsmith.utils.get_env_var` 带 lru_cache：别的测试文件先跑过，
+        # 缓存里就留着那时的 "false"，改环境变量也不会失效。清掉再断言。
+        try:
+            from langsmith.utils import get_env_var
+
+            get_env_var.cache_clear()
+        except (ImportError, AttributeError):
+            pass
         monkeypatch.setattr(self.M, "_tracing_configured", False)
         monkeypatch.setattr(self.M, "_TRACING_ACTIVE", False)
 
     def reset(self):
         self.M._TRACING_ACTIVE = False
         self.M._tracing_configured = False
+        # `_disable_upstream_tracing()` 会直接写 `os.environ`（真实生产需要），
+        # 而 monkeypatch 只管得着自己 set 的那一次。这里手工还原，否则后面
+        # 的测试会以为追踪整体关着。
+        import os
+
+        os.environ["LANGSMITH_TRACING"] = "false"
+        try:
+            from langsmith.utils import get_env_var
+
+            get_env_var.cache_clear()      # 别让 false 留在 lru_cache 里
+        except (ImportError, AttributeError):
+            pass
 
 
-def test_configure_tracing_wires_every_tracer_entry_point(monkeypatch):
-    """SDK 有多个入口，各自被不同代码读取；少接一条就有一条路径裸传。
+def test_traceable_redacts_when_running_in_a_separate_task(monkeypatch):
+    """在**新 task** 里跑 `@traceable`，拦真正待发送的 payload，确认正文被脱敏。
 
-    - `run_trees._CLIENT`  → `RunTree.get_cached_client()`（LangChain tracer）
-    - `_context._CLIENT`   → `@traceable`（memory.save / cache.* 用它）
+    为什么必须换 task：`_context._CLIENT` 是 ContextVar，而 `configure_tracing()`
+    在 lifespan 那个 task 里 set —— 请求 task 是它的兄弟，拿不到这个值。在同一个
+    上下文里断言 `_CLIENT.get()` 等于自证，区分不了"这条入口有用"和"它是摆设"。
+
+    这条同时是**对照实验的另一半**：证明了生产形态下（新 task）脱敏仍然生效。
     """
+    import asyncio
+    import json
+
+    import langsmith.run_trees as rt_mod
+    from langsmith import traceable
+
     ctx = _TraceCtx(monkeypatch)
+    sent: list[dict] = []
+    import requests
+
+    monkeypatch.setattr(requests.Session, "request", lambda self, *a, **k: None)
+    _silence_sends(monkeypatch)
+
+    # 同步地跑发送那一步，绕开 SDK 的后台线程单例（见对照组测试里的说明）
+    def _capture_post(self, exclude_child_runs=True):
+        out = self.client._run_transform(self._get_dicts_safe(), copy=False)
+        sent.append(dict(out))
+
+    monkeypatch.setattr(rt_mod.RunTree, "post", _capture_post)
+    secret = "生产形态下的秘密正文ABC"
+
+    async def _in_new_task():
+        @traceable(name="probe_new_task")
+        def f(x):
+            return secret
+
+        return f({"prompt": secret})
+
     try:
         assert ctx.M.configure_tracing() is True
-        for name, client in (
-            ("run_trees._CLIENT", ctx.run_trees._CLIENT),
-            ("_context._CLIENT", ctx.lsctx._CLIENT.get()),
-        ):
-            assert callable(getattr(client, "_anonymizer", None)), \
-                f"{name} 没有挂上带脱敏的 client"
+        # 关键：在新 task 里跑，模拟请求处理协程
+        asyncio.run(_in_new_task())
     finally:
         ctx.reset()
+
+    assert sent, "新 task 里没有产生任何待发送 payload"
+    blob = json.dumps(sent, ensure_ascii=False, default=str)
+    assert secret not in blob, "新 task（生产形态）下正文原样出现在待发送内容里"
+    assert "<str[" in blob, f"看起来脱敏根本没跑：{blob[:200]}"
+
+
+@pytest.mark.parametrize("entry", ["run_trees", "context", "none"])
+def test_which_entry_point_actually_redacts(monkeypatch, entry):
+    """对照实验：分别只保留一条入口，看 `@traceable` 的正文是否仍被脱敏。
+
+    实测结论（与读源码一致）：
+
+    - `run_trees._CLIENT`   —— 有效；
+    - `_context._CLIENT`    —— 有效（同一上下文内）；
+    - `_context._GLOBAL_CLIENT` —— **运行期赋值是空转**：它只在
+      `run_trees.py` 的 `_CLIENT = _context._GLOBAL_CLIENT` 被 **import 时读一次**，
+      之后没有任何代码再读它。所以这一条不在对照里 —— 单独设它，正文裸传。
+
+    这条测试的意义就是区分"某条入口有用"和"它只是摆设"：只断言
+    `_CLIENT.get()` 不是 None 是自证，区分不了。
+    """
+    import asyncio
+    import json
+
+    from langsmith import Client, traceable
+
+    ctx = _TraceCtx(monkeypatch)
+    sent: list[dict] = []
+    import langsmith.client as cl
+    import langsmith.run_trees as rt_mod
+    import requests
+
+    monkeypatch.setattr(requests.Session, "request", lambda self, *a, **k: None)
+    client = Client(anonymizer=ctx.M._anonymize, api_key="k")
+
+    # 把 RunTree.post() 换成**同步**跑 `_run_transform`：不依赖 SDK 的后台
+    # 发送线程（那是模块级单例，别的测试文件已经把它起起来了，换 client 也
+    # 不会重建），而且断言的正是脱敏发生的那一步。
+    def _capture_post(self, exclude_child_runs=True):
+        out = self.client._run_transform(self._get_dicts_safe(), copy=False)
+        sent.append(dict(out))
+
+    monkeypatch.setattr(rt_mod.RunTree, "post", _capture_post)
+
+    # 关掉两条有效入口，再按参数只打开一条
+    monkeypatch.setattr(ctx.run_trees, "_CLIENT", None)
+    monkeypatch.setattr(ctx.lsctx, "_GLOBAL_CLIENT", None)
+    ctx.lsctx._CLIENT.set(None)
+    if entry == "run_trees":
+        ctx.run_trees._CLIENT = client
+    elif entry == "context":
+        ctx.lsctx._CLIENT.set(client)
+
+    async def go():
+        @traceable(name=f"probe_{entry}")
+        def f(x):
+            return "SECRET"
+
+        f({"prompt": "SECRET"})
+        for _ in range(20):
+            await asyncio.sleep(0.05)
+            if sent:
+                break
+
+    try:
+        asyncio.run(go())
+    finally:
+        ctx.reset()
+
+    blob = json.dumps(sent, ensure_ascii=False, default=str)
+    assert sent, f"入口={entry} 时没有产生待发送内容"
+    if entry == "none":
+        assert "SECRET" in blob, "一条入口都没设却仍然脱敏了？对照实验失效"
+    else:
+        assert "SECRET" not in blob, f"只设 {entry} 时正文裸传: {blob[:120]}"
 
 
 def test_configure_tracing_fails_closed_when_a_hook_is_missing(monkeypatch):
@@ -668,6 +797,29 @@ def test_configure_tracing_fails_closed_when_a_hook_is_missing(monkeypatch):
         assert not hasattr(ctx.run_trees, "_CLIENT"), "setattr 凭空造了属性"
     finally:
         ctx.run_trees._CLIENT = real
+        ctx.reset()
+
+
+def test_fail_closed_also_switches_off_the_sdk(monkeypatch):
+    """只关我们自己的标志不够 —— LangChain 的 tracer 看的是 SDK 自己的开关。
+
+    关不干净时 SDK 照常建 run，`run_trees._CLIENT` 又是 None，
+    `get_cached_client()` 会懒建一个**没挂 anonymizer** 的默认 client，
+    正文照样上传，日志却写着"追踪不启用"。
+    """
+    from langsmith.utils import tracing_is_enabled
+
+    ctx = _TraceCtx(monkeypatch)
+    real = ctx.run_trees._CLIENT
+    delattr(ctx.run_trees, "_CLIENT")
+    try:
+        assert ctx.M.configure_tracing() is False
+        assert ctx.M.tracing_active() is False
+        assert tracing_is_enabled() is False, "SDK 侧仍然认为追踪是开着的"
+        assert ctx.lsctx._GLOBAL_TRACING_ENABLED is False
+    finally:
+        ctx.run_trees._CLIENT = real
+        ctx.lsctx._GLOBAL_TRACING_ENABLED = None
         ctx.reset()
 
 

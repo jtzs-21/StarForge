@@ -604,20 +604,21 @@ def _anonymizer_attached(client) -> bool:
 
 
 def _install_traced_client(client) -> list[str]:
-    """把带脱敏的 client 装到 tracer 真正读取的**每一个**位置上。
+    """把带脱敏的 client 装到 tracer 读取的各个位置上。
 
-    SDK 里有三个独立入口，各自由不同代码读取（读源码确认）：
+    **三条入口并不平等**（读 SDK 源码 + 对照实验确认，见
+    `test_which_entry_point_actually_redacts`）：
 
-    - `langsmith.run_trees._CLIENT` —— `RunTree.get_cached_client()` 读它，
-      LangChain 的 tracer 走这条；
-    - `langsmith._internal._context._CLIENT`（ContextVar）—— `@traceable`
-      通过 `langsmith_extra.get("client") or _context._CLIENT.get()` 读它；
-    - `langsmith._internal._context._GLOBAL_CLIENT` —— 新建 RunTree 时的初值。
+    - `run_trees._CLIENT` —— 有效。`RunTree` 拿不到 client 时走
+      `get_cached_client()` 读它；LangChain 的 tracer 也走这条。
+    - `_context._CLIENT`（ContextVar）—— 有效，但**只在同一上下文里**。
+      `configure_tracing()` 跑在 lifespan 那个 task 里，请求 task 是兄弟；
+      `asyncio.create_task` 会复制上下文，所以生产上通常也拿得到。
+    - `_context._GLOBAL_CLIENT` —— **运行期赋值是空转**。整个包只有
+      `run_trees.py: _CLIENT = _context._GLOBAL_CLIENT` 一处读它，那是
+      **import 时求值一次**。单独设它，正文裸传（实测）。
 
-    只装前者的话，被 `@traceable` 包裹的函数（memory.save / cache.* 等）会
-    悄悄用回默认 client，**正文原样上传**而日志仍写着"不外传"。
-
-    返回实际装上的位置名；调用方据此判断是否真的接上了。
+    保留三处是为了对上游变更做纵深防御，但**清理时绝不能删有效的那两条**。
     """
     installed: list[str] = []
     try:
@@ -645,11 +646,42 @@ def _install_traced_client(client) -> list[str]:
     return installed
 
 
+def _disable_upstream_tracing() -> None:
+    """把我们这一侧失败**同步到 SDK 那一侧**：让它自己也别再建 run。
+
+    只把 `_TRACING_ACTIVE` 置 False 是不够的：LangChain 的 tracer 不看我们的
+    标志，它走 `langsmith.utils.tracing_is_enabled()`，判据是
+    `_context._GLOBAL_TRACING_ENABLED`（contextvar 覆盖之后）再退回
+    `LANGSMITH_TRACING` 环境变量。两处都不动的话，SDK 照常建 run，而
+    `run_trees._CLIENT` 仍是 None —— `get_cached_client()` 会**懒建一个没挂
+    anonymizer 的默认 client**，正文照样上传，日志却写着"追踪不启用"。
+
+    `_GLOBAL_TRACING_ENABLED` 比环境变量先被检查，设它最有效；环境变量一并
+    改掉，防止别处重新读取。
+
+    环境变量只在**当前仍然为 true** 时才改，避免把调用方原本没开的状态也
+    写成一堆 `false`（那会让测试之间互相污染，也难以判断是谁改的）。
+    """
+    try:
+        import langsmith._internal._context as _lsctx
+
+        _lsctx._GLOBAL_TRACING_ENABLED = False
+        # contextvar 版本覆盖当前上下文里的判断
+        if hasattr(_lsctx, "_TRACING_ENABLED"):
+            _lsctx._TRACING_ENABLED.set(False)
+    except Exception as exc:
+        logger.warning("[trace] 无法关闭 SDK 侧追踪开关: %s", exc)
+    for var in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2", "LANGCHAIN_TRACING"):
+        if (os.environ.get(var) or "").strip().lower() == "true":
+            os.environ[var] = "false"
+
+
 def configure_tracing() -> bool:
     """按环境变量决定是否开启 LangSmith 追踪；返回最终是否开启。
 
     **失败即关闭**：脱敏是隐私控制，任何一步接不上都必须关掉追踪并明确报告，
-    绝不能"没接上却说接上了"。
+    绝不能"没接上却说接上了"。失败时连 SDK 那一侧的开关一起关
+    （见 `_disable_upstream_tracing`），否则它仍会建 run 并裸传正文。
     """
     global _tracing_configured, _TRACING_ACTIVE
     with _tracing_lock:
@@ -673,6 +705,7 @@ def configure_tracing() -> bool:
             if not _anonymizer_attached(client):
                 logger.error("[trace] 脱敏回调自检失败，**追踪不启用**"
                              "（否则正文会原样上传）")
+                _disable_upstream_tracing()
                 return False
 
             # 2) 装到 SDK 读取的每个入口，并确认每个都成功。
@@ -680,6 +713,7 @@ def configure_tracing() -> bool:
             if installed != ["run_trees._CLIENT", "_context._CLIENT"]:
                 logger.error("[trace] 脱敏 client 未能挂到全部入口（仅 %s），"
                              "**追踪不启用**", installed or "无")
+                _disable_upstream_tracing()
                 return False
 
             _TRACING_ACTIVE = True
@@ -687,6 +721,7 @@ def configure_tracing() -> bool:
             return True
         except Exception as exc:
             logger.warning("[trace] 初始化 LangSmith 失败，追踪不启用: %s", exc)
+            _disable_upstream_tracing()
             return False
 
 

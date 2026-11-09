@@ -33,7 +33,7 @@ web/dist/
 web/.smoke/
 
 # pytest --basetemp 产物（本机 Temp 目录无权限时用）
-.pytest-tmp/
+.pytest-tmp*/
 
 # 测试期间的日志（conftest 用 STARFORGE_LOG_DIR 隔离到这里）
 tests/.test-logs/

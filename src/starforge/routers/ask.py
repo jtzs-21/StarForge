@@ -9,6 +9,8 @@ from fastapi.sse import EventSourceResponse
 
 from starforge.config import settings
 from starforge.core.security import require_token
+from starforge.middleware.logger import bind_context as bind_log_context
+from starforge.middleware.logger import reset_context as reset_log_context
 from starforge.schemas.ask import AskEvent, AskRequest, AskResponse, ThreadsExistRequest
 from starforge.orchestration.multiagent import (
     DURABILITY,
@@ -55,11 +57,15 @@ def _gate(request: Request) -> asyncio.Semaphore:
 async def ask(req: AskRequest, request: Request):
     """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
     graph = await _get_multiagent(request)
+    request_id = uuid.uuid4().hex
+    # 入口绑定一次归属：之后整条链路上的日志（文本与 JSONL）自动带 request_id /
+    # thread_id，不再靠每个调用点手写 —— 手写漏一次，那一段事件就成了无主孤儿。
+    token = bind_log_context(request_id, req.thread_id)
     try:
         async with _gate(request), asyncio.timeout(settings.answer_deadline_seconds):
             result = await graph.ainvoke(
                 {"request": req.request, "user_id": settings.user_id,
-                 "request_id": uuid.uuid4().hex, "thread_id": req.thread_id},
+                 "request_id": request_id, "thread_id": req.thread_id},
                 config={
                     "configurable": {"thread_id": req.thread_id},
                     "metadata": {
@@ -74,6 +80,7 @@ async def ask(req: AskRequest, request: Request):
         logger.warning("[ask] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
         raise HTTPException(status_code=504, detail="回答超时，已中止本轮") from None
     finally:
+        reset_log_context(token)
         schedule_prune(req.thread_id)
     return AskResponse(
         route=result["next"],
@@ -96,15 +103,20 @@ async def ask_stream(req: AskRequest, request: Request) -> AsyncIterator[AskEven
     """
     try:
         graph = await _get_multiagent(request)
-        async with _gate(request), asyncio.timeout(settings.answer_deadline_seconds):
-            async with aclosing(
-                stream_answer(req.request, thread_id=req.thread_id, graph=graph)
-            ) as evs:
-                async for ev in evs:
-                    if await request.is_disconnected():
-                        logger.info("[stream] 客户端断开，中断本轮（on_disconnect=cancel）")
-                        break
-                    yield ev
+        request_id = uuid.uuid4().hex
+        token = bind_log_context(request_id, req.thread_id)
+        try:
+            async with _gate(request), asyncio.timeout(settings.answer_deadline_seconds):
+                async with aclosing(
+                    stream_answer(req.request, thread_id=req.thread_id, graph=graph)
+                ) as evs:
+                    async for ev in evs:
+                        if await request.is_disconnected():
+                            logger.info("[stream] 客户端断开，中断本轮（on_disconnect=cancel）")
+                            break
+                        yield ev
+        finally:
+            reset_log_context(token)
     except TimeoutError:
         logger.warning("[stream] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
         yield {"error": "回答超时，已中止本轮"}

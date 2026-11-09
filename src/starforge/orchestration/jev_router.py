@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from starforge.middleware.logger import emit_event
+from starforge.middleware.logger import log_event
 
 logger = logging.getLogger(__name__)
 
@@ -250,10 +250,11 @@ async def classify(
     if ttl > 0:
         hit = _cache_get(ckey)
         if hit is not None:
-            logger.debug("[jev] 命中缓存（%s → %s）", (request or "")[:20], hit.choice)
-            emit_event("jev", ok=True, choice=hit.choice, confidence=hit.confidence,
-                       compound_p=hit.compound_p, ms=0.0, cached=True,
-                       request_id=request_id, thread_id=thread_id)
+            # 缓存命中也算一次"这一轮问过 JEV"，必须记账（用 INFO：DEBUG 会被丢掉）
+            log_event("jev", f"[jev] 命中缓存（{(request or '')[:20]} → {hit.choice}）",
+                      ok=True, choice=hit.choice, confidence=hit.confidence,
+                      compound_p=hit.compound_p, ms=0.0, cached=True,
+                      request_id=request_id, thread_id=thread_id)
             return hit
     payload = {
         "state": request,
@@ -291,20 +292,20 @@ async def classify(
                            for k, v in (route.get("probabilities") or {}).items()},
         )
     except Exception as exc:
-        logger.warning("[jev] 分诊失败（回落总指挥）%s: %s",
-                       type(exc).__name__, exc)
-        emit_event("jev", ok=False, error=type(exc).__name__,
-                   ms=round((time.monotonic() - t0) * 1000, 1),
-                   request_id=request_id, thread_id=thread_id)
+        log_event("jev", f"[jev] 分诊失败（回落总指挥）{type(exc).__name__}: {exc}",
+                  level=logging.WARNING, ok=False, error=type(exc).__name__,
+                  ms=round((time.monotonic() - t0) * 1000, 1),
+                  request_id=request_id, thread_id=thread_id)
         return None
     ms = round((time.monotonic() - t0) * 1000, 1)
-    logger.debug("[jev] %s conf=%.2f compound=%s · %.0fms · %s",
-                 hint.choice, hint.confidence, hint.is_compound, ms,
-                 " ".join(f"{k}={v:.2f}" for k, v in
-                          sorted(hint.probabilities.items(), key=lambda kv: -kv[1])))
-    emit_event("jev", ok=True, choice=hint.choice, confidence=hint.confidence,
-               compound_p=hint.compound_p, ms=ms,
-               request_id=request_id, thread_id=thread_id)
+    probs = " ".join(f"{k}={v:.2f}" for k, v in
+                     sorted(hint.probabilities.items(), key=lambda kv: -kv[1]))
+    log_event("jev",
+              f"[jev] {hint.choice} conf={hint.confidence:.2f} "
+              f"compound={hint.is_compound} · {ms:.0f}ms · {probs}",
+              ok=True, choice=hint.choice, confidence=hint.confidence,
+              compound_p=hint.compound_p, ms=ms,
+              request_id=request_id, thread_id=thread_id)
     if not hint.choice:
         return None
     if ttl > 0:

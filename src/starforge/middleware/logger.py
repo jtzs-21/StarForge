@@ -7,16 +7,16 @@ import os
 import re
 import threading
 import time
+from contextvars import ContextVar
 from pathlib import Path
 
 from langchain.agents.middleware import AgentMiddleware, AgentState, after_model
 
+# 只有一个 logger。人读的文本和机器读的 JSONL 是**同一条记录的两种渲染**，
+# 由两个 handler 各自格式化（官方 logging cookbook「Multiple handlers and
+# formatters」：应用代码不用关心挂了几个 handler）。
 logger = logging.getLogger("starforge")
 logger.propagate = False
-
-# 结构化事件日志：一行一条 JSON，供 bench / 离线分析用；人读的文本日志走另一个 logger。
-events_logger = logging.getLogger("starforge.events")
-events_logger.propagate = False
 
 _trajectory_recorder: list | None = None
 
@@ -50,44 +50,90 @@ def state_ids(state) -> tuple[str, str]:
         str(getattr(state, "thread_id", "") or "")
 
 
-# ── 结构化事件 ────────────────────────────────────────────────────────────
-# 文本日志的格式是**隐性契约**（bench 用正则解析它，改一个字就会静默失准）。
-# 所以另起一条 JSONL 通道：字段名是显式的，解析方按 key 取，不依赖排版。
+# ── 请求上下文（contextvars + Filter）──────────────────────────────────────
+# 官方 cookbook「Adding contextual information to your logging output / Use of
+# contextvars」：在入口 `ContextVar.set()` 一次，由 Filter 注入到每条 LogRecord，
+# 而不是每个调用点手写一遍归属。手写是可靠的敌人 —— 实测漏传两次，jev 2201 条
+# 事件的 request_id 全空、专家图的 thread_id 记成 '-'。
+
+_log_context: ContextVar[dict] = ContextVar("starforge_log_context", default={})
+
+
+def bind_context(request_id: str = "", thread_id: str = ""):
+    """在当前协程上下文里绑定本轮的归属；返回 token，用 `reset_context` 还原。"""
+    ctx = dict(_log_context.get())
+    if request_id:
+        ctx["request_id"] = request_id
+    if thread_id:
+        ctx["thread_id"] = safe_thread(thread_id)
+    return _log_context.set(ctx)
+
+
+def reset_context(token) -> None:
+    """还原 `bind_context` 之前的上下文（token 不可用时就清空）。"""
+    try:
+        _log_context.reset(token)
+    except (ValueError, RuntimeError, TypeError):
+        _log_context.set({})
+
+
+def bound_context() -> dict:
+    """当前协程上下文里绑定的归属（没绑就是空 dict）。"""
+    return dict(_log_context.get())
+
+
+class _ContextFilter(logging.Filter):
+    """把 contextvars 里的归属补进 LogRecord；调用点显式传的值优先。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        for key, value in _log_context.get().items():
+            if not getattr(record, key, None):
+                setattr(record, key, value)
+        return True
+
+
+# ── 结构化事件：一条日志，两种渲染 ────────────────────────────────────────
+# 应用代码只写**一次** `logger.info(...)`，文本 handler 渲染成人读格式，JSON
+# handler 渲染成 JSONL。cookbook「Multiple handlers and formatters」：挂几个
+# handler 是配置问题，调用代码保持不变。
+
+def log_event(event: str, msg: str | None = None, *, level: int = logging.INFO,
+              **fields) -> None:
+    """记一条带结构化字段的事件。
+
+    文本日志与 JSONL 事件由**同一个 LogRecord** 渲染而来，不会各写一遍、
+    也不会因为改了格式一边对一边错（历史上事件行曾带上文本时间戳前缀，
+    导致 JSONL 整个不可解析）。
+
+    `msg` 缺省时用事件名，保证文本日志也有可读内容。
+    """
+    # `event` 等键必须走 `extra`：写进 `msg` 就只能靠正则再抠出来。
+    extra = {k: v for k, v in fields.items() if k != "event"}
+    extra["event"] = event
+    try:
+        logger.log(level, msg if msg is not None else event, extra=extra)
+    except (KeyError, TypeError):
+        # `extra` 撞上 LogRecord 的内置属性名会被 logging 拒绝 —— 退一步只记消息，
+        # 不能让日志本身把请求打挂。
+        logger.log(level, msg if msg is not None else event)
+
 
 def emit_event(event: str, **fields) -> None:
-    """写一条结构化事件（JSONL）。字段保持扁平、只放可序列化的小值。"""
-    record = {"ts": time.time(), "event": event}
-    record.update(fields)
-    try:
-        line = json.dumps(record, ensure_ascii=False, default=_safe_str)
-    except Exception:
-        # 序列化不了就退回最小事件，绝不让日志本身把请求打挂
-        line = json.dumps({"ts": record["ts"], "event": event,
-                           "error": "unserializable"})
-    try:
-        events_logger.info(line)
-    except Exception:
-        pass
+    """兼容入口：只带字段、不带人读消息的事件。"""
+    log_event(event, **fields)
 
 
-def _safe_str(obj) -> str:
-    """`default=` 的兜底：连 `__repr__` 都可能抛，所以再包一层。"""
-    try:
-        return str(obj)[:200]
-    except Exception:
-        return f"<{type(obj).__name__}>"
-
-
-def event_span(event: str, **fields):
+def event_span(event: str, msg: str | None = None, **fields):
     """上下文管理器：记一条带 `ms` 的耗时事件（异常也会记，带 `ok=false`）。"""
-    return _EventSpan(event, fields)
+    return _EventSpan(event, msg, fields)
 
 
 class _EventSpan:
     """计时上下文：正常结束记 `ok=true`，异常记 `ok=false` 并继续抛。"""
 
-    def __init__(self, event: str, fields: dict):
+    def __init__(self, event: str, msg: str | None, fields: dict):
         self._event = event
+        self._msg = msg
         self._fields = fields
         self._t0 = 0.0
 
@@ -101,7 +147,11 @@ class _EventSpan:
         fields["ok"] = exc_type is None
         if exc is not None:
             fields["error"] = type(exc).__name__
-        emit_event(self._event, **fields)
+        msg = self._msg
+        if msg is None:
+            msg = f"{self._event} {fields['ms']:.0f}ms" + (
+                f"（{fields['error']}）" if exc is not None else "")
+        log_event(self._event, msg, **fields)
         return False
 
 
@@ -112,6 +162,56 @@ _LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 _ROTATE_BYTES = 5 * 1024 * 1024
 _ROTATE_COUNT = 5
 
+# `logging` 自己占用的字段名，序列化时不能当成事件的业务字段。
+_RESERVED = frozenset({
+    "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
+    "module", "exc_info", "exc_text", "stack_info", "lineno", "funcName",
+    "created", "msecs", "relativeCreated", "thread", "threadName",
+    "processName", "process", "taskName", "message", "asctime",
+})
+
+
+class _JsonFormatter(logging.Formatter):
+    """把 LogRecord 渲染成一行 JSON（JSONL）。
+
+    正文取 `record.getMessage()`；业务字段全部来自 `extra=`，所以**字段名是显式
+    的**，解析方按 key 取，不依赖排版。`level` / `logger` 是白送的 —— 文本
+    formatter 用得到，JSON 这边同时也是现成的过滤维度。
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        out = {
+            "ts": record.created,
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        # `event` 只在调用点显式给出时才写：普通文本日志不是"事件"，把整段正文
+        # 塞进 event 会让 field 变成不可聚合的随意字符串。
+        event = getattr(record, "event", None)
+        if event:
+            out["event"] = event
+        for key, value in record.__dict__.items():
+            if key in _RESERVED or key.startswith("_") or key in out:
+                continue
+            out[key] = value
+        if record.exc_info:
+            out["exc"] = self.formatException(record.exc_info)
+        try:
+            return json.dumps(out, ensure_ascii=False, default=_safe_str)
+        except Exception:
+            # 序列化不了也不能把请求打挂 —— 退回最小事件
+            return json.dumps({"ts": record.created, "level": record.levelname,
+                               "event": out.get("event"), "error": "unserializable"})
+
+
+def _safe_str(obj) -> str:
+    """`default=` 的兜底：连 `__repr__` 都可能抛，所以再包一层。"""
+    try:
+        return str(obj)[:200]
+    except Exception:
+        return f"<{type(obj).__name__}>"
+
 
 def _log_dir() -> Path:
     """日志目录。`STARFORGE_LOG_DIR` 可覆盖（测试用它隔离，别往生产日志里灌）。"""
@@ -121,38 +221,58 @@ def _log_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "data" / "logs"
 
 
-def _install_handlers(target: logging.Logger, filename: str, *,
-                      fmt: str = _LOG_FORMAT, console_out: bool = True) -> None:
-    """给一个 logger 挂（可选）控制台 + 轮转文件；重复调用不会重复挂。"""
-    if target.handlers:
+def configure_logging() -> None:
+    """装配日志：一条记录，文本渲染到控制台与 .log，JSON 渲染到 .jsonl。
+
+    对应 cookbook「Multiple handlers and formatters」：调用代码不关心挂了几个
+    handler。这里刻意把 JSON handler 也挂在**同一个 logger** 上，所以两种输出
+    永远来自同一条记录，不可能各写一遍再漂移。
+    """
+    if getattr(logger, "_starforge_configured", False):
         return
-    target.setLevel(logging.INFO)
-    formatter = logging.Formatter(fmt, datefmt=_LOG_DATEFMT)
-    if console_out:
-        console = logging.StreamHandler()
-        console.setFormatter(formatter)
-        target.addHandler(console)
+    logger.setLevel(logging.INFO)
+
+    text_fmt = logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATEFMT)
+    dir_ = _log_dir()
     try:
-        log_dir = _log_dir()
-        os.makedirs(log_dir, exist_ok=True)
-        fh = logging.handlers.RotatingFileHandler(
-            log_dir / filename,
-            maxBytes=_ROTATE_BYTES,
-            backupCount=_ROTATE_COUNT,
-            encoding="utf-8",
-        )
-        fh.setFormatter(formatter)
-        target.addHandler(fh)
+        os.makedirs(dir_, exist_ok=True)
     except OSError:
-        pass
+        dir_ = None
+
+    # 人读：控制台 + 文本文件
+    console = logging.StreamHandler()
+    console.setFormatter(text_fmt)
+    logger.addHandler(console)
+    if dir_ is not None:
+        try:
+            fh = logging.handlers.RotatingFileHandler(
+                dir_ / "starforge.log", maxBytes=_ROTATE_BYTES,
+                backupCount=_ROTATE_COUNT, encoding="utf-8")
+            fh.setFormatter(text_fmt)
+            logger.addHandler(fh)
+        except OSError:
+            pass
+
+    # 机器读：JSONL 文件（不挂控制台，事件是给机器看的）
+    if dir_ is not None:
+        try:
+            jh = logging.handlers.RotatingFileHandler(
+                dir_ / "starforge.events.jsonl", maxBytes=_ROTATE_BYTES,
+                backupCount=_ROTATE_COUNT, encoding="utf-8")
+            jh.setFormatter(_JsonFormatter())
+            logger.addHandler(jh)
+        except OSError:
+            pass
+
+    # 归属注入必须在每个 handler 上各挂一份：Filter 挂在 logger 上只在
+    # `logger.handle()` 阶段生效，而我们希望它作用于最终写出的每条记录。
+    for handler in logger.handlers:
+        handler.addFilter(_ContextFilter())
+
+    logger._starforge_configured = True  # type: ignore[attr-defined]
 
 
-_install_handlers(logger, "starforge.log")
-# 事件文件必须是**合法 JSONL**：一行一个 JSON 对象，不能带时间戳前缀。
-# 正文里已经有 `ts`，前缀是冗余；挂了前缀，jq / pandas / Loki 全都读不了。
-# 也不挂控制台：事件的读方是机器，人读文本日志那一条就够了。
-_install_handlers(events_logger, "starforge.events.jsonl",
-                  fmt="%(message)s", console_out=False)
+configure_logging()
 
 
 def emit_progress(event: dict) -> None:
@@ -177,12 +297,13 @@ class _ToolMonitor(AgentMiddleware):
         args = dict(request.tool_call.get("args", {}))
         content = result.content if hasattr(result, "content") else str(result)
         preview = str(content)[:80].replace("\n", " ")
-        logger.info("[tool] %s | %s → %.2fs → %s...", tool_name,
-                    str(args)[:100], elapsed, preview)
         rid, tid = _ids_from(state) if state is not None else ("", "")
-        emit_event("tool", tool=tool_name, ms=round(elapsed * 1000, 1), ok=True,
-                   request_id=rid, thread_id=safe_thread(tid),
-                   chars=len(str(content)))
+        # 一次写入：文本 handler 渲染成上面这行，JSON handler 渲染成结构化事件
+        log_event("tool", f"[tool] {tool_name} | {str(args)[:100]} → "
+                          f"{elapsed:.2f}s → {preview}...",
+                  tool=tool_name, ms=round(elapsed * 1000, 1), ok=True,
+                  request_id=rid, thread_id=safe_thread(tid),
+                  chars=len(str(content)))
         if _trajectory_recorder is not None:
             _trajectory_recorder.append(
                 (tool_name, args, round(elapsed, 3)))
@@ -191,13 +312,14 @@ class _ToolMonitor(AgentMiddleware):
 
     def _failed(self, request, exc: Exception, elapsed: float = 0.0, state=None) -> None:
         args = dict(request.tool_call.get("args", {}))
-        logger.error("[tool] %s | %s 调用异常: %s", request.tool_call["name"],
-                     str(args)[:100], exc)
         rid, tid = _ids_from(state) if state is not None else ("", "")
-        emit_event("tool", tool=request.tool_call["name"],
-                   ms=round(elapsed * 1000, 1), ok=False,
-                   error=type(exc).__name__, request_id=rid,
-                   thread_id=safe_thread(tid))
+        log_event("tool", f"[tool] {request.tool_call['name']} | "
+                          f"{str(args)[:100]} 调用异常: {exc}",
+                  level=logging.ERROR,
+                  tool=request.tool_call["name"],
+                  ms=round(elapsed * 1000, 1), ok=False,
+                  error=type(exc).__name__, request_id=rid,
+                  thread_id=safe_thread(tid))
 
     def _run(self, request, handler, state):
         self._start(request)
@@ -258,9 +380,10 @@ def usage_line(message) -> str | None:
 
 
 def _ids_from(state, runtime=None) -> tuple[str, str]:
-    """取 (request_id, thread_id)：先看 state，再回落 runtime.context。
+    """取 (request_id, thread_id)：state → runtime.context → contextvars。
 
-    专家图的状态里可能没有这两个字段（或为空），而 `context=` 一定带着本轮归属。
+    专家图的状态里可能没有这两个字段（或为空），`context=` 一定带着本轮归属；
+    再不够就落到入口 `bind_context()` 绑的上下文里 —— 三层兜底，不给"漏传"留缝。
     """
     rid, tid = state_ids(state)
     if rid and tid:
@@ -269,6 +392,10 @@ def _ids_from(state, runtime=None) -> tuple[str, str]:
     if ctx is not None:
         rid = rid or str(getattr(ctx, "request_id", "") or "")
         tid = tid or str(getattr(ctx, "thread_id", "") or "")
+    if not (rid and tid):
+        bound = _log_context.get()
+        rid = rid or str(bound.get("request_id") or "")
+        tid = tid or str(bound.get("thread_id") or "")
     return rid, tid
 
 
@@ -280,10 +407,9 @@ def usage_log(state: AgentState, runtime=None) -> None:
         return None
     line = usage_line(msgs[-1])
     if line:
-        logger.info("%s", line)
         nums = _usage_numbers(msgs[-1]) or {}
         rid, tid = _ids_from(state, runtime)
-        emit_event("usage", request_id=rid, thread_id=safe_thread(tid), **nums)
+        log_event("usage", line, request_id=rid, thread_id=safe_thread(tid), **nums)
     return None
 
 
@@ -300,10 +426,10 @@ def make_model_log(route: str):
 
         def _done(self, request, elapsed: float) -> None:
             rid, tid = _ids_from(request.state, getattr(request, "runtime", None))
-            logger.info("%s llm %s %.2fs",
-                        timing_prefix(rid, tid), route, elapsed)
-            emit_event("llm", route=route, ms=round(elapsed * 1000, 1),
-                       request_id=rid, thread_id=safe_thread(tid))
+            log_event("llm",
+                      f"{timing_prefix(rid, tid)} llm {route} {elapsed:.2f}s",
+                      route=route, ms=round(elapsed * 1000, 1),
+                      request_id=rid, thread_id=safe_thread(tid))
 
         def wrap_model_call(self, request, handler):
             t0 = time.monotonic()

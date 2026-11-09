@@ -58,7 +58,8 @@ from starforge.orchestration.agents import (
 )
 from starforge.core.cache import qa_get, qa_set, semantic_get_stats
 from starforge.middleware.logger import (
-    emit_event,
+    bound_context,
+    log_event,
     make_model_log,
     safe_thread,
     state_ids,
@@ -515,31 +516,29 @@ async def _gate_verdict(state: AgentState) -> dict:
     prompt = SAFETY_GATE_SYSTEM + f"\n\n用户请求：{state.request}{_history_text(state)}"
     t0 = time.monotonic()
     verdict = await astructured(_build_llm(thinking=False), GateVerdict, prompt)
+    rid, tid = state_ids(state)
     if verdict is None:
-        logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）"
-                       "—— 但 verdict 记 unknown：JEV 直答只认明确 safe")
         ms = round((time.monotonic() - t0) * 1000, 1)
-        logger.info("%s safety_gate %.2fs（判定不可解析）",
-                    timing_prefix(*state_ids(state)), ms / 1000)
-        rid, tid = state_ids(state)
-        emit_event("safety", verdict="unknown", ms=ms,
-                   request_id=rid, thread_id=safe_thread(tid))
+        log_event("safety",
+                  f"{timing_prefix(rid, tid)} safety_gate {ms / 1000:.2f}s"
+                  f"（判定不可解析，按 safe 放行但记 unknown：JEV 直答只认明确 safe）",
+                  level=logging.WARNING,
+                  verdict="unknown", ms=ms,
+                  request_id=rid, thread_id=safe_thread(tid))
         return {"safety_verdict": "unknown"}
     if not verdict.unsafe:
         ms = round((time.monotonic() - t0) * 1000, 1)
-        logger.info("%s safety_gate %.2fs（safe）",
-                    timing_prefix(*state_ids(state)), ms / 1000)
-        rid, tid = state_ids(state)
-        emit_event("safety", verdict="safe", ms=ms,
-                   request_id=rid, thread_id=safe_thread(tid))
+        log_event("safety",
+                  f"{timing_prefix(rid, tid)} safety_gate {ms / 1000:.2f}s（safe）",
+                  verdict="safe", ms=ms,
+                  request_id=rid, thread_id=safe_thread(tid))
         return {"safety_verdict": "safe"}
-    logger.info("[safety] 前置门判定整句不安全：%s", verdict.reason[:80])
     ms = round((time.monotonic() - t0) * 1000, 1)
-    logger.info("%s safety_gate %.2fs（unsafe，拒绝语另计）",
-                timing_prefix(*state_ids(state)), ms / 1000)
-    rid, tid = state_ids(state)
-    emit_event("safety", verdict="unsafe", ms=ms,
-               request_id=rid, thread_id=safe_thread(tid))
+    log_event("safety",
+              f"{timing_prefix(rid, tid)} safety_gate {ms / 1000:.2f}s"
+              f"（unsafe，拒绝语另计）：{verdict.reason[:80]}",
+              verdict="unsafe", ms=ms,
+              request_id=rid, thread_id=safe_thread(tid))
     return {**(await refuse_node(state)), "next": "refuse", "safety_verdict": "unsafe"}
 
 
@@ -596,11 +595,11 @@ async def safety_gate_node(state: AgentState) -> dict:
     except Exception:
         jev_part = {}
     elapsed = time.monotonic() - t0
-    logger.info("%s 安全门×记忆×JEV 并行墙钟 %.2fs",
-                timing_prefix(*state_ids(state)), elapsed)
     rid, tid = state_ids(state)
-    emit_event("stage", stage="safety_gate", ms=round(elapsed * 1000, 1),
-               request_id=rid, thread_id=safe_thread(tid))
+    log_event("stage",
+              f"{timing_prefix(rid, tid)} 安全门×记忆×JEV 并行墙钟 {elapsed:.2f}s",
+              stage="safety_gate", ms=round(elapsed * 1000, 1),
+              request_id=rid, thread_id=safe_thread(tid))
     return {**mem_task.result(), **gate_task.result(), **jev_part}
 
 
@@ -1884,7 +1883,11 @@ def _tool_summary(name: str, content: str, ok: bool) -> str:
 
 
 async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
-    """流式输出各专家的最终回答（async generator，供 SSE 端点用）。"""
+    """流式输出各专家的最终回答（async generator，供 SSE 端点用）。
+
+    `request_id` 由 HTTP 入口 `bind_context()` 绑进日志上下文，这里直接取 ——
+    不需要把它做成参数往上传（入口已经保证每轮只有一个归属）。
+    """
 
     t0 = time.monotonic()
     _ttft_ms: float | None = None
@@ -1948,7 +1951,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     if len(_split_queries(request)) > 1:
         _parts_announced = True
         yield {"status": "这个请求包含多个部分，正在依次处理…"}
-    request_id = uuid.uuid4().hex
+    request_id = bound_context().get("request_id") or uuid.uuid4().hex
     async for part in graph.astream(
         {"request": request, "user_id": user_id,
          "request_id": request_id, "thread_id": thread_id},

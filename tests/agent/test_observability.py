@@ -1,4 +1,4 @@
-"""可观测性：结构化事件、追踪开关、trace 脱敏（全部离线）。"""
+"""可观测性：一条记录两种渲染、追踪开关、trace 脱敏（全部离线）。"""
 
 import asyncio
 import json
@@ -9,36 +9,59 @@ import pytest
 import starforge.middleware.logger as L
 
 
-# ── 结构化事件 ────────────────────────────────────────────────────────────
+# ── 一条日志，两种渲染 ────────────────────────────────────────────────────
+# 官方 logging cookbook「Multiple handlers and formatters」：挂几个 handler 是
+# 配置问题，应用代码的调用保持不变。所以这里测的是**同一个 LogRecord** 被两个
+# formatter 各自渲染，而不是"写两遍"。
 
 def _capture(monkeypatch):
-    """把 events logger 的输出收进 list。"""
-    lines: list[str] = []
+    """同时抓文本渲染与 JSON 渲染（各自一个 handler，挂同一个 logger）。"""
+    text: list[str] = []
+    jsonl: list[str] = []
 
-    class _H(logging.Handler):
+    class _TextH(logging.Handler):
         def emit(self, record):
-            lines.append(record.getMessage())
+            text.append(record.getMessage())
 
-    handler = _H()
-    monkeypatch.setattr(L.events_logger, "handlers", list(L.events_logger.handlers))
-    L.events_logger.addHandler(handler)
-    return lines
+    class _JsonH(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.setFormatter(L._JsonFormatter())
+
+        def emit(self, record):
+            jsonl.append(self.format(record))
+
+    monkeypatch.setattr(L.logger, "handlers", list(L.logger.handlers))
+    th, jh = _TextH(), _JsonH()
+    L.logger.addHandler(th)
+    L.logger.addHandler(jh)
+    return text, jsonl
 
 
-def test_emit_event_writes_flattened_json(monkeypatch):
-    """事件是一行 JSON，字段扁平、带 ts 与 event。"""
-    lines = _capture(monkeypatch)
-    L.emit_event("probe", a=1, b="x")
+def test_one_log_call_feeds_both_renderings(monkeypatch):
+    """一次 `log_event` → 文本行 + JSON 行，来自**同一条记录**。"""
+    text, jsonl = _capture(monkeypatch)
+    L.log_event("tool", "[tool] search_web → 1.00s", tool="search_web", ms=1000)
 
-    obj = json.loads(lines[-1])
-    assert obj["event"] == "probe"
-    assert obj["a"] == 1 and obj["b"] == "x"
-    assert isinstance(obj["ts"], float)
+    assert text[-1] == "[tool] search_web → 1.00s"
+    obj = json.loads(jsonl[-1])
+    assert obj["event"] == "tool" and obj["tool"] == "search_web"
+    assert obj["ms"] == 1000
+
+
+def test_json_carries_level_and_logger_for_free(monkeypatch):
+    """`level` / `logger` 是 logging 自带的字段，合并后不再需要手工补。"""
+    _, jsonl = _capture(monkeypatch)
+    L.log_event("probe", "x")
+
+    obj = json.loads(jsonl[-1])
+    assert obj["level"] == "INFO"
+    assert obj["logger"] == "starforge"
 
 
 def test_emit_event_survives_unserializable_payload(monkeypatch):
     """序列化不了也不能把请求打挂 —— 退回最小事件。"""
-    lines = _capture(monkeypatch)
+    _, jsonl = _capture(monkeypatch)
 
     class _Weird:
         def __repr__(self):
@@ -46,75 +69,76 @@ def test_emit_event_survives_unserializable_payload(monkeypatch):
 
     L.emit_event("probe", bad=_Weird())
 
-    obj = json.loads(lines[-1])
+    obj = json.loads(jsonl[-1])
     assert obj["event"] == "probe"
 
 
 def test_event_span_records_ms_and_ok(monkeypatch):
-    lines = _capture(monkeypatch)
+    _, jsonl = _capture(monkeypatch)
     with L.event_span("span", k=1):
         pass
-    obj = json.loads(lines[-1])
+    obj = json.loads(jsonl[-1])
     assert obj["event"] == "span" and obj["ok"] is True
     assert isinstance(obj["ms"], float)
 
 
 def test_event_span_records_failure_and_reraises(monkeypatch):
     """异常要记下来（带类型），但必须继续抛，不能吞。"""
-    lines = _capture(monkeypatch)
+    _, jsonl = _capture(monkeypatch)
     with pytest.raises(ValueError):
         with L.event_span("span"):
             raise ValueError("x")
 
-    obj = json.loads(lines[-1])
+    obj = json.loads(jsonl[-1])
     assert obj["ok"] is False and obj["error"] == "ValueError"
 
 
-def test_structured_events_go_to_a_separate_file():
-    """文本日志是 bench 的老解析对象，事件另起一个文件，互不影响。"""
-    names = {getattr(h, "baseFilename", "") for h in L.events_logger.handlers}
-    assert any("starforge.events.jsonl" in n for n in names), names
-
-
 # ── 文件必须是**合法 JSONL** ──────────────────────────────────────────────
-# 踩过的坑：事件 logger 和文本 logger 共用同一个 Formatter，写出来是
-# `2026-11-09 16:16:23 [INFO] {...}` —— 每行前面挂了文本前缀。json.loads
-# 逐行全失败，jq / pandas / Loki 一律读不了；我们自己的 bench 靠
-# `raw.find("{")` 兜住，反而掩盖了问题。
+# 踩过的坑：事件行曾带上 `2026-11-09 16:16:23 [INFO] ` 这样的文本前缀，
+# json.loads 逐行全失败，jq / pandas / Loki 一律读不了；我们自己的 bench 靠
+# `raw.find("{")` 兜住，反而掩盖了问题。现在两种渲染在同一条记录上分叉，
+# 不可能再各自漂移。
 
-def test_event_lines_carry_no_text_prefix(tmp_path, monkeypatch):
-    """每行都是裸 JSON，`json.loads` 必须逐行成功。"""
+def test_the_written_file_is_valid_jsonl(tmp_path, monkeypatch):
+    """落盘文件每行都是裸 JSON，`json.loads` 必须逐行成功。"""
     monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
+    probe = logging.getLogger("starforge.test_jsonl_probe")
+    probe.handlers.clear()
+    probe.propagate = False
+    probe.setLevel(logging.INFO)
 
-    logger = logging.getLogger("starforge.test_events_raw")
-    logger.handlers.clear()
-    L._install_handlers(logger, "events.jsonl", fmt="%(message)s", console_out=False)
+    text = logging.Formatter(L._LOG_FORMAT)
+    fh = logging.handlers.RotatingFileHandler(tmp_path / "events.jsonl",
+                                              encoding="utf-8")
+    fh.setFormatter(L._JsonFormatter())
+    probe.addHandler(fh)
     try:
-        logger.info('{"event": "x", "n": 1}')
-        logger.info('{"event": "y", "n": 2}')
+        probe.info('[tool] x', extra={"event": "tool", "tool": "x", "ms": 5})
+        probe.info('[usage] y', extra={"event": "usage", "input": 10})
     finally:
-        for h in list(logger.handlers):
-            h.close()
-            logger.removeHandler(h)
+        fh.close()
+        probe.handlers.clear()
 
     raw = (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(raw) == 2, raw
     for line in raw:
         obj = json.loads(line)          # 带前缀的话这里就会抛
-        assert obj["event"] in ("x", "y"), line
+        assert obj["event"] in ("tool", "usage"), line
+    assert text._fmt == L._LOG_FORMAT
 
 
-def test_events_logger_has_no_console_handler():
-    """事件是给机器读的，别再往控制台喷一份（原来会和文本日志重复）。"""
-    kinds = [type(h).__name__ for h in L.events_logger.handlers]
-    assert "StreamHandler" not in kinds, kinds
-    assert "RotatingFileHandler" in kinds, kinds
+def test_json_handler_is_not_on_the_console():
+    """事件是给机器读的；控制台只留人读那一条，别重复喷。"""
+    kinds = [type(h).__name__ for h in L.logger.handlers]
+    assert kinds.count("StreamHandler") == 1, kinds
+    assert kinds.count("RotatingFileHandler") == 2, kinds
 
 
-def test_text_logger_still_has_its_prefix():
-    """文本日志保持人读格式 —— 别为了事件通道把它也改了。"""
+def test_text_handler_still_has_its_prefix():
+    """文本日志保持人读格式 —— 别为了事件通道把它也改了（bench 正则在读）。"""
     fmt = next(h.formatter for h in L.logger.handlers
-               if getattr(h, "formatter", None) is not None)
+               if isinstance(h.formatter, logging.Formatter)
+               and not isinstance(h.formatter, L._JsonFormatter))
     assert fmt._fmt == L._LOG_FORMAT, fmt._fmt
 
 
@@ -138,6 +162,47 @@ def test_test_suite_writes_outside_the_production_log_dir():
     path = os.environ.get("STARFORGE_LOG_DIR") or ""
     assert path, "conftest 没有设置 STARFORGE_LOG_DIR，测试日志会写进 data/logs"
     assert "test-logs" in path.replace("\\", "/"), path
+
+
+# ── 归属靠 contextvars 注入，不靠调用点手写 ───────────────────────────────
+
+def test_filter_injects_bound_context(monkeypatch):
+    """入口 `bind_context()` 一次，之后每条记录自动带归属（官方 cookbook 做法）。"""
+    _, jsonl = _capture(monkeypatch)
+    token = L.bind_context("rid-42", "tid-42")
+    try:
+        L.log_event("probe", "x")
+    finally:
+        L.reset_context(token)
+
+    obj = json.loads(jsonl[-1])
+    assert obj["request_id"] == "rid-42"
+    assert obj["thread_id"] == "tid-42"
+
+
+def test_explicit_field_beats_the_bound_context(monkeypatch):
+    """调用点显式传的值优先 —— 上下文只是兜底，不能覆盖更准确的信息。"""
+    _, jsonl = _capture(monkeypatch)
+    token = L.bind_context("rid-ctx", "tid-ctx")
+    try:
+        L.log_event("probe", "x", request_id="rid-explicit")
+    finally:
+        L.reset_context(token)
+
+    obj = json.loads(jsonl[-1])
+    assert obj["request_id"] == "rid-explicit"
+    assert obj["thread_id"] == "tid-ctx"
+
+
+def test_context_does_not_leak_after_reset(monkeypatch):
+    """结束必须还原，否则同一进程里下一轮会继承上一轮的归属。"""
+    _, jsonl = _capture(monkeypatch)
+    token = L.bind_context("rid-old", "tid-old")
+    L.reset_context(token)
+    L.log_event("probe", "x")
+
+    obj = json.loads(jsonl[-1])
+    assert "request_id" not in obj, obj
 
 
 # ── 追踪开关 ──────────────────────────────────────────────────────────────
@@ -266,8 +331,8 @@ def test_ids_prefer_state_over_context():
 
 
 def test_tool_monitor_emits_a_structured_tool_event(monkeypatch):
-    """工具调用要同时产出文本日志与结构化事件（含耗时、结果长度、归属）。"""
-    lines = _capture(monkeypatch)
+    """工具调用要同时产出文本行与结构化事件（含耗时、结果长度、归属）。"""
+    text, jsonl = _capture(monkeypatch)
 
     class _Req:
         tool_call = {"name": "search_web", "args": {"query": "x"}, "id": "c1"}
@@ -283,17 +348,19 @@ def test_tool_monitor_emits_a_structured_tool_event(monkeypatch):
 
     L.tool_monitor.wrap_tool_call(_Req(), _Handler())
 
-    events = [json.loads(x) for x in lines if x.startswith("{")]
+    events = [json.loads(x) for x in jsonl]
     tool_events = [e for e in events if e.get("event") == "tool"]
-    assert tool_events, lines
+    assert tool_events, jsonl
     ev = tool_events[0]
     assert ev["tool"] == "search_web" and ev["ok"] is True
     assert ev["request_id"] == "rid" and ev["thread_id"] == "tid"
     assert ev["chars"] == len("结果正文")
+    # 文本渲染仍然是人读那一行
+    assert text and "[tool] search_web" in text[-1]
 
 
 def test_tool_monitor_records_failures(monkeypatch):
-    lines = _capture(monkeypatch)
+    _, jsonl = _capture(monkeypatch)
 
     class _Req:
         tool_call = {"name": "search_web", "args": {}, "id": "c1"}
@@ -305,6 +372,7 @@ def test_tool_monitor_records_failures(monkeypatch):
     with pytest.raises(TimeoutError):
         L.tool_monitor.wrap_tool_call(_Req(), _boom)
 
-    events = [json.loads(x) for x in lines if x.startswith("{")]
+    events = [json.loads(x) for x in jsonl]
     ev = next(e for e in events if e.get("event") == "tool")
     assert ev["ok"] is False and ev["error"] == "TimeoutError"
+    assert ev["level"] == "ERROR"

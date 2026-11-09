@@ -12,23 +12,26 @@ import starforge.orchestration.multiagent as MA
 
 
 class _Capture:
-    """收集事件 logger 写出的 JSON 对象。"""
+    """收集 logger 输出的 JSON 渲染（与文本渲染同源同一条记录）。"""
 
     def __init__(self, monkeypatch):
         self.events: list[dict] = []
         outer = self
 
         class _H(logging.Handler):
+            def __init__(self):
+                super().__init__()
+                self.setFormatter(L._JsonFormatter())
+
             def emit(self, record):
                 try:
-                    outer.events.append(json.loads(record.getMessage()))
+                    outer.events.append(json.loads(self.format(record)))
                 except (ValueError, TypeError):
                     pass
 
         self.handler = _H()
-        monkeypatch.setattr(L.events_logger, "handlers",
-                            list(L.events_logger.handlers))
-        L.events_logger.addHandler(self.handler)
+        monkeypatch.setattr(L.logger, "handlers", list(L.logger.handlers))
+        L.logger.addHandler(self.handler)
 
     def of(self, kind: str) -> list[dict]:
         return [e for e in self.events if e.get("event") == kind]
@@ -37,7 +40,7 @@ class _Capture:
 # ── jev 事件必须带归属 ────────────────────────────────────────────────────
 
 def test_jev_event_carries_request_and_thread(monkeypatch):
-    """jev 原来两处 emit_event 都没传归属，出了问题没法知道是哪一轮触发的。"""
+    """jev 原来两处事件都没传归属，出了问题没法知道是哪一轮触发的。"""
     cap = _Capture(monkeypatch)
     monkeypatch.setattr(JR, "fastpath_mode", lambda: "on")
     monkeypatch.setattr(JR, "endpoint", lambda: ("http://x", "m", 1.0))

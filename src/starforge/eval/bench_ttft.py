@@ -120,7 +120,10 @@ def read_events(path: Path, since_ts: float, until_ts: float) -> list[dict]:
     out: list[dict] = []
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         raw = raw.strip()
-        # 事件行前面带 logging 的时间戳前缀，JSON 从第一个 `{` 开始
+        if not raw:
+            continue
+        # 现在的文件是合法 JSONL（每行裸 JSON）；这里仍从第一个 `{` 起解析，
+        # 只为兼容历史日志里那种带时间戳前缀的旧行（见 scripts/fix_event_log.py）。
         brace = raw.find("{")
         if brace < 0:
             continue

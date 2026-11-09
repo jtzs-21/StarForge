@@ -132,6 +132,12 @@ async def lifespan(app: FastAPI):
             await aclose_llm_clients()
         except Exception:
             logger.warning("LLM 客户端关闭失败", exc_info=True)
+        # checkpoint 的 Redis 连接池同理：不关就留到进程被回收。
+        try:
+            from starforge.orchestration.multiagent import close_checkpointer
+            await close_checkpointer()
+        except Exception:
+            logger.warning("checkpoint 连接关闭失败", exc_info=True)
 
 
 app = FastAPI(title="StarForge API", lifespan=lifespan)

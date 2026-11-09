@@ -1,33 +1,15 @@
 """记忆工具（LangChain @tool 定义）：长期记忆读写。"""
 
 import asyncio
-import contextvars
 import logging
 
+from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
+from starforge.orchestration.runcontext import TeamContext
 from starforge.sources.memory import save_research, search_research
 
 logger = logging.getLogger("starforge")
-
-# 当前请求的用户范围。专家是**按名字预先构建**的（模块级单例），没法把 user_id 绑进
-# 工具闭包；而个人记忆必须按用户隔离，否则会读到别人的记忆。
-# team_node 在跑团队之前设置、跑完复位 —— asyncio 的任务会继承当时的 context，安全。
-_USER_SCOPE: contextvars.ContextVar[str] = contextvars.ContextVar(
-    "sf_memory_user", default="")
-
-
-def set_memory_user(user_id: str) -> contextvars.Token:
-    """把本轮请求的用户设进上下文，返回的 token 用于复位。"""
-    return _USER_SCOPE.set((user_id or "").strip())
-
-
-def reset_memory_user(token: contextvars.Token) -> None:
-    try:
-        _USER_SCOPE.reset(token)
-    except ValueError:
-        # 跨 context 复位（例如在另一个任务里收尾）会抛，忽略即可
-        pass
 
 
 @tool
@@ -52,9 +34,9 @@ def memory_search(query: str) -> str:
 
 
 @tool
-async def personal_memory_search(query: str) -> str:
+async def personal_memory_search(query: str, runtime: ToolRuntime[TeamContext]) -> str:
     """查这位用户自己的长期记忆（设备/偏好/以前问过的结论）；话题背景已随任务给出，别重复查。"""
-    uid = _USER_SCOPE.get().strip()
+    uid = (getattr(runtime.context, "user_id", "") or "").strip()
     if not uid:
         # 宁可查不到，也不要无范围地读别人的记忆
         logger.warning("[memory] personal_memory_search 缺少用户范围，已拒绝检索")

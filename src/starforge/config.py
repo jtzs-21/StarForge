@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     llm_timeout_connect: float = 10.0
 
     answer_deadline_seconds: float = 300.0
+    # 团队节点多久没产出就判卡死（秒）：流式出字/工具返回都会刷新它。
+    team_idle_timeout_seconds: float = 180.0
 
     max_concurrent_asks: int = 8
 

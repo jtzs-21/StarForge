@@ -11,6 +11,7 @@ from starforge.config import settings
 from starforge.core.security import require_token
 from starforge.schemas.ask import AskEvent, AskRequest, AskResponse, ThreadsExistRequest
 from starforge.orchestration.multiagent import (
+    DURABILITY,
     build_multiagent,
     stream_answer,
     delete_thread,
@@ -67,6 +68,7 @@ async def ask(req: AskRequest, request: Request):
                         "request": req.request[:200],
                     },
                 },
+                durability=DURABILITY,
             )
     except TimeoutError:
         logger.warning("[ask] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)

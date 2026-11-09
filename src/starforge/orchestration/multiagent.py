@@ -30,8 +30,10 @@ from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+from langgraph.channels.untracked_value import UntrackedValue
+from langgraph.errors import NodeError
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Overwrite
+from langgraph.types import Command, Overwrite, TimeoutPolicy
 from pydantic import BaseModel, Field
 from typing_extensions import NotRequired
 
@@ -73,7 +75,6 @@ from starforge.core.structured import (
 )
 from starforge.tools.calendar_tools import get_date_info
 from starforge.tools.contract import is_failure, wrap_untrusted, UNTRUSTED_NOTE
-from starforge.tools.memory_tools import reset_memory_user, set_memory_user
 
 
 class AgentState(BaseModel):
@@ -88,22 +89,23 @@ class AgentState(BaseModel):
     memory_hits: int = 0
     save_type: str = "skip"
     topic: str = ""
-    profiles: list[dict] = Field(default_factory=list)
+    # 以下几条只在本轮流水线内传递、且单条可达数 KB，不进 checkpoint（跨节点仍可读）。
+    profiles: Annotated[list[dict], UntrackedValue(list)] = Field(default_factory=list)
     summary: str = ""
-    memory_text: str = ""
-    old_memory: str = ""
-    old_topic: str = ""
+    memory_text: Annotated[str, UntrackedValue] = ""
+    old_memory: Annotated[str, UntrackedValue] = ""
+    old_topic: Annotated[str, UntrackedValue] = ""
     memory_high: bool = False
     # 本轮开始时的知识删除版本；后台沉淀据此判断"主题是不是已经被用户删了"。
     # -1 = 本轮没拿到版本，不做校验。
     memory_revision: int = -1
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
     # 本轮专家实际调用过的工具名（沉淀判据用：联网过才存记忆）
-    used_tools: list[str] = Field(default_factory=list)
-    subtasks: list[dict] = Field(default_factory=list)
-    subtask_answers: list[str] = Field(default_factory=list)
+    used_tools: Annotated[list[str], UntrackedValue(list)] = Field(default_factory=list)
+    subtasks: Annotated[list[dict], UntrackedValue(list)] = Field(default_factory=list)
+    subtask_answers: Annotated[list[str], UntrackedValue(list)] = Field(default_factory=list)
     declared_parts: int = 0
-    route_hint: dict = Field(default_factory=dict)
+    route_hint: Annotated[dict, UntrackedValue(dict)] = Field(default_factory=dict)
     safety_verdict: str = ""
 
 
@@ -192,8 +194,8 @@ def _history_text(state) -> str:
 
 
 
-# 每轮的身份（记忆版开关、记忆切片、专家用过的工具）随 `context=` 传进团队图，
-# 工具与中间件从 `runtime.context` 读 —— 不再用模块级 contextvars 兜这一层。
+# 每轮的身份（记忆版开关、记忆切片、本轮用户、专家用过的工具）随 `context=` 传进团队图，
+# 工具从注入的 `ToolRuntime` 读、中间件从 `runtime.context` 读 —— 不用模块级 contextvars。
 
 # "联网"就是这两个工具；observe_sky / nasa_* 是本地或自家 API，不算。
 _WEB_TOOL_NAMES = frozenset({"search_web", "fetch_web_page"})
@@ -230,6 +232,7 @@ class WorkerState(LibraryAgentState):
     memory_high: NotRequired[bool]
     summary: NotRequired[str]
     conversation: NotRequired[list[str]]
+
 
 def _own_messages(messages: list) -> list:
     """本专家**自己的**消息（工具往返），**不含任何团队历史**。"""
@@ -456,6 +459,7 @@ def _build_workers() -> dict:
         agents[name] = builder(
             middleware=[_TeamContext(prefix), *_build_middleware(True, name)],
             state_schema=WorkerState,
+            context_schema=TeamContext,
             name=name,
         )
     for name, prefix, thinking in (("chatbot", _prefix_chat, False),
@@ -465,6 +469,7 @@ def _build_workers() -> dict:
             tools=[],
             middleware=[_TeamContext(prefix, own_messages=False), *_build_middleware(True, name)],
             state_schema=WorkerState,
+            context_schema=TeamContext,
             name=name,
         )
     return agents
@@ -580,24 +585,20 @@ def route_after_safety_gate(state: AgentState) -> str:
 
 async def refuse_node(state: AgentState) -> dict:
     """安全拒绝：生成一句温和拒绝语并直接 END（不走 memory_postprocess，拒绝内容不沉淀记忆）。"""
-    llm = _build_llm(thinking=False)
-    out: dict = {}
     t0 = time.monotonic()
     try:
-        resp = await llm.ainvoke([
+        resp = await _build_llm(thinking=False).ainvoke([
             {"role": "system", "content": REFUSE_SYSTEM},
             {"role": "user", "content": state.request},
         ])
         text = (resp.content or "").strip() or REFUSE_FALLBACK
-        if text != REFUSE_FALLBACK:
-            out["_reply"] = resp
     except Exception:
         logger.warning("[refuse] 拒绝语生成失败，用兜底字符串", exc_info=True)
         text = REFUSE_FALLBACK
     logger.info("%s refuse %.2fs%s", timing_prefix(*state_ids(state)),
                 time.monotonic() - t0,
-                "（异常兜底）" if not out and text == REFUSE_FALLBACK else "")
-    return {"answer": text, "conversation": [f"助手：{text}"], **out}
+                "（异常兜底）" if text == REFUSE_FALLBACK else "")
+    return {"answer": text, "conversation": [f"助手：{text}"]}
 
 
 
@@ -776,11 +777,6 @@ def _parts_of(state: dict) -> list[tuple[str, str]]:
         if text:
             out.append((str(st_.get("request") or ""), text))
     return out
-
-
-def _used_web_tools(used_tools) -> bool:
-    """本轮联网过吗（search_web / fetch_web_page）。"""
-    return bool(_WEB_TOOL_NAMES.intersection(used_tools or []))
 
 
 def _used_web_tools(used_tools) -> bool:
@@ -1104,16 +1100,9 @@ _WORKER_TOOL_NAMES = frozenset(_TOOL_TO_WORKER)
 
 TEAM_RECURSION_LIMIT = 150
 
-
-_TEAM_NS = "team"
-
-
-def _is_parallel_branch(path) -> bool:
-    """这条流式消息是否出自**多部分并行**的某个分支。"""
-    segs = [str(p).split(":", 1)[0] for p in path]
-    if len(segs) < 2 or segs[0] != _TEAM_NS:
-        return False
-    return segs[1] != "tools"
+# 每轮只在结束时落一次 checkpoint：本项目没有 HITL / 时间旅行 / 断点续跑，
+# 而默认的 "async" 会在每个 superstep 写一次（一轮问答几十次）。
+DURABILITY = "exit"
 
 
 def _worker_call_names(msg) -> set[str]:
@@ -1192,7 +1181,7 @@ async def _run_expert(worker: str, task: str, context: str = "",
             "task": task,
             "memory_text": context,
             "memory_high": from_memory,
-        })
+        }, context=ctx)
     except Exception as exc:
         logger.warning("[team] %s 失败：%s", worker, exc)
         return _PART_FAILED
@@ -1467,32 +1456,29 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     if _team_graph is None:
         raise RuntimeError("团队子图未初始化（应先调用 build_multiagent）")
 
-    # 专家手里的 `personal_memory_search` 要按用户隔离，而专家是按名字预先构建的
-    # 单例 —— 只能把本轮用户放进上下文，团队跑完立即复位。
-    memory_token = set_memory_user(state.user_id)
+    # 专家是按名字预先构建的单例，本轮的用户只能随 `context=` 传进去 ——
+    # 工具从注入的 `ToolRuntime` 读，中间件从 `request.runtime.context` 读。
     ctx = TeamContext(memory_mode=_use_memory_agent(state),
-                      memory_slice=state.memory_text or "")
-    try:
-        result = await _team_graph.ainvoke(
-            {
-                "messages": [{"role": "user", "content": state.request}],
-                "request": state.request,
-                "task": "",
-                "user_id": state.user_id,
-                "request_id": state.request_id,
-                "thread_id": state.thread_id,
-                "memory_text": state.memory_text,
-                "memory_high": state.memory_high,
-                "summary": state.summary,
-                "conversation": list(state.conversation),
-                "route_hint": state.route_hint or {},
-                "safety_verdict": state.safety_verdict,
-            },
-            {**config, "recursion_limit": TEAM_RECURSION_LIMIT},
-            context=ctx,
-        )
-    finally:
-        reset_memory_user(memory_token)
+                      memory_slice=state.memory_text or "",
+                      user_id=state.user_id)
+    result = await _team_graph.ainvoke(
+        {
+            "messages": [{"role": "user", "content": state.request}],
+            "request": state.request,
+            "task": "",
+            "user_id": state.user_id,
+            "request_id": state.request_id,
+            "thread_id": state.thread_id,
+            "memory_text": state.memory_text,
+            "memory_high": state.memory_high,
+            "summary": state.summary,
+            "conversation": list(state.conversation),
+            "route_hint": state.route_hint or {},
+            "safety_verdict": state.safety_verdict,
+        },
+        {**config, "recursion_limit": TEAM_RECURSION_LIMIT},
+        context=ctx,
+    )
     messages = result.get("messages", [])
     records = _read_transcript(messages)
     workers = [r["worker"] for r in records]
@@ -1643,6 +1629,24 @@ async def delete_thread(thread_id: str) -> bool:
     return False
 
 
+async def close_checkpointer() -> None:
+    """进程退出时释放 checkpoint 的 Redis 连接池。"""
+    global _async_checkpointer
+    cp = _async_checkpointer
+    _async_checkpointer = None
+    for name in ("aclose", "close"):
+        fn = getattr(cp, name, None)
+        if fn is None:
+            continue
+        try:
+            result = fn()
+            if asyncio.iscoroutine(result):
+                await result
+            return
+        except Exception as exc:
+            logger.warning("关闭 checkpoint 连接失败（%s）: %s", name, exc)
+
+
 _prune_tasks: set = set()
 
 
@@ -1684,6 +1688,28 @@ async def thread_exists(thread_id: str) -> bool:
         return True
 
 
+_TEAM_NODE_TIMEOUT = TimeoutPolicy(
+    run_timeout=settings.answer_deadline_seconds,
+    idle_timeout=settings.team_idle_timeout_seconds,
+)
+
+
+async def _compose_fallback(state: AgentState, error: NodeError) -> Command:
+    """合成节点失败时的兜底：退回各部分的直接拼接，别让整轮没答案。"""
+    logger.warning("[compose] 合成失败（%s），退回直接拼接: %s",
+                   type(error.error).__name__, error.error)
+    parts = [p for p in (state.subtask_answers or []) if (p or "").strip()]
+    answer = "\n\n".join(parts)
+    if not answer:
+        answer = (state.answer or "").strip()
+    if not answer:
+        answer = "抱歉，这一轮没有生成出有效回答。请再试一次，或把问题说得更具体一些。"
+    return Command(goto="memory_postprocess", update={
+        "answer": answer,
+        "conversation": [f"用户：{state.request}", f"助手：{answer}"],
+    })
+
+
 def _build_graph() -> StateGraph:
     """构建图（不含 compile），供同步/异步两种 compile 复用同一张图结构。"""
     global _team_graph
@@ -1694,8 +1720,9 @@ def _build_graph() -> StateGraph:
     graph.add_node("summarize", summarize_node)
     graph.add_node("safety_gate", safety_gate_node)
     graph.add_node("refuse", refuse_node)
-    graph.add_node("team", team_node)
-    graph.add_node("compose", compose_node)
+    # 团队是整个请求的绝大部分耗时：超时按"单轮总预算"卡，闲置超时防止卡死不出字。
+    graph.add_node("team", team_node, timeout=_TEAM_NODE_TIMEOUT)
+    graph.add_node("compose", compose_node, error_handler=_compose_fallback)
     graph.add_node("reviewer", reviewer_node)
     graph.add_node("memory_postprocess", memory_postprocess_node)
     graph.add_node("profile_updater", profile_updater_node)
@@ -1739,6 +1766,23 @@ _DELTA_CHUNK = 120
 
 # 首段正文先攥到这个字数再放行：太短又不像开头，多半是"好的"这类衬词。
 _LEAD_HOLD_CHARS = 20
+
+
+def _text_of(msg) -> str:
+    """这条消息的正文。走 `content_blocks`，换 provider 也不用改这里。"""
+    blocks = getattr(msg, "content_blocks", None)
+    if blocks:
+        parts = [b.get("text") or "" for b in blocks if b.get("type") == "text"]
+        if parts:
+            return "".join(parts)
+    content = getattr(msg, "content", "")
+    return content if isinstance(content, str) else ""
+
+
+def _reasoning_of(msg) -> str:
+    """这条消息的思考增量（`content_blocks` 里的 reasoning 块）；没有返回空串。"""
+    blocks = getattr(msg, "content_blocks", None) or []
+    return "".join(b.get("reasoning") or "" for b in blocks if b.get("type") == "reasoning")
 
 # 一眼能认出"这是正文开头"的结构标记，见到就立刻放行。
 _BODY_MARKS = ("#", ">", "-", "*", "|", "**", "【", "「", "1.", "2.")
@@ -1839,7 +1883,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     _subtask_n = 1
     _parts_announced = False
     _reset_done = False
-    _seen_parallel = False
     _handoff_done = 0
     _handoff_seen: set[str] = set()
     _dispatch_rounds = 0
@@ -1870,15 +1913,19 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         _parts_announced = True
         yield {"status": "这个请求包含多个部分，正在依次处理…"}
     request_id = uuid.uuid4().hex
-    async for event in graph.astream(
+    async for part in graph.astream(
         {"request": request, "user_id": user_id,
          "request_id": request_id, "thread_id": thread_id},
         config=config,
         stream_mode=["messages", "custom"],
         subgraphs=True,
+        durability=DURABILITY,
+        version="v2",
     ):
         try:
-            path, mode, payload = event[0], event[1], event[2]
+            mode = part["type"]
+            path = part["ns"]
+            payload = part["data"]
 
             if mode == "custom":
                 kind = (payload or {}).get("progress")
@@ -1959,13 +2006,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     # 一轮派几个），实际派几位由总指挥临场定，经常对不上。
                     yield {"status": f"第 {_handoff_done} 部分已返回，"
                                      "正在判断还差什么…"}
-            if path and _is_parallel_branch(path):
-                if not _seen_parallel:
-                    _seen_parallel = True
-                    if not _parts_announced:
-                        _parts_announced = True
-                        yield {"status": "正在同时处理多个部分…"}
-            _suppress = _subtask_n > 1 or _seen_parallel
+            # 压制只认 `_subtask_n`：并行与串行两条路在 namespace 上**长得一样**
+            # （都是 `('team:x', 'tools:y')`），按路形状分不出来，也不需要分。
+            _suppress = _subtask_n > 1
 
             if path:
                 path_str = str(path)
@@ -1976,17 +2019,15 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     continue
                 if owner == "supervisor":
                     continue
-                if owner not in _TEAM_WORKERS and not _is_parallel_branch(path):
+                if owner not in _TEAM_WORKERS:
                     continue
-                _reasoning = (getattr(msg, "additional_kwargs", None) or {}).get(
-                    "reasoning_content"
-                )
+                _reasoning = _reasoning_of(msg)
                 if _reasoning:
                     # 模型又回去想了：刚攒的那半句不是正文。
                     if _drop_lead(path_str):
                         logger.info("[stream][path=%s] 丢掉工具循环里的首段过程话", path_str)
                     yield {"thinking": _reasoning}
-                c = getattr(msg, "content", "") or ""
+                c = _text_of(msg)
                 if not c:
                     # 空块（工具调用分片、纯用量块）也算"这句话说完了"。
                     _drop_lead(path_str)
@@ -2011,7 +2052,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             else:
                 if node not in ("compose", "refuse"):
                     continue
-                c = getattr(msg, "content", "") or ""
+                c = _text_of(msg)
                 if c:
                     async for _fr in _flush_leads():
                         yield _fr

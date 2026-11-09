@@ -278,7 +278,9 @@ def test_ask_endpoint_appends_review_only_when_failed(monkeypatch):
     review = {}
 
     class _FakeGraph:
-        async def ainvoke(self, state, config=None):
+        async def ainvoke(self, state, config=None, durability=None):
+            # 端点必须按 "exit" 落 checkpoint（默认每个 superstep 都写）。
+            assert durability == "exit", durability
             return {"next": "research", "answer": "正文", "memory_hits": 0, **review}
 
     async def _get(request):

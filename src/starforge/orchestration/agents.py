@@ -4,7 +4,13 @@ import asyncio
 
 import httpx
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelRetryMiddleware, ToolCallLimitMiddleware
+from langchain.agents.middleware import (
+    ContextEditingMiddleware,
+    ClearToolUsesEdit,
+    ModelRetryMiddleware,
+    ToolCallLimitMiddleware,
+    ToolErrorMiddleware,
+)
 from langchain_deepseek import ChatDeepSeek
 
 from starforge.config import settings
@@ -159,16 +165,24 @@ def _model_guard() -> list:
     return [ModelRetryMiddleware(max_retries=2, backoff_factor=1.5, on_failure="error")]
 
 
+def _tool_error_to_model(exc: Exception, request) -> str | None:
+    """工具异常转成模型看得见的错误文本，让它自己改参数重试；只报类型，不报细节。"""
+    return (f"`{request.tool_call['name']}` 调用失败（{type(exc).__name__}）。"
+            "请检查参数后重试，或改用别的工具。")
+
+
 def _build_middleware(enable_search: bool, route: str):
     """构建中间件链。搜索版 agent 加工具调用次数限制（防无限搜索拖慢响应）。"""
-    base = [safety_middleware, tool_monitor, usage_log, make_model_log(route),
-            *_model_guard()]
+    base = [safety_middleware, ToolErrorMiddleware(on_error=_tool_error_to_model),
+            tool_monitor, usage_log, make_model_log(route), *_model_guard()]
     if not enable_search:
         return base
     return [
         ToolCallLimitMiddleware(tool_name="search_web", run_limit=SEARCH_LIMIT, exit_behavior="continue"),
+        # 工具循环里旧的工具结果会一直堆在上下文里：超阈值就清掉最老的几轮，保留最近 3 个。
+        ContextEditingMiddleware(edits=[ClearToolUsesEdit(trigger=60000, keep=3)]),
         # fetch 不再单独限次：提示词已说明「搜索结果自带正文」，抓取只在用户给链接时发生，
-        # 再叠一层硬上限只会让正当的补抓被截断。总量仍受 max_tools_per_expert 约束。
+        # 再叠一层硬上限只会让正当的补抓被截断。
         *base,
     ]
 
@@ -210,13 +224,14 @@ def researcher_prompt(enable_search: bool) -> str:
     )
 
 
-def build_researcher(*, middleware, state_schema=None, name=None):
+def build_researcher(*, middleware, state_schema=None, context_schema=None, name=None):
     """构建研究员 agent。"""
     return create_agent(
         model=_build_llm(),
         tools=[search_web, fetch_web_page, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
+        context_schema=context_schema,
         name=name,
     )
 
@@ -236,12 +251,13 @@ OBSERVER_PROMPT = (
 )
 
 
-def build_observer(*, middleware, state_schema=None, name=None):
+def build_observer(*, middleware, state_schema=None, context_schema=None, name=None):
     return create_agent(
         model=_build_llm(),
         tools=[observe_sky, suggest_tonight, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
+        context_schema=context_schema,
         name=name,
     )
 
@@ -262,12 +278,13 @@ DATA_RESEARCHER_PROMPT = (
 )
 
 
-def build_data_researcher(*, middleware, state_schema=None, name=None):
+def build_data_researcher(*, middleware, state_schema=None, context_schema=None, name=None):
     return create_agent(
         model=_build_llm(),
         tools=[nasa_apod, nasa_neo, search_web, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
+        context_schema=context_schema,
         name=name,
     )
 
@@ -329,12 +346,13 @@ def science_teacher_prompt(enable_search: bool) -> str:
     )
 
 
-def build_science_teacher(*, middleware, state_schema=None, name=None):
+def build_science_teacher(*, middleware, state_schema=None, context_schema=None, name=None):
     return create_agent(
         model=_build_llm(),
         tools=[search_web, fetch_web_page, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
+        context_schema=context_schema,
         name=name,
     )
 
@@ -365,12 +383,13 @@ def celebrity_prompt(enable_search: bool) -> str:
     )
 
 
-def build_celebrity(*, middleware, state_schema=None, name=None):
+def build_celebrity(*, middleware, state_schema=None, context_schema=None, name=None):
     return create_agent(
         model=_build_llm(),
         tools=[search_web, fetch_web_page, get_date_info, personal_memory_search],
         middleware=middleware,
         state_schema=state_schema,
+        context_schema=context_schema,
         name=name,
     )
 

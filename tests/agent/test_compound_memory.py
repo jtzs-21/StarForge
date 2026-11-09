@@ -14,6 +14,7 @@ import pytest
 
 import starforge.orchestration.agents as A
 import starforge.orchestration.multiagent as MA
+from starforge.orchestration.runcontext import TeamContext
 from starforge.tools import memory_tools as MT
 
 
@@ -141,6 +142,48 @@ def test_the_supervisor_is_told_to_slice_memory_per_part():
 
 # ── 第三层：专家自主补搜 ──────────────────────────────────────────────────
 
+def _ask_personal_memory(user_id: str, monkeypatch):
+    """真跑一次 agent，让框架把 `runtime.context` 注入工具 —— 这才是契约本身。"""
+    from langchain.agents import create_agent
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    class _Scripted(BaseChatModel):
+        script: list = []
+        idx: int = 0
+
+        @property
+        def _llm_type(self):
+            return "scripted"
+
+        def bind_tools(self, tools, **kw):
+            return self
+
+        def _generate(self, m, stop=None, run_manager=None, **kw):
+            msg = self.script[min(self.idx, len(self.script) - 1)]
+            self.idx += 1
+            return ChatResult(generations=[ChatGeneration(message=msg)])
+
+        async def _agenerate(self, m, stop=None, run_manager=None, **kw):
+            return self._generate(m)
+
+    agent = create_agent(
+        model=_Scripted(script=[
+            AIMessage(content="", tool_calls=[
+                {"name": "personal_memory_search", "args": {"query": "我的望远镜"}, "id": "c1"}]),
+            AIMessage(content="done"),
+        ]),
+        tools=[MT.personal_memory_search],
+        context_schema=TeamContext,
+    )
+    out = asyncio.run(agent.ainvoke(
+        {"messages": [{"role": "user", "content": "我的望远镜"}]},
+        context=TeamContext(user_id=user_id),
+    ))
+    return next((m.content for m in out["messages"] if getattr(m, "type", "") == "tool"), "")
+
+
 def test_personal_memory_search_is_scoped_to_the_current_user(monkeypatch):
     seen: dict = {}
 
@@ -151,14 +194,7 @@ def test_personal_memory_search_is_scoped_to_the_current_user(monkeypatch):
 
     monkeypatch.setattr(MT, "search_research", fake_search)
 
-    async def go():
-        token = MT.set_memory_user("u-42")
-        try:
-            return await MT.personal_memory_search.ainvoke({"query": "我的望远镜"})
-        finally:
-            MT.reset_memory_user(token)
-
-    out = asyncio.run(go())
+    out = _ask_personal_memory("u-42", monkeypatch)
 
     assert seen["user_id"] == "u-42", f"个人记忆没按用户隔离: {seen}"
     assert "80mm" in out, out
@@ -170,7 +206,7 @@ def test_personal_memory_search_fails_closed_without_a_scope(monkeypatch):
     called: list = []
     monkeypatch.setattr(MT, "search_research", lambda *a, **kw: called.append(1) or [])
 
-    out = asyncio.run(MT.personal_memory_search.ainvoke({"query": "我的望远镜"}))
+    out = _ask_personal_memory("", monkeypatch)
 
     assert out == "无相关记忆", out
     assert not called, "没有用户范围却真的去检索了"
@@ -178,15 +214,7 @@ def test_personal_memory_search_fails_closed_without_a_scope(monkeypatch):
 
 def test_personal_memory_search_reports_nothing_found(monkeypatch):
     monkeypatch.setattr(MT, "search_research", lambda *a, **kw: [])
-
-    async def go():
-        token = MT.set_memory_user("u-1")
-        try:
-            return await MT.personal_memory_search.ainvoke({"query": "随便问点"})
-        finally:
-            MT.reset_memory_user(token)
-
-    assert asyncio.run(go()) == "无相关记忆"
+    assert _ask_personal_memory("u-1", monkeypatch) == "无相关记忆"
 
 
 def test_every_answering_expert_can_search_personal_memory(monkeypatch):
@@ -211,31 +239,32 @@ def test_the_memory_tool_is_async_so_it_keeps_the_user_scope():
 
 
 def test_the_user_scope_survives_the_hop_into_an_expert_graph(monkeypatch):
-    """`team_node` 设的范围要能穿过 `agent.ainvoke` 到达专家图内部。"""
-    from langchain_core.messages import AIMessage
-    from langgraph.graph import END, START, StateGraph
-
+    """用户范围靠 `context=` 走，不靠 contextvar：`_run_expert` 必须把它传下去。"""
     seen: dict = {}
 
-    async def node(state):
-        seen["user"] = MT._USER_SCOPE.get()
-        return {"messages": [AIMessage(content="ok")]}
+    class _ProbeAgent:
+        """拿到什么 context 就记下来（只测接线，不跑真 agent）。"""
 
-    g = StateGraph(MA.WorkerState)
-    g.add_node("probe", node)
-    g.add_edge(START, "probe")
-    g.add_edge("probe", END)
-    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", g.compile(name="researcher"))
+        async def ainvoke(self, _input, context=None, **_kw):
+            seen["user"] = getattr(context, "user_id", None)
+            return {"messages": [type("M", (), {"content": "ok",
+                                                "name": ""})()]}
 
-    async def go():
-        token = MT.set_memory_user("u-7")
-        try:
-            return await MA._run_expert("researcher", "任务")
-        finally:
-            MT.reset_memory_user(token)
+    monkeypatch.setitem(MA._TEAM_WORKERS, "researcher", _ProbeAgent())
 
-    assert asyncio.run(go()) == "ok"
+    ctx = TeamContext(user_id="u-7", memory_slice="")
+    out = asyncio.run(MA._run_expert("researcher", "任务", ctx=ctx))
+
+    assert out == "ok", out
     assert seen["user"] == "u-7", f"用户范围没进到专家图里: {seen}"
+
+
+def test_every_worker_agent_declares_the_team_context_schema():
+    """专家图的 `context_schema` 必须是 `TeamContext`，否则 `context=` 传不进去。"""
+    for name, agent in MA._TEAM_WORKERS.items():
+        schema = getattr(agent, "context_schema", None) or getattr(
+            getattr(agent, "builder", None), "context_schema", None)
+        assert schema is TeamContext, f"{name} 没声明 context_schema: {schema!r}"
 
 
 def test_an_empty_request_does_not_blow_up_the_search(monkeypatch, _no_io):

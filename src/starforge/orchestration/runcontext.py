@@ -1,4 +1,4 @@
-"""总指挥一轮运行的上下文：记忆切片、记忆版开关、专家用过的工具。"""
+"""总指挥一轮运行的上下文：记忆切片、记忆版开关、专家用过的工具、本轮用户。"""
 
 from dataclasses import dataclass, field
 
@@ -10,3 +10,5 @@ class TeamContext:
     memory_mode: bool = False
     memory_slice: str = ""
     used_tools: set = field(default_factory=set)
+    # 个人记忆必须按用户隔离；专家是按名字预先构建的单例，只能随运行传进来。
+    user_id: str = ""

@@ -1,11 +1,11 @@
 """SSE 流式的过滤规则（全部离线，用假图喂事件，不调 LLM）。"""
 import asyncio
 
-from starforge.orchestration.multiagent import _is_parallel_branch, _owner_of, stream_answer
+from starforge.orchestration.multiagent import _owner_of, stream_answer
 
 class _Msg:
     def __init__(self, content="", type="AIMessageChunk", tool_call_chunks=None,
-                 usage_metadata=None, additional_kwargs=None):
+                 usage_metadata=None, additional_kwargs=None, content_blocks=None):
         self.content = content
         self.type = type
         self.tool_call_chunks = tool_call_chunks or []
@@ -15,6 +15,21 @@ class _Msg:
         # 桩上省了它，生产代码一访问就是 AttributeError（而且会被流式的
         # `except Exception: continue` 吞掉，测试还不会红）。
         self.additional_kwargs = additional_kwargs or {}
+        # 生产代码从 `content_blocks` 取正文与思考（换 provider 也不用改）；真消息
+        # 总有这个属性，桩必须给，且要按真消息的规则归一化，否则测的不是那条路。
+        if content_blocks is not None:
+            self.content_blocks = content_blocks
+        else:
+            blocks = []
+            reasoning = self.additional_kwargs.get("reasoning_content")
+            if reasoning:
+                blocks.append({"type": "reasoning", "reasoning": reasoning})
+            if isinstance(content, str):
+                if content:
+                    blocks.append({"type": "text", "text": content})
+            elif content:
+                blocks.extend(content)
+            self.content_blocks = blocks
 
 class _FakeGraph:
     """只实现 stream_answer 用到的两个方法。"""
@@ -22,29 +37,47 @@ class _FakeGraph:
     def __init__(self, events, final=None):
         self._events = events
         self._final = final or {}
+        self.kwargs = None
 
     async def astream(self, *a, **kw):
-        # 真图现在用 stream_mode=["messages","custom"]，产出 (path, mode, payload)
-        # 三元组。假图照同样形状喂，否则测的就不是真代码走的那条路。
+        # 真图用 stream_mode=["messages","custom"] + version="v2"，产出
+        # {"type","ns","data"}；假图照同样形状喂，否则测的不是真代码那条路。
+        # 用例里仍允许写旧的 `(ns, mode, payload)` / `(ns, payload)` 元组，
+        # 这里统一转成 v2 的 part —— 生产代码只见到 part。
+        self.kwargs = kw
         for e in self._events:
-            yield e
+            yield _to_part(e)
 
     async def aget_state(self, config):
         return type("S", (), {"values": self._final})()
 
+def _to_part(e):
+    """旧式事件元组 → v2 `StreamPart`；已是 part 就原样返回。"""
+    if isinstance(e, dict):
+        return e
+    if len(e) == 3:
+        ns, mode, data = e
+        return {"type": mode, "ns": ns, "data": data}
+    ns, data = e
+    return {"type": "messages", "ns": ns, "data": data}
+
+def _part(ns, type, data):
+    """一条 v2 `StreamPart`。"""
+    return {"type": type, "ns": ns, "data": data}
+
 def _sub(content, node="researcher"):
     """一条子图消息事件。"""
-    return ((f"{node}:run-1",), "messages", (_Msg(content=content), {"langgraph_node": node}))
+    return _part((f"{node}:run-1",), "messages", (_Msg(content=content), {"langgraph_node": node}))
 
 def _main(content, node):
-    """一条主图消息事件（path 为空）。"""
-    return ((), "messages", (_Msg(content=content), {"langgraph_node": node}))
+    """一条主图消息事件（ns 为空）。"""
+    return _part((), "messages", (_Msg(content=content), {"langgraph_node": node}))
 
 def _progress(name, path=("researcher:run-1",), content=None):
     """一条**进度自定义事件** —— 由中间件 `emit_progress` 发出，与路径形状无关。"""
     if content is None:
-        return (path, "custom", {"progress": "tool_start", "name": name})
-    return (path, "custom", {"progress": "tool_result", "name": name, "content": content})
+        return _part(path, "custom", {"progress": "tool_start", "name": name})
+    return _part(path, "custom", {"progress": "tool_result", "name": name, "content": content})
 
 async def _collect(events, final=None, request="问题"):
     out = []
@@ -55,6 +88,24 @@ async def _collect(events, final=None, request="问题"):
 
 def _text(events):
     return "".join(ev["delta"] for ev in events if ev.get("delta"))
+
+
+def test_astream_asks_for_the_typed_v2_parts_and_exit_durability():
+    """必须显式要 v2 一致形状 + 结束时才落 checkpoint（默认每个 superstep 都写）。"""
+    from starforge.orchestration.multiagent import DURABILITY
+
+    g = _FakeGraph([_sub("正文")])
+    asyncio.run(_drain(g))
+    assert g.kwargs["version"] == "v2", g.kwargs
+    assert g.kwargs["durability"] == DURABILITY == "exit", g.kwargs
+    assert g.kwargs["subgraphs"] is True, g.kwargs
+
+
+async def _drain(graph):
+    """跑一遍真 stream_answer，只为让假图记下它收到的 kwargs。"""
+    from starforge.orchestration.multiagent import stream_answer
+    async for _ in stream_answer("问题", thread_id="t", graph=graph):
+        pass
 
 def test_midanswer_common_words_are_not_dropped():
     """正文中间的「正在」这类词不能被删（删了用户看到残句且无提示）。"""
@@ -386,9 +437,9 @@ class _SlowGraph:
     """首块 token 与用量块之间隔 60ms，用来验证耗时确实被量到（而不是恒为 0）。"""
 
     async def astream(self, *a, **kw):
-        yield _sub("第一块")
+        yield _to_part(_sub("第一块"))
         await asyncio.sleep(0.06)
-        yield _usage_event(**_USAGE)
+        yield _to_part(_usage_event(**_USAGE))
 
     async def aget_state(self, config):
         return type("S", (), {"values": {}})()
@@ -422,12 +473,12 @@ def test_tool_time_is_not_counted_as_model_time():
     """第二轮模型耗时不能把工具耗时算进去（要重置计时起点）。"""
     class _GraphWithSlowTool:
         async def astream(self, *a, **kw):
-            yield _sub("第一轮模型输出")
-            yield _usage_event(**_USAGE)
+            yield _to_part(_sub("第一轮模型输出"))
+            yield _to_part(_usage_event(**_USAGE))
             yield _tool_event("search_web", "- 标题: https://a\n摘要")
             await asyncio.sleep(0.15)          # 假装工具跑了 150ms
-            yield _sub("第二轮模型输出")
-            yield _usage_event(**_USAGE)
+            yield _to_part(_sub("第二轮模型输出"))
+            yield _to_part(_usage_event(**_USAGE))
 
         async def aget_state(self, config):
             return type("S", (), {"values": {}})()
@@ -447,16 +498,16 @@ class _GraphWithParallelTools:
     """一次模型调用**同时**派发三个工具，各自在不同时刻返回。"""
 
     async def astream(self, *a, **kw):
-        yield _sub("我先搜三个方向")
-        yield _usage_event(**_USAGE)          # 模型出完 → 三个工具同时被派发
+        yield _to_part(_sub("我先搜三个方向"))
+        yield _to_part(_usage_event(**_USAGE))          # 模型出完 → 三个工具同时被派发
         await asyncio.sleep(0.10)
         yield _tool_event("search_web", "- 标题: https://a\n摘要")
         await asyncio.sleep(0.10)
-        yield _tool_event("fetch_web_page", "正文")
+        yield _to_part(_tool_event("fetch_web_page", "正文"))
         await asyncio.sleep(0.05)
-        yield _tool_event("get_asteroid_data", "数据")
-        yield _sub("搜完了，我来汇总")
-        yield _usage_event(**_USAGE)          # 又轮到模型 → 这一批到此结束
+        yield _to_part(_tool_event("get_asteroid_data", "数据"))
+        yield _to_part(_sub("搜完了，我来汇总"))
+        yield _to_part(_usage_event(**_USAGE))          # 又轮到模型 → 这一批到此结束
 
     async def aget_state(self, config):
         return type("S", (), {"values": {}})()
@@ -481,8 +532,8 @@ def test_last_batch_is_still_reported_when_no_model_call_follows():
 
     class _GraphEndingOnTools:
         async def astream(self, *a, **kw):
-            yield _sub("先出模型")
-            yield _usage_event(**_USAGE)
+            yield _to_part(_sub("先出模型"))
+            yield _to_part(_usage_event(**_USAGE))
             await asyncio.sleep(0.08)
             yield _tool_event("search_web", "- 标题: https://a\n摘要")
 
@@ -538,39 +589,36 @@ def test_supervisor_body_stays_hidden():
     assert _text(events) == "正文", f"总指挥的话漏进正文: {_text(events)!r}"
 
 
-# ── 多部分并行分支的归属（真跑才暴露的一类问题）──────────────────────────
-# 并行的分支是 `team_node` 里 `asyncio.gather` 直接调起来的，命名空间里**没有专家名** ——
-# LangGraph 给并发子调用的第二段是任务序号（实测 `('team', '1')` / `('team', '2')`），
-# 而不是串行那条路的 `('team', 'researcher')`。按名字判会把它们整条丢掉：
-# 实测复合题里专家跑了 90 秒、调了十几次工具，用户**连一句"正在搜索"都看不到**。
+# ── 多部分请求的压制（真跑才暴露的一类问题）──────────────────────────────
+# 并行与串行两条路的 namespace **长得一样**（实测都是 `('team:x', 'tools:y')`），
+# 按路形状分不出来也不需要分：压制只认「这一轮实际要几个部分」这条判据。
 
-def test_parallel_branch_is_recognized_by_shape_not_by_name():
-    """并行分支与串行分支**只能按命名空间形状分**，两者都带的是专家名。"""
-    assert _is_parallel_branch(("team:abc", "1")) is True
-    assert _is_parallel_branch(("team:abc", "2")) is True
-    # 串行那条路不能被误判成并行 —— 误判会把专家的正文压掉，用户看到空白
-    assert _is_parallel_branch(("team:abc", "tools:run-2")) is False
-    # 团队图自己那一条不算
-    assert _is_parallel_branch(("team:abc",)) is False
-    # 别的子图（记忆）不能混进来
-    assert _is_parallel_branch(("memory_creator:q",)) is False
-    assert _is_parallel_branch(()) is False
+def test_parallel_dispatch_suppresses_body_from_the_first_frame():
+    """一轮派两位 → 从派活那一帧起就压住，专家半成品一个字都不流。"""
+    events = asyncio.run(_collect([
+        _dispatch(2),
+        _sub("第一位半成品"),
+        _sub("第二位半成品", node="observer"),
+        _compose("合成后的最终答案"),
+    ]))
+    assert _text(events) == "合成后的最终答案", f"中间正文漏出去了: {_text(events)!r}"
 
 
 def test_parallel_branch_progress_reaches_the_user():
-    """并行分支的**进度**要放行 —— 正文可以压，但"正在联网搜索…"是唯一证明还在干活的东西。"""
+    """多部分期间**进度**要放行 —— "正在联网搜索…"是唯一证明还在干活的东西。"""
     events = asyncio.run(_collect([
-        (("team:run-1", "1"), "messages", (_Msg(content="", tool_call_chunks=[
-            {"name": "search_web", "id": "t1", "args": ""}]), {})),
+        _dispatch(2),
+        _progress("search_web", path=("team:run-1", "tools:run-3")),
     ]))
     kinds = [k for ev in events for k in ev]
-    assert "status" in kinds, f"并行分支的进度被吞了: {events}"
+    assert "status" in kinds, f"多部分的进度被吞了: {events}"
 
 
 def test_parallel_branch_body_is_suppressed():
-    """并行分支的**正文**要压掉：那条路只可能是多部分，用户等的是合成本。"""
+    """多部分的专家**正文**要压掉：用户等的是末尾合成本。"""
     events = asyncio.run(_collect([
-        (("team:run-1", "1"), "messages", (_Msg(content="专家半成品正文"), {})),
+        _dispatch(2),
+        _sub("专家半成品正文"),
     ]))
     assert _text(events) == "", f"多部分的专家半成品漏给了用户: {_text(events)!r}"
 
@@ -586,6 +634,31 @@ def test_thinking_frame_streams_before_answer():
     ds = [i for i, ev in enumerate(events) if ev.get("delta")]
     assert ths and ds and ths[0] < ds[0], f"思考帧顺序不对: {events}"
     assert "先核对" not in _text(events), "思考内容混进了正文"
+
+
+def test_thinking_is_read_from_standard_blocks_not_a_provider_field():
+    """思考从 `content_blocks` 取 —— 换 provider 不该让思考气泡静默失效。
+
+    真消息的 `content_blocks` 由库里归一化（各家的私有字段都进得来）；
+    这里给一条**只有标准块、没有 reasoning_content** 的消息。
+    """
+    m = _Msg(content="", content_blocks=[{"type": "reasoning", "reasoning": "标准块里的思考"}])
+    events = asyncio.run(_collect([
+        (("team:run-1", "tools:run-3"), "messages",
+         (m, {"langgraph_node": "model", "lc_agent_name": "researcher"})),
+    ]))
+    assert [e["thinking"] for e in events if e.get("thinking")] == ["标准块里的思考"], events
+
+
+def test_text_is_read_from_standard_blocks_not_a_provider_field():
+    """正文同理：只有标准 text 块时也要流出来（不能因为 content 是 list 就丢字）。"""
+    m = _Msg(content=[{"type": "text", "text": "标准块里的正文"}],
+             content_blocks=[{"type": "text", "text": "标准块里的正文"}])
+    events = asyncio.run(_collect([
+        (("team:run-1", "tools:run-3"), "messages",
+         (m, {"langgraph_node": "model", "lc_agent_name": "researcher"})),
+    ]))
+    assert _text(events) == "标准块里的正文", f"正文丢了: {_text(events)!r}"
 
 
 def test_chunk_with_thinking_and_content_yields_both():

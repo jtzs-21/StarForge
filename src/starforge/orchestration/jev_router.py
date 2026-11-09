@@ -231,6 +231,8 @@ async def classify(
     *,
     model: str | None = None,
     timeout: float | None = None,
+    request_id: str = "",
+    thread_id: str = "",
 ) -> JevHint | None:
     """问一次 JEV（route + is_compound）。**永不抛**：任何失败 → None（回落）。"""
     if fastpath_mode() == "off":
@@ -249,6 +251,9 @@ async def classify(
         hit = _cache_get(ckey)
         if hit is not None:
             logger.debug("[jev] 命中缓存（%s → %s）", (request or "")[:20], hit.choice)
+            emit_event("jev", ok=True, choice=hit.choice, confidence=hit.confidence,
+                       compound_p=hit.compound_p, ms=0.0, cached=True,
+                       request_id=request_id, thread_id=thread_id)
             return hit
     payload = {
         "state": request,
@@ -289,7 +294,8 @@ async def classify(
         logger.warning("[jev] 分诊失败（回落总指挥）%s: %s",
                        type(exc).__name__, exc)
         emit_event("jev", ok=False, error=type(exc).__name__,
-                   ms=round((time.monotonic() - t0) * 1000, 1))
+                   ms=round((time.monotonic() - t0) * 1000, 1),
+                   request_id=request_id, thread_id=thread_id)
         return None
     ms = round((time.monotonic() - t0) * 1000, 1)
     logger.debug("[jev] %s conf=%.2f compound=%s · %.0fms · %s",
@@ -297,7 +303,8 @@ async def classify(
                  " ".join(f"{k}={v:.2f}" for k, v in
                           sorted(hint.probabilities.items(), key=lambda kv: -kv[1])))
     emit_event("jev", ok=True, choice=hint.choice, confidence=hint.confidence,
-               compound_p=hint.compound_p, ms=ms)
+               compound_p=hint.compound_p, ms=ms,
+               request_id=request_id, thread_id=thread_id)
     if not hint.choice:
         return None
     if ttl > 0:

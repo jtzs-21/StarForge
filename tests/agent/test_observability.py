@@ -76,6 +76,70 @@ def test_structured_events_go_to_a_separate_file():
     assert any("starforge.events.jsonl" in n for n in names), names
 
 
+# ── 文件必须是**合法 JSONL** ──────────────────────────────────────────────
+# 踩过的坑：事件 logger 和文本 logger 共用同一个 Formatter，写出来是
+# `2026-11-09 16:16:23 [INFO] {...}` —— 每行前面挂了文本前缀。json.loads
+# 逐行全失败，jq / pandas / Loki 一律读不了；我们自己的 bench 靠
+# `raw.find("{")` 兜住，反而掩盖了问题。
+
+def test_event_lines_carry_no_text_prefix(tmp_path, monkeypatch):
+    """每行都是裸 JSON，`json.loads` 必须逐行成功。"""
+    monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
+
+    logger = logging.getLogger("starforge.test_events_raw")
+    logger.handlers.clear()
+    L._install_handlers(logger, "events.jsonl", fmt="%(message)s", console_out=False)
+    try:
+        logger.info('{"event": "x", "n": 1}')
+        logger.info('{"event": "y", "n": 2}')
+    finally:
+        for h in list(logger.handlers):
+            h.close()
+            logger.removeHandler(h)
+
+    raw = (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(raw) == 2, raw
+    for line in raw:
+        obj = json.loads(line)          # 带前缀的话这里就会抛
+        assert obj["event"] in ("x", "y"), line
+
+
+def test_events_logger_has_no_console_handler():
+    """事件是给机器读的，别再往控制台喷一份（原来会和文本日志重复）。"""
+    kinds = [type(h).__name__ for h in L.events_logger.handlers]
+    assert "StreamHandler" not in kinds, kinds
+    assert "RotatingFileHandler" in kinds, kinds
+
+
+def test_text_logger_still_has_its_prefix():
+    """文本日志保持人读格式 —— 别为了事件通道把它也改了。"""
+    fmt = next(h.formatter for h in L.logger.handlers
+               if getattr(h, "formatter", None) is not None)
+    assert fmt._fmt == L._LOG_FORMAT, fmt._fmt
+
+
+# ── 日志目录可隔离（测试不该往生产日志里灌）──────────────────────────────
+
+def test_log_dir_honours_the_override(monkeypatch):
+    monkeypatch.setenv("STARFORGE_LOG_DIR", "/custom/logs")
+    assert str(L._log_dir()).replace("\\", "/") == "/custom/logs"
+
+
+def test_log_dir_defaults_to_data_logs(monkeypatch):
+    monkeypatch.delenv("STARFORGE_LOG_DIR", raising=False)
+    assert L._log_dir().name == "logs"
+    assert L._log_dir().parent.name == "data"
+
+
+def test_test_suite_writes_outside_the_production_log_dir():
+    """conftest 必须在 import 前把目录改掉，否则每跑一次测试就污染生产日志。"""
+    import os
+
+    path = os.environ.get("STARFORGE_LOG_DIR") or ""
+    assert path, "conftest 没有设置 STARFORGE_LOG_DIR，测试日志会写进 data/logs"
+    assert "test-logs" in path.replace("\\", "/"), path
+
+
 # ── 追踪开关 ──────────────────────────────────────────────────────────────
 
 def test_tracing_is_off_by_default(monkeypatch):

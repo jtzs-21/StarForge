@@ -64,6 +64,7 @@ from starforge.middleware.logger import (
     state_ids,
     timing_prefix,
     tracing_policy,
+    usage_log,
 )
 from starforge.core.textutil import harvest_sources
 from starforge.sources.memory import (
@@ -547,7 +548,9 @@ async def _jev_probe(state: AgentState) -> dict:
     t0 = time.monotonic()
     try:
         hint = await jev_router.classify(state.request, criteria=_jev_criteria(),
-                                         timeout=jev_router.budget())
+                                         timeout=jev_router.budget(),
+                                         request_id=state.request_id,
+                                         thread_id=safe_thread(state.thread_id))
         if hint is None:
             logger.info("%s jev_route %.2fs（不可用 → 回落总指挥）",
                         timing_prefix(*state_ids(state)), time.monotonic() - t0)
@@ -1469,7 +1472,7 @@ def _build_team_graph():
         system_prompt=_SUPERVISOR_PROMPT,
         state_schema=TeamState,
         middleware=[_SupervisorContext(), JevFastPath(), _HandoffCap(),
-                    make_model_log("supervisor"), *_model_guard()],
+                    usage_log, make_model_log("supervisor"), *_model_guard()],
         context_schema=TeamContext,
         name="supervisor",
     )

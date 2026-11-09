@@ -16,6 +16,13 @@ import pytest
 for _var in ("LANGSMITH_TRACING", "LANGCHAIN_TRACING_V2"):
     os.environ[_var] = "false"
 
+# 日志必须写进**测试自己的临时目录**：logger 在 import 期就挂 handler，
+# 不隔离的话每跑一次测试就往 `data/logs/` 里灌几百条事件（实测四轮 pytest
+# 留下了 2196 条），生产日志被测试噪音淹没。
+os.environ["STARFORGE_LOG_DIR"] = str(
+    Path(__file__).resolve().parent / ".test-logs"
+)
+
 # JEV 分诊同理：清空地址与密钥 → `classify` 恒返回 None → 全链路测试走总指挥原路径。
 # 测试进程会 `load_dotenv` 读到真配置（且 load_dotenv 默认不覆盖**已存在**的环境
 # 变量，所以这里必须在 starforge 被 import 之前设），不清的话每个走安全门的

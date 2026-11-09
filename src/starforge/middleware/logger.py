@@ -114,18 +114,24 @@ _ROTATE_COUNT = 5
 
 
 def _log_dir() -> Path:
+    """日志目录。`STARFORGE_LOG_DIR` 可覆盖（测试用它隔离，别往生产日志里灌）。"""
+    override = (os.environ.get("STARFORGE_LOG_DIR") or "").strip()
+    if override:
+        return Path(override)
     return Path(__file__).resolve().parents[3] / "data" / "logs"
 
 
-def _install_handlers(target: logging.Logger, filename: str) -> None:
-    """给一个 logger 挂控制台 + 轮转文件；重复调用不会重复挂。"""
+def _install_handlers(target: logging.Logger, filename: str, *,
+                      fmt: str = _LOG_FORMAT, console_out: bool = True) -> None:
+    """给一个 logger 挂（可选）控制台 + 轮转文件；重复调用不会重复挂。"""
     if target.handlers:
         return
     target.setLevel(logging.INFO)
-    fmt = logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATEFMT)
-    console = logging.StreamHandler()
-    console.setFormatter(fmt)
-    target.addHandler(console)
+    formatter = logging.Formatter(fmt, datefmt=_LOG_DATEFMT)
+    if console_out:
+        console = logging.StreamHandler()
+        console.setFormatter(formatter)
+        target.addHandler(console)
     try:
         log_dir = _log_dir()
         os.makedirs(log_dir, exist_ok=True)
@@ -135,14 +141,18 @@ def _install_handlers(target: logging.Logger, filename: str) -> None:
             backupCount=_ROTATE_COUNT,
             encoding="utf-8",
         )
-        fh.setFormatter(fmt)
+        fh.setFormatter(formatter)
         target.addHandler(fh)
     except OSError:
         pass
 
 
 _install_handlers(logger, "starforge.log")
-_install_handlers(events_logger, "starforge.events.jsonl")
+# 事件文件必须是**合法 JSONL**：一行一个 JSON 对象，不能带时间戳前缀。
+# 正文里已经有 `ts`，前缀是冗余；挂了前缀，jq / pandas / Loki 全都读不了。
+# 也不挂控制台：事件的读方是机器，人读文本日志那一条就够了。
+_install_handlers(events_logger, "starforge.events.jsonl",
+                  fmt="%(message)s", console_out=False)
 
 
 def emit_progress(event: dict) -> None:

@@ -115,23 +115,27 @@ def log_event(event: str, msg: str | None = None, *, level: int = logging.INFO,
     """
     text = msg if msg is not None else event
     # 撞上 LogRecord 内置属性名（message/name/created/args/...）时 `logging`
-    # 会抛 KeyError。必须**在调用前**查出来：事后 except 只能退化成"只记消息"，
-    # 于是整条事件变成一行没有 event 的普通日志 —— 不报错、不告警，最难查。
+    # 的 `extra=` 会直接抛 KeyError。必须**在调用前**查出来：靠事后 except 兜住
+    # 只能退化成"只记消息"，整条事件连 event 一起蒸发，不报错、不告警。
     clash = sorted(({*fields, "event"}) & _RESERVED)
     if clash:
-        # 仍然落一条可读的告警（带上被拒的字段），然后照常写正文，
-        # 但不能假装它是一条正常事件。
-        logger.warning("[log] 字段名撞上 LogRecord 内置属性，已丢弃结构化字段: %s"
-                       "（事件 %s：%s）", clash, event, text)
-        return
+        # 只丢撞名的键，其余照写：少一个字段远好过整条链路的事件集体消失。
+        # 告警本身也带 `event`，保证按 event 过滤的下游同样看得见它。
+        keep = {k: v for k, v in fields.items() if k not in _RESERVED}
+        logger.warning("[log] 字段名撞上 LogRecord 内置属性，已丢弃: %s"
+                       "（原事件 %s：%s）", clash, event, text,
+                       extra={"event": "log_clash", "dropped": clash,
+                              "original_event": event, **keep})
+        level = max(level, logging.WARNING)
     # `event` 等键必须走 `extra`：写进 `msg` 就只能靠正则再抠出来。
-    extra = dict(fields)
+    extra = {k: v for k, v in fields.items() if k not in _RESERVED}
     extra["event"] = event
     try:
         logger.log(level, text, extra=extra)
     except (KeyError, TypeError) as exc:     # 兜底：真漏网了也要留痕，不静默
-        logger.warning("[log] 写入事件 %s 失败（%s），已退化为纯文本: %s",
-                       event, type(exc).__name__, clash or "unknown")
+        logger.warning("[log] 写入事件 %s 失败（%s），已退化为纯文本",
+                       event, type(exc).__name__,
+                       extra={"event": "log_clash", "original_event": event})
         logger.log(level, text)
 
 
@@ -206,53 +210,84 @@ def _log_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "data" / "logs"
 
 
+def _build_handlers(text_fmt: logging.Formatter) -> list[logging.Handler]:
+    """造一套 handler：控制台 + 文本文件 + JSONL 文件。"""
+    handlers: list[logging.Handler] = []
+
+    console = logging.StreamHandler()
+    console.setFormatter(text_fmt)
+    handlers.append(console)
+
+    dir_ = _log_dir()
+    try:
+        os.makedirs(dir_, exist_ok=True)
+    except OSError:
+        dir_ = None
+    if dir_ is None:
+        return handlers
+
+    # 人读
+    try:
+        fh = logging.handlers.RotatingFileHandler(
+            dir_ / "starforge.log", maxBytes=_ROTATE_BYTES,
+            backupCount=_ROTATE_COUNT, encoding="utf-8")
+        fh.setFormatter(text_fmt)
+        handlers.append(fh)
+    except OSError:
+        pass
+
+    # 机器读：JSONL（不挂控制台，事件是给机器看的）
+    try:
+        jh = logging.handlers.RotatingFileHandler(
+            dir_ / "starforge.events.jsonl", maxBytes=_EVENT_ROTATE_BYTES,
+            backupCount=_ROTATE_COUNT, encoding="utf-8")
+        jh.setFormatter(_JsonFormatter())
+        handlers.append(jh)
+    except OSError:
+        pass
+    return handlers
+
+
 def configure_logging() -> None:
-    """装配日志：一条记录，文本渲染到控制台与 .log，JSON 渲染到 .jsonl。
+    """装配日志：**一份** handler，同时挂在 `starforge` 与 root 上。
 
     对应 cookbook「Multiple handlers and formatters」：调用代码不关心挂了几个
-    handler。这里刻意把 JSON handler 也挂在**同一个 logger** 上，所以两种输出
-    永远来自同一条记录，不可能各写一遍再漂移。
+    handler。这里有两条要求：
+
+    - 文本渲染与控制台、`.log` 绑定；JSON 渲染与 `.jsonl` 绑定 —— 一次日志
+      调用产出两种格式，但每种格式只写一个文件。
+    - `logging.getLogger("starforge")` 只收星火自己的记录；LangGraph / httpx
+      等第三方库走 root。root 不挂 handler 时它们只经 `lastResort` 打到 stderr，
+      JSONL 里一条都没有。所以同一份 handler 也挂到 root 上。
+
+    **必须共享同一批 handler 实例**：给两个 logger 各造一份，同一个文件上就有
+    两个 `RotatingFileHandler` 各自计数、各自轮转，会互相截断。
     """
     if getattr(logger, "_starforge_configured", False):
         return
     logger.setLevel(logging.INFO)
 
     text_fmt = logging.Formatter(_LOG_FORMAT, datefmt=_LOG_DATEFMT)
-    dir_ = _log_dir()
-    try:
-        os.makedirs(dir_, exist_ok=True)
-    except OSError:
-        dir_ = None
-
-    # 人读：控制台 + 文本文件
-    console = logging.StreamHandler()
-    console.setFormatter(text_fmt)
-    logger.addHandler(console)
-    if dir_ is not None:
-        try:
-            fh = logging.handlers.RotatingFileHandler(
-                dir_ / "starforge.log", maxBytes=_ROTATE_BYTES,
-                backupCount=_ROTATE_COUNT, encoding="utf-8")
-            fh.setFormatter(text_fmt)
-            logger.addHandler(fh)
-        except OSError:
-            pass
-
-    # 机器读：JSONL 文件（不挂控制台，事件是给机器看的）
-    if dir_ is not None:
-        try:
-            jh = logging.handlers.RotatingFileHandler(
-                dir_ / "starforge.events.jsonl", maxBytes=_EVENT_ROTATE_BYTES,
-                backupCount=_ROTATE_COUNT, encoding="utf-8")
-            jh.setFormatter(_JsonFormatter())
-            logger.addHandler(jh)
-        except OSError:
-            pass
+    handlers = _build_handlers(text_fmt)
 
     # 归属注入必须挂在每个 handler 上：子 logger 传播上来的记录会经过父 logger
     # 的 handler，但**不经过父 logger 的 filter**（见 `_ContextFilter` 说明）。
-    for handler in logger.handlers:
+    for handler in handlers:
         handler.addFilter(_ContextFilter())
+        logger.addHandler(handler)
+
+    root = logging.getLogger()
+    # 宿主（uvicorn / pytest / 用户自己的 logging 配置）接管了 root 就不插手；
+    # 控制台那一条也不再重复挂到 root 上，否则每条第三方日志会喷两遍。
+    if not root.handlers:
+        for handler in handlers:
+            if isinstance(handler, logging.StreamHandler) and not \
+                    isinstance(handler, logging.FileHandler):
+                continue
+            root.addHandler(handler)
+        if root.level > logging.INFO:
+            root.setLevel(logging.INFO)
+        logger.info("[log] root logger 为空，第三方库日志一并写入同一套文件")
 
     logger._starforge_configured = True  # type: ignore[attr-defined]
 

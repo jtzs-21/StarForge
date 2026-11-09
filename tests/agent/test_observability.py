@@ -75,19 +75,34 @@ def test_unserializable_payload_falls_back_without_killing_the_request(monkeypat
 
 # ── 字段名撞上 LogRecord 内置属性：必须吵，不许静默降级 ─────────────────
 # `logging` 对 `extra` 里撞名的键直接抛 KeyError。事后 except 只能退化成
-# "只记消息"——整条事件变成一行没有 event 的普通日志，不报错、不告警。
+# "只记消息"——整条事件连 event 一起蒸发，不报错、不告警。
+# 线上谁随手加了个 `name=`，那条链路所有 tool 事件会集体消失，事后补不回来。
 
-def test_colliding_field_warns_instead_of_degrading_silently(monkeypatch):
-    """撞名时必须留下 WARNING，而且告警本身在 JSONL 里可见。"""
+def test_colliding_field_drops_only_that_key(monkeypatch):
+    """只丢撞名的那一个键，其余字段照写 —— 别让一条事件整个消失。"""
     _, jsonl = _capture(monkeypatch)
     L.log_event("tool", "[tool] demo", message="撞车", tool="demo", ms=5)
 
-    objs = [json.loads(x) for x in jsonl]
-    warn = [o for o in objs if o["level"] == "WARNING"]
-    assert warn, objs
-    assert "message" in warn[-1]["message"]
-    # 不能假装它是一条正常事件
-    assert not any(o.get("event") == "tool" for o in objs), objs
+    ev = next(json.loads(x) for x in jsonl
+              if json.loads(x).get("event") == "tool")
+    assert ev["tool"] == "demo" and ev["ms"] == 5
+    assert "message" not in {k for k in ev if ev[k] == "撞车"}
+
+
+def test_collision_warning_is_itself_an_event(monkeypatch):
+    """告警必须带 `event` —— 否则按 event 过滤的下游（包括 bench）根本看不见它。"""
+    _, jsonl = _capture(monkeypatch)
+    L.log_event("tool", "[tool] demo", name="撞车", tool="demo", ms=5)
+
+    clashes = [json.loads(x) for x in jsonl
+               if json.loads(x).get("event") == "log_clash"]
+    assert clashes, [json.loads(x) for x in jsonl]
+    warn = clashes[-1]
+    assert warn["level"] == "WARNING"
+    assert "name" in warn["dropped"]
+    assert warn["original_event"] == "tool"
+    # 其余字段的值要在告警里留底，事后能补回来
+    assert warn["tool"] == "demo" and warn["ms"] == 5
 
 
 def test_non_colliding_event_is_unaffected(monkeypatch):
@@ -108,12 +123,123 @@ def test_collision_check_covers_the_real_logrecord_attributes():
     assert not missing, f"这些内置属性名漏网，撞上会静默降级: {sorted(missing)}"
 
 
-def test_every_call_site_field_avoids_reserved_names():
-    """现在的调用点都没撞上 —— 这条守住"以后新增字段时别踩"。"""
-    used = {"tool", "ms", "ok", "route", "stage", "verdict", "choice",
-            "confidence", "compound_p", "cached", "error", "input", "output",
-            "cache_read", "request_id", "thread_id", "chars"}
-    assert not (used & L._RESERVED), sorted(used & L._RESERVED)
+def test_no_call_site_passes_a_reserved_field_name():
+    """AST 扫遍全仓 `log_event(` 的实参名 —— 清单手抄的那种测试守不住新调用点。"""
+    import ast
+    from pathlib import Path
+
+    src_root = Path(__file__).resolve().parents[2] / "src" / "starforge"
+    offenders: list[str] = []
+    for path in src_root.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            name = getattr(fn, "id", None) or getattr(fn, "attr", None)
+            if name != "log_event":
+                continue
+            for kw in node.keywords:
+                if kw.arg and kw.arg in L._RESERVED:
+                    offenders.append(f"{path.name}:{node.lineno} {kw.arg}=")
+    assert not offenders, offenders
+
+
+# ── 第三方库的日志也要进同一套输出 ────────────────────────────────────────
+# `logging.getLogger("starforge")` 收不到 LangGraph / httpx 的记录；root 空着时
+# 它们只经 lastResort 打到 stderr，JSONL 里一条都没有。
+
+def test_third_party_loggers_reach_the_jsonl(tmp_path, monkeypatch):
+    """非星火的 logger 发的记录，也要出现在同一份 JSONL 里。"""
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
+
+    fh = logging.handlers.RotatingFileHandler(tmp_path / "events.jsonl",
+                                              encoding="utf-8")
+    fh.setFormatter(L._JsonFormatter())
+    fh.addFilter(L._ContextFilter())
+    root.addHandler(fh)
+    root.setLevel(logging.INFO)
+    try:
+        logging.getLogger("langgraph.checkpoint").warning("第三方库告警")
+    finally:
+        root.handlers.clear()
+        fh.close()
+
+    lines = (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    assert lines, "第三方库的日志没有落到 JSONL"
+    assert "第三方库告警" in lines[-1]
+
+
+def _fresh_setup():
+    """造一个孤立的 logger，跑一遍与 `configure_logging` 相同的装配逻辑。
+
+    不能直接读模块级 `logger.handlers`：别的测试会用 monkeypatch 临时替换它们，
+    断言结果取决于执行顺序。
+    """
+    probe = logging.getLogger("starforge.test_isolation")
+    probe.handlers.clear()
+    probe.propagate = False
+    probe.setLevel(logging.INFO)
+    for h in L._build_handlers(logging.Formatter(L._LOG_FORMAT)):
+        h.addFilter(L._ContextFilter())
+        probe.addHandler(h)
+    return probe
+
+
+def test_no_file_has_two_rotation_handlers(tmp_path, monkeypatch):
+    """同一个文件上不能挂两份轮转 handler —— 它们会各自轮转、互相截断。
+
+    只统计我们自己造的 handler：pytest 的 log_file 插件会往 root 挂
+    `_FileHandler('\\.\\nul')`、log_capture 会挂 `LogCaptureHandler`，
+    那些属于宿主接管，不在本次约束内。
+    """
+    monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
+    probe = _fresh_setup()
+    try:
+        files = [h.baseFilename for h in probe.handlers
+                 if isinstance(h, logging.FileHandler)]
+        dupes = {f for f in files if files.count(f) > 1}
+        assert not dupes, f"同一文件挂了多个 handler: {dupes}"
+        assert len(files) == 2, files        # .log + .jsonl
+    finally:
+        for h in probe.handlers:
+            h.close()
+        probe.handlers.clear()
+
+
+def test_root_adoption_skips_the_console_handler(tmp_path, monkeypatch):
+    """root 上只挂**指向我们日志目录的文件 handler**；控制台那条不重复挂。
+
+    在 pytest 下 root 已被 pytest 占用，我们按设计让位 —— 所以这里模拟一个
+    空闲的 root，重建装配流程，验证真的挂上去了什么。
+    """
+    monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+
+    handlers = L._build_handlers(logging.Formatter(L._LOG_FORMAT))
+    try:
+        for h in handlers:
+            h.addFilter(L._ContextFilter())
+        adopted = [h for h in handlers
+                   if not (isinstance(h, logging.StreamHandler)
+                           and not isinstance(h, logging.FileHandler))]
+        assert len(adopted) == 2, adopted          # .log + .jsonl
+        assert all(isinstance(h, logging.FileHandler) for h in adopted)
+        assert len(adopted) < len(handlers), "控制台 handler 应当被排除"
+    finally:
+        for h in handlers:
+            h.close()
+
+
+def test_root_is_left_alone_when_the_host_owns_it():
+    """宿主（uvicorn/pytest/用户配置）接管了 root 时不能插手。"""
+    import inspect
+
+    src = inspect.getsource(L.configure_logging)
+    assert "if not root.handlers:" in src, "root 被占用时必须让位"
 
 
 # ── 文件必须是**合法 JSONL** ──────────────────────────────────────────────

@@ -144,8 +144,6 @@ def read_events(path: Path, since_ts: float, until_ts: float) -> list[dict]:
         # 普通日志行没有 event，不是事件
         if not obj.get("event"):
             continue
-        if not isinstance(obj, dict):
-            continue
         ts = obj.get("ts")
         # 没有合法 ts 就无法归属到某一轮，直接丢弃（不能被时间窗口"放过"）。
         if not isinstance(ts, (int, float)) or isinstance(ts, bool):

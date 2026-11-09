@@ -59,9 +59,10 @@ from starforge.orchestration.agents import (
 from starforge.core.cache import qa_get, qa_set, semantic_get_stats
 from starforge.middleware.logger import (
     bound_context,
+    display_thread,
+    event_thread,
     log_event,
     make_model_log,
-    safe_thread,
     state_ids,
     timing_prefix,
     tracing_policy,
@@ -524,21 +525,21 @@ async def _gate_verdict(state: AgentState) -> dict:
                   f"（判定不可解析，按 safe 放行但记 unknown：JEV 直答只认明确 safe）",
                   level=logging.WARNING,
                   verdict="unknown", ms=ms,
-                  request_id=rid, thread_id=safe_thread(tid))
+                  request_id=rid, thread_id=event_thread(tid))
         return {"safety_verdict": "unknown"}
     if not verdict.unsafe:
         ms = round((time.monotonic() - t0) * 1000, 1)
         log_event("safety",
                   f"{timing_prefix(rid, tid)} safety_gate {ms / 1000:.2f}s（safe）",
                   verdict="safe", ms=ms,
-                  request_id=rid, thread_id=safe_thread(tid))
+                  request_id=rid, thread_id=event_thread(tid))
         return {"safety_verdict": "safe"}
     ms = round((time.monotonic() - t0) * 1000, 1)
     log_event("safety",
               f"{timing_prefix(rid, tid)} safety_gate {ms / 1000:.2f}s"
               f"（unsafe，拒绝语另计）：{verdict.reason[:80]}",
               verdict="unsafe", ms=ms,
-              request_id=rid, thread_id=safe_thread(tid))
+              request_id=rid, thread_id=event_thread(tid))
     return {**(await refuse_node(state)), "next": "refuse", "safety_verdict": "unsafe"}
 
 
@@ -549,7 +550,7 @@ async def _jev_probe(state: AgentState) -> dict:
         hint = await jev_router.classify(state.request, criteria=_jev_criteria(),
                                          timeout=jev_router.budget(),
                                          request_id=state.request_id,
-                                         thread_id=safe_thread(state.thread_id))
+                                         thread_id=event_thread(state.thread_id))
         if hint is None:
             logger.info("%s jev_route %.2fs（不可用 → 回落总指挥）",
                         timing_prefix(*state_ids(state)), time.monotonic() - t0)
@@ -599,7 +600,7 @@ async def safety_gate_node(state: AgentState) -> dict:
     log_event("stage",
               f"{timing_prefix(rid, tid)} 安全门×记忆×JEV 并行墙钟 {elapsed:.2f}s",
               stage="safety_gate", ms=round(elapsed * 1000, 1),
-              request_id=rid, thread_id=safe_thread(tid))
+              request_id=rid, thread_id=event_thread(tid))
     return {**mem_task.result(), **gate_task.result(), **jev_part}
 
 
@@ -1898,7 +1899,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         if _ttft_ms is None:
             _ttft_ms = (time.monotonic() - t0) * 1000
             logger.info("[stream][request=%s][thread=%s] 服务端首字 %.2fs（请求：%s）",
-                        request_id, safe_thread(thread_id),
+                        request_id, display_thread(thread_id),
                         _ttft_ms / 1000, (request or "")[:24])
 
     graph = graph or await build_multiagent()
@@ -2139,6 +2140,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     yield {"done": True, "answer": final_answer, "request_id": request_id}
 
     logger.info("[stream][request=%s][thread=%s] 本轮结束：服务端首字 %s / 整轮 %.2fs",
-                request_id, safe_thread(thread_id),
+                request_id, display_thread(thread_id),
                 f"{_ttft_ms / 1000:.2f}s" if _ttft_ms is not None else "无正文",
                 time.monotonic() - t0)

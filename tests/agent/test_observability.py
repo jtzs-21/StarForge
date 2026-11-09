@@ -118,6 +118,61 @@ def test_colliding_field_does_not_raise_the_event_level(monkeypatch):
     assert ev["level"] == "INFO", ev
 
 
+def test_conflict_with_formatter_output_keys_is_loud(monkeypatch):
+    """撞上 formatter 自己的输出键（ts/level/logger）也要告警 —— 原来完全无声。
+
+    `_RESERVED` 只列 logging 内部属性时，`ts=` 会被 formatter 的 `key in out`
+    悄悄跳过：字段既没写进去、也没有任何告警。
+    """
+    _, jsonl = _capture(monkeypatch)
+    L.log_event("demo3", "正文", ts=123, logger="fake")
+
+    objs = [json.loads(x) for x in jsonl]
+    clashes = [o for o in objs if o.get("event") == "log_clash"]
+    assert clashes, objs
+    assert "ts" in clashes[-1]["dropped"] and "logger" in clashes[-1]["dropped"]
+    # 事件本身仍在，formatter 的 ts/logger 也没被顶掉
+    ev = next(o for o in objs if o.get("event") == "demo3")
+    assert isinstance(ev["ts"], float)
+    assert ev["logger"] == "starforge"
+
+
+def test_formatter_output_keys_are_in_reserved():
+    """两类保留名合并在一个集合里，写入前就能拦住。"""
+    assert {"ts", "level", "logger", "event", "exc"} <= L._RESERVED
+
+
+def test_a_string_level_does_not_escape_to_the_caller(monkeypatch):
+    """`level` 传成字符串（记忆 L2/L3 那种叫法）不能把异常抛给调用方。
+
+    原来兜底那句 `logger.log(level, text)` 会用同一个坏值二次抛出 ——
+    安全网恰好在它该接住的那类输入上是漏的。
+    """
+    text, jsonl = _capture(monkeypatch)
+    L.log_event("x", "正文", level="L2")          # 不能抛
+
+    assert text[-1] == "正文"
+    assert json.loads(jsonl[-1])["event"] == "x"
+
+
+def test_fallback_path_itself_survives_a_rejected_extra(monkeypatch):
+    """前置检查漏网 + 坏 level 同时出现时，兜底那行也必须写得出去。
+
+    这是两道防线的**组合**测试：单独测任何一道，另一道都会把它盖住
+    （归一化后 level 永远是 int，就走不到 except；只测默认 level 走 extra
+    失败时，用回原 level 恰好也是 INFO）。只有两个都失效才暴露 ——
+    而这正是调用方会真实撞上的最坏情况。
+    """
+    text, jsonl = _capture(monkeypatch)
+    monkeypatch.setattr(L, "_RESERVED", frozenset())   # 让前置检查失效
+
+    L.log_event("boom", "兜底正文", level="L2", args={"x": 1})   # 不能抛
+
+    objs = [json.loads(x) for x in jsonl]
+    assert any(o["level"] == "WARNING" and "boom" in o["message"] for o in objs), objs
+    assert text[-1] == "兜底正文"
+
+
 def test_non_colliding_event_is_unaffected(monkeypatch):
     """正常字段照常写完整，告警逻辑不能误伤。"""
     _, jsonl = _capture(monkeypatch)
@@ -141,6 +196,8 @@ def test_no_call_site_passes_a_reserved_field_name():
     import ast
     from pathlib import Path
 
+    # `level`/`msg` 是 log_event 自己的关键字参数，不是业务字段
+    own_kwargs = {"level", "msg"}
     src_root = Path(__file__).resolve().parents[2] / "src" / "starforge"
     offenders: list[str] = []
     for path in src_root.rglob("*.py"):
@@ -153,7 +210,7 @@ def test_no_call_site_passes_a_reserved_field_name():
             if name != "log_event":
                 continue
             for kw in node.keywords:
-                if kw.arg and kw.arg in L._RESERVED:
+                if kw.arg and kw.arg in L._RESERVED and kw.arg not in own_kwargs:
                     offenders.append(f"{path.name}:{node.lineno} {kw.arg}=")
     assert not offenders, offenders
 
@@ -519,13 +576,33 @@ def test_anonymizer_keeps_grouping_keys_in_metadata():
     assert out["prompt"] == "<str[500]>", out
 
 
-def test_both_clients_the_tracer_reads_are_replaced():
-    """tracer 读的是 `run_trees._CLIENT`，只设 contextvar 是拦不住的。"""
+def test_configure_tracing_replaces_the_tracer_global_client(monkeypatch):
+    """tracer 读的是 `langsmith.run_trees._CLIENT` —— 验证它真的被换掉了。
+
+    不能靠 `inspect.getsource` 里有没有 "run_trees" 字样：把赋值行删掉、只留
+    那行 import，grep 式的断言照样过，给的只是"有覆盖"的错觉。
+    """
+    import langsmith.run_trees as run_trees
+
     import starforge.middleware.logger as M
 
-    assert callable(M._anonymize)
-    src = __import__("inspect").getsource(M.configure_tracing)
-    assert "run_trees" in src, "必须替换 tracer 真正读取的那个全局客户端"
+    sentinel = object()
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "test-key")
+    monkeypatch.setattr(M, "_tracing_configured", False)
+    monkeypatch.setattr(M, "_TRACING_ACTIVE", False)
+    monkeypatch.setattr(run_trees, "_CLIENT", sentinel)
+
+    try:
+        assert M.configure_tracing() is True
+        assert run_trees._CLIENT is not sentinel, \
+            "tracer 真正读取的全局客户端没有被替换"
+        assert callable(getattr(run_trees._CLIENT, "_anonymizer", None)), \
+            "替换上去的客户端必须带脱敏回调"
+    finally:
+        M._TRACING_ACTIVE = False
+        M._tracing_configured = False
+        run_trees._CLIENT = sentinel
 
 
 # ── 请求归属：专家图里的事件也要挂回本轮 ──────────────────────────────────

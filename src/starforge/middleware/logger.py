@@ -28,8 +28,28 @@ def set_trajectory_recorder(recorder: list | None) -> None:
 
 
 def safe_thread(thread_id: str) -> str:
-    """消毒客户端可控的 thread_id（只留安全字符并限长，防日志注入/格式破坏）。"""
-    return re.sub(r"[^A-Za-z0-9_.\-]", "_", thread_id)[:64] or "-"
+    """消毒客户端可控的 thread_id（只留安全字符并限长，防日志注入/格式破坏）。
+
+    空输入返回空字符串 —— **不要**在这里换成 `-` 之类的哨兵：结构化事件里
+    `"-"` 看着像个真实值，`_ContextFilter` 的 `if not getattr(record, key)`
+    也会因此以为"已经有归属了"而不去补上下文，两套兜底互相掩盖。需要给人看的
+    占位由 `_display_thread` 负责。
+    """
+    return re.sub(r"[^A-Za-z0-9_.\-]", "_", thread_id or "")[:64]
+
+
+def display_thread(thread_id: str) -> str:
+    """文本渲染用的占位版本：空值显示成 `-`，方便读出"没有会话"。"""
+    return safe_thread(thread_id) or "-"
+
+
+def event_thread(thread_id: str) -> str:
+    """写进**结构化事件**的 thread_id：消毒，但空就是空。
+
+    不能复用 `safe_thread` 的 `-` 哨兵：下游按 thread 归并时 `"-"` 会被当成
+    一个真实会话，而 `_ContextFilter` 的"已有值就不补"也会被它骗过去。
+    """
+    return safe_thread(thread_id)
 
 
 def timing_prefix(request_id: str, thread_id: str) -> str:
@@ -113,11 +133,18 @@ def log_event(event: str, msg: str | None = None, *, level: int = logging.INFO,
 
     `msg` 缺省时用事件名，保证文本日志也有可读内容。
     """
+    # `level` 在本项目里太容易被当成数据字段传进来（记忆 L2/L3、缓存层级都在
+    # 用这个说法）。传成字符串时 `logger.log()` 会抛 TypeError，而兜底那行若
+    # 继续用同一个坏值就会**二次抛出、打到调用点** —— 安全网在它该接住的那类
+    # 输入上恰好是漏的。入口先归一化。
+    if not isinstance(level, int) or isinstance(level, bool):
+        level = logging.INFO
+
     text = msg if msg is not None else event
-    # 撞上 LogRecord 内置属性名（message/name/created/args/...）时 `logging`
-    # 的 `extra=` 会直接抛 KeyError。必须**在调用前**查出来：靠事后 except 兜住
-    # 只能退化成"只记消息"，整条事件连 event 一起蒸发，不报错、不告警。
-    clash = sorted(({*fields, "event"}) & _RESERVED)
+    # 撞上 LogRecord 内置属性名（message/name/created/args/module...）时
+    # `logging` 的 `extra=` 会直接抛 KeyError；撞上 formatter 自己的输出键
+    # （ts/level/logger）则会被静默跳过。两种都在这里前置拦下。
+    clash = sorted(fields.keys() & _RESERVED)
     if clash:
         # 只丢撞名的键，其余照写：少一个字段远好过整条链路的事件集体消失。
         # 告警本身也带 `event`，保证按 event 过滤的下游同样看得见它。
@@ -133,11 +160,12 @@ def log_event(event: str, msg: str | None = None, *, level: int = logging.INFO,
     extra["event"] = event
     try:
         logger.log(level, text, extra=extra)
-    except (KeyError, TypeError) as exc:     # 兜底：真漏网了也要留痕，不静默
+    except Exception as exc:     # 兜底：真漏网了也要留痕，不静默
         logger.warning("[log] 写入事件 %s 失败（%s），已退化为纯文本",
                        event, type(exc).__name__,
                        extra={"event": "log_clash", "original_event": event})
-        logger.log(level, text)
+        # 必须用**确定可用**的 level：坏值害了一次，不能再害第二次。
+        logger.log(logging.INFO, text)
 
 
 # ── 日志落地 ──────────────────────────────────────────────────────────────
@@ -152,12 +180,20 @@ _ROTATE_COUNT = 5
 # 静默少数据。
 _EVENT_ROTATE_BYTES = 20 * 1024 * 1024
 
-# `logging` 自己占用的字段名，序列化时不能当成事件的业务字段。
+# 不能当成事件业务字段的名字，分两类，合在一起由 `log_event` 在写入前拦下：
+#
+# 1. `logging` 自己占用的（撞了 `extra=` 直接抛 KeyError）；
+# 2. `_JsonFormatter` 自己输出的（ts/level/logger/message/event/exc）。
+#    只列第一类的话，撞第二类会**完全无声** —— 字段既没写进 JSON、也没有告警，
+#    而 formatter 里那句 `key in out` 会悄悄跳过它。
 _RESERVED = frozenset({
+    # logging 内部
     "name", "msg", "args", "levelname", "levelno", "pathname", "filename",
     "module", "exc_info", "exc_text", "stack_info", "lineno", "funcName",
     "created", "msecs", "relativeCreated", "thread", "threadName",
     "processName", "process", "taskName", "message", "asctime",
+    # formatter 自己的输出键
+    "ts", "level", "logger", "event", "exc",
 })
 
 
@@ -178,11 +214,12 @@ class _JsonFormatter(logging.Formatter):
         }
         # `event` 只在调用点显式给出时才写：普通文本日志不是"事件"，把整段正文
         # 塞进 event 会让 field 变成不可聚合的随意字符串。
+        # `event` 在 `_RESERVED` 里（它是 formatter 的输出键），所以这里单独取。
         event = getattr(record, "event", None)
         if event:
             out["event"] = event
         for key, value in record.__dict__.items():
-            if key in _RESERVED or key.startswith("_") or key in out:
+            if key in _RESERVED or key.startswith("_"):
                 continue
             out[key] = value
         if record.exc_info:
@@ -352,7 +389,7 @@ class _ToolMonitor(AgentMiddleware):
         log_event("tool", f"[tool] {tool_name} | {str(args)[:100]} → "
                           f"{elapsed:.2f}s → {preview}...",
                   tool=tool_name, ms=round(elapsed * 1000, 1), ok=True,
-                  request_id=rid, thread_id=safe_thread(tid),
+                  request_id=rid, thread_id=event_thread(tid),
                   chars=len(str(content)))
         if _trajectory_recorder is not None:
             _trajectory_recorder.append(
@@ -369,7 +406,7 @@ class _ToolMonitor(AgentMiddleware):
                   tool=request.tool_call["name"],
                   ms=round(elapsed * 1000, 1), ok=False,
                   error=type(exc).__name__, request_id=rid,
-                  thread_id=safe_thread(tid))
+                  thread_id=event_thread(tid))
 
     def _run(self, request, handler, state):
         self._start(request)
@@ -459,7 +496,7 @@ def usage_log(state: AgentState, runtime=None) -> None:
     if line:
         nums = _usage_numbers(msgs[-1]) or {}
         rid, tid = _ids_from(state, runtime)
-        log_event("usage", line, request_id=rid, thread_id=safe_thread(tid), **nums)
+        log_event("usage", line, request_id=rid, thread_id=event_thread(tid), **nums)
     return None
 
 
@@ -479,7 +516,7 @@ def make_model_log(route: str):
             log_event("llm",
                       f"{timing_prefix(rid, tid)} llm {route} {elapsed:.2f}s",
                       route=route, ms=round(elapsed * 1000, 1),
-                      request_id=rid, thread_id=safe_thread(tid))
+                      request_id=rid, thread_id=event_thread(tid))
 
         def wrap_model_call(self, request, handler):
             t0 = time.monotonic()
@@ -595,11 +632,6 @@ def configure_tracing() -> bool:
             return False
 
 
-def _tracing_enabled() -> bool:
-    """追踪当前是否真的在工作（供测试与诊断）。"""
-    return _TRACING_ACTIVE
-
-
 def tracing_policy():
     """节点的 trace 策略：保留 span 与耗时，丢掉 payload。"""
     from langchain.agents.middleware import TracePolicy, omit_payload
@@ -659,8 +691,12 @@ def _is_async(fn) -> bool:
     return inspect.iscoroutinefunction(fn)
 
 
-def flush_tracing(timeout: float | None = None) -> None:
-    """把队列里的 trace 冲刷出去（进程退出前调用）。"""
+def flush_tracing() -> None:
+    """把队列里的 trace 冲刷出去（进程退出前调用）。
+
+    `wait_for_all_tracers()` 本身不接受超时参数，所以这里也不收 —— 收一个
+    用不上的 `timeout` 只会让人以为可以限时。
+    """
     try:
         from langchain_core.tracers.langchain import wait_for_all_tracers
 

@@ -50,13 +50,21 @@ def test_silent_when_usage_absent():
 
 def test_safe_thread_strips_log_injection():
     """消毒客户端可控的 thread_id（防换行/`]` 伪造日志行）。"""
-    from starforge.middleware.logger import safe_thread
+    from starforge.middleware.logger import display_thread, safe_thread
+    from starforge.middleware.logger import event_thread
 
     evil = "abc]\n2026-10-05 00:00:00 [INFO] 伪造行"
     out = safe_thread(evil)
     assert "\n" not in out and "]" not in out, out
     assert safe_thread("bench-07") == "bench-07"      # bench 的字符集不受影响
-    assert safe_thread("") == "-"                      # 空也有确定输出
+
+    # 空值是**空**，不是哨兵：结构化事件里 `"-"` 会被当成真实会话，
+    # 还会让 _ContextFilter 误以为"已有归属"而不补上下文。
+    assert safe_thread("") == ""
+    assert event_thread("") == ""
+    # 只有给人看的文本渲染才用 `-` 占位
+    assert display_thread("") == "-"
+    assert display_thread("bench-07") == "bench-07"
 
 
 def test_timing_prefix_has_both_keys_and_skips_empty():

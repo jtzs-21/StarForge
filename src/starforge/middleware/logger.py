@@ -263,16 +263,23 @@ def _adopt_root(handlers: list[logging.Handler], root: logging.Logger) -> bool:
       redis、urllib3 的 INFO 全收进来，一轮多专家请求下来多出几十行，而且
       `.log` 和 `.jsonl` 各来一份。真要 HTTP 明细，单独给 httpx 开 INFO。
 
-    返回是否真的接管了 root。纯函数（除了改传入的 root），可直接喂输入测试。
+    返回**是否真的挂上了东西**。注意不能"没被占用就 return True"：日志目录建
+    不出来（权限不足、只读盘）时 `_build_handlers` 只剩控制台那一个，循环里
+    会被全部跳过，root 还是空的 —— 那时必须返回 False，否则调用方会打印
+    "第三方库告警已写入"而实际上它们仍然只打 stderr。
+
+    纯函数（除了改传入的 root），可直接喂输入测试。
     """
     if root.handlers:
         return False
+    added = 0
     for handler in handlers:
         if isinstance(handler, logging.StreamHandler) and not \
                 isinstance(handler, logging.FileHandler):
             continue
         root.addHandler(handler)
-    return True
+        added += 1
+    return bool(added)
 
 
 def configure_logging() -> None:
@@ -306,6 +313,11 @@ def configure_logging() -> None:
     if _adopt_root(handlers, logging.getLogger()):
         logger.info("[log] root logger 为空，第三方库告警一并写入同一套文件"
                     "（root 保持 WARNING，不收第三方 INFO）")
+    elif not any(isinstance(h, logging.FileHandler) for h in handlers):
+        # 日志目录建不出来（权限/只读盘）：只剩控制台。要说出来，否则第三方
+        # 告警"没有落盘"这件事在日志里完全无迹可寻。
+        logger.warning("[log] 无法创建日志目录 %s，只输出到控制台；"
+                       "第三方库告警不会落盘", _log_dir())
 
     logger._starforge_configured = True  # type: ignore[attr-defined]
 

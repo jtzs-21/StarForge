@@ -254,26 +254,52 @@ def test_root_adoption_yields_when_the_host_owns_root(tmp_path, monkeypatch):
             h.close()
 
 
-def test_root_adoption_leaves_the_level_at_warning(tmp_path, monkeypatch):
-    """root 保持 WARNING：LangGraph 的告警够用，httpx/redis 的 INFO 不会涌进来。
+def test_root_adoption_lets_warning_through_but_not_info(tmp_path, monkeypatch):
+    """验证 level 的**实际效果**，而不是常量关系。
 
-    提到 INFO 会多出几十行，且 `.log` 与 `.jsonl` 各一份 —— 上生产第一天
-    就会觉得吵。
+    造一个子 logger 各发一条 INFO 与 WARNING，数 handler 收到几条。只断言
+    `root.level == WARNING` 是象征性的：换个写法把 INFO 放过去，那种断言照样绿。
+
+    生效路径（读 CPython 源码确认）：`Logger.isEnabledFor()` → `getEffectiveLevel()`
+    沿父链找第一个非零 level，裸 root 的 WARNING 正好是拦住 httpx INFO 的那一级；
+    `callHandlers()` 再按各 handler 自己的 level 二次过滤。所以 `_adopt_root`
+    绝不能去动 root 或 handler 的 level。
     """
     monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
     handlers = L._build_handlers(logging.Formatter(L._LOG_FORMAT))
-    root = logging.getLogger("starforge.test_adopt_level")
-    root.setLevel(logging.WARNING)
+
+    received: list[int] = []
+
+    class _Counter(logging.Handler):
+        def emit(self, record):
+            received.append(record.levelno)
+
+    counter = _Counter()
+    root = logging.getLogger("starforge.test_effect_root")
+    root.setLevel(logging.WARNING)          # 宿主默认；子 logger 继承的就是它
+    root.propagate = False
+    child = logging.getLogger("starforge.test_effect_root.child")
+    child.setLevel(logging.NOTSET)          # 继承 root 的 level
     try:
-        L._adopt_root(handlers, root)
-        assert root.level == logging.WARNING, \
-            f"root level 被改成 {logging.getLevelName(root.level)}"
-        # 这两条是 level 的实际效果：INFO 被拦，WARNING 放行
-        assert logging.INFO < root.level <= logging.WARNING
+        L._adopt_root(handlers + [counter], root)
+        child.info("httpx 每个请求一行")
+        child.warning("langgraph 反序列化告警")
     finally:
         root.handlers.clear()
         for h in handlers:
             h.close()
+
+    assert logging.WARNING in received, "第三方库的 WARNING 被挡住了"
+    assert logging.INFO not in received, "第三方库的 INFO 漏进来了（root 被抬到 INFO？）"
+
+
+def test_adopt_root_reports_failure_when_only_console_is_available():
+    """只剩控制台时不能谎报成功 —— 否则启动日志说"已写入"而 root 其实空着。"""
+    root = logging.getLogger("starforge.test_adopt_console_only")
+    console = logging.StreamHandler()
+    assert L._adopt_root([console], root) is False
+    assert root.handlers == []
+    console.close()
 
 
 def test_configure_logging_actually_calls_adopt_root(tmp_path, monkeypatch):

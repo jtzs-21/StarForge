@@ -57,7 +57,14 @@ from starforge.orchestration.agents import (
     science_teacher_prompt,
 )
 from starforge.core.cache import qa_get, qa_set, semantic_get_stats
-from starforge.middleware.logger import make_model_log, safe_thread, state_ids, timing_prefix
+from starforge.middleware.logger import (
+    emit_event,
+    make_model_log,
+    safe_thread,
+    state_ids,
+    timing_prefix,
+    tracing_policy,
+)
 from starforge.core.textutil import harvest_sources
 from starforge.sources.memory import (
     load_profiles,
@@ -510,16 +517,28 @@ async def _gate_verdict(state: AgentState) -> dict:
     if verdict is None:
         logger.warning("[safety] 前置门输出无法解析，按 safe 放行（本轮照常派专家）"
                        "—— 但 verdict 记 unknown：JEV 直答只认明确 safe")
+        ms = round((time.monotonic() - t0) * 1000, 1)
         logger.info("%s safety_gate %.2fs（判定不可解析）",
-                    timing_prefix(*state_ids(state)), time.monotonic() - t0)
+                    timing_prefix(*state_ids(state)), ms / 1000)
+        rid, tid = state_ids(state)
+        emit_event("safety", verdict="unknown", ms=ms,
+                   request_id=rid, thread_id=safe_thread(tid))
         return {"safety_verdict": "unknown"}
     if not verdict.unsafe:
+        ms = round((time.monotonic() - t0) * 1000, 1)
         logger.info("%s safety_gate %.2fs（safe）",
-                    timing_prefix(*state_ids(state)), time.monotonic() - t0)
+                    timing_prefix(*state_ids(state)), ms / 1000)
+        rid, tid = state_ids(state)
+        emit_event("safety", verdict="safe", ms=ms,
+                   request_id=rid, thread_id=safe_thread(tid))
         return {"safety_verdict": "safe"}
     logger.info("[safety] 前置门判定整句不安全：%s", verdict.reason[:80])
+    ms = round((time.monotonic() - t0) * 1000, 1)
     logger.info("%s safety_gate %.2fs（unsafe，拒绝语另计）",
-                timing_prefix(*state_ids(state)), time.monotonic() - t0)
+                timing_prefix(*state_ids(state)), ms / 1000)
+    rid, tid = state_ids(state)
+    emit_event("safety", verdict="unsafe", ms=ms,
+               request_id=rid, thread_id=safe_thread(tid))
     return {**(await refuse_node(state)), "next": "refuse", "safety_verdict": "unsafe"}
 
 
@@ -573,8 +592,12 @@ async def safety_gate_node(state: AgentState) -> dict:
                     if jev_task in done and not jev_task.cancelled() else {})
     except Exception:
         jev_part = {}
+    elapsed = time.monotonic() - t0
     logger.info("%s 安全门×记忆×JEV 并行墙钟 %.2fs",
-                timing_prefix(*state_ids(state)), time.monotonic() - t0)
+                timing_prefix(*state_ids(state)), elapsed)
+    rid, tid = state_ids(state)
+    emit_event("stage", stage="safety_gate", ms=round(elapsed * 1000, 1),
+               request_id=rid, thread_id=safe_thread(tid))
     return {**mem_task.result(), **gate_task.result(), **jev_part}
 
 
@@ -1181,6 +1204,10 @@ async def _run_expert(worker: str, task: str, context: str = "",
             "task": task,
             "memory_text": context,
             "memory_high": from_memory,
+            # 带下去，专家图里的日志/追踪才有请求归属；缺了这两个字段，
+            # 专家的 usage 事件会记成 thread=`-`，无法归到本轮。
+            "request_id": ctx.request_id,
+            "thread_id": ctx.thread_id,
         }, context=ctx)
     except Exception as exc:
         logger.warning("[team] %s 失败：%s", worker, exc)
@@ -1460,7 +1487,9 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
     # 工具从注入的 `ToolRuntime` 读，中间件从 `request.runtime.context` 读。
     ctx = TeamContext(memory_mode=_use_memory_agent(state),
                       memory_slice=state.memory_text or "",
-                      user_id=state.user_id)
+                      user_id=state.user_id,
+                      request_id=state.request_id,
+                      thread_id=state.thread_id)
     result = await _team_graph.ainvoke(
         {
             "messages": [{"role": "user", "content": state.request}],
@@ -1716,18 +1745,22 @@ def _build_graph() -> StateGraph:
     _team_graph = _build_team_graph()
 
     graph = StateGraph(AgentState)
-    graph.add_node("begin_turn", begin_turn_node)
-    graph.add_node("summarize", summarize_node)
-    graph.add_node("safety_gate", safety_gate_node)
-    graph.add_node("refuse", refuse_node)
+    # 节点 span 保留、payload 不传：`memory_text`/`subtask_answers` 动辄上万字符，
+    # 全量进 trace 既拖慢又没必要 —— 我们要的是"哪一步慢、哪一步失败"。
+    policy = tracing_policy()
+    graph.add_node("begin_turn", begin_turn_node, trace_policy=policy)
+    graph.add_node("summarize", summarize_node, trace_policy=policy)
+    graph.add_node("safety_gate", safety_gate_node, trace_policy=policy)
+    graph.add_node("refuse", refuse_node, trace_policy=policy)
     # 团队是整个请求的绝大部分耗时：超时按"单轮总预算"卡，闲置超时防止卡死不出字。
-    graph.add_node("team", team_node, timeout=_TEAM_NODE_TIMEOUT)
-    graph.add_node("compose", compose_node, error_handler=_compose_fallback)
-    graph.add_node("reviewer", reviewer_node)
-    graph.add_node("memory_postprocess", memory_postprocess_node)
-    graph.add_node("profile_updater", profile_updater_node)
-    graph.add_node("memory_creator", memory_creator_node)
-    graph.add_node("memory_updater", memory_updater_node)
+    graph.add_node("team", team_node, timeout=_TEAM_NODE_TIMEOUT, trace_policy=policy)
+    graph.add_node("compose", compose_node, error_handler=_compose_fallback,
+                   trace_policy=policy)
+    graph.add_node("reviewer", reviewer_node, trace_policy=policy)
+    graph.add_node("memory_postprocess", memory_postprocess_node, trace_policy=policy)
+    graph.add_node("profile_updater", profile_updater_node, trace_policy=policy)
+    graph.add_node("memory_creator", memory_creator_node, trace_policy=policy)
+    graph.add_node("memory_updater", memory_updater_node, trace_policy=policy)
     graph.add_edge(START, "begin_turn")
     graph.add_edge("begin_turn", "summarize")
     graph.add_edge("summarize", "safety_gate")

@@ -44,6 +44,10 @@ class Settings(BaseSettings):
 
     max_concurrent_asks: int = 8
 
+    # LangSmith 追踪：默认关。开启时只上传结构与时序，正文已被脱敏回调挡掉。
+    langsmith_tracing: bool = False
+    langsmith_project: str = "StarForge"
+
     checkpoint_ttl_minutes: int = 30 * 24 * 60
     checkpoint_keep_last: int = 2
 

@@ -11,6 +11,7 @@ import redis
 from langchain.embeddings import init_embeddings
 
 from starforge.config import settings
+from starforge.middleware.logger import event_span, traceable
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +137,7 @@ def _warn_semantic_growth(count: int, nbytes: int) -> None:
     )
 
 
+@traceable("cache.semantic", run_type="retriever")
 def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, dict]:
     """语义缓存检索（带命中遥测）。返回 (结果或 None, 统计)。"""
     if not _SEMANTIC_CACHE:
@@ -414,6 +416,7 @@ def _qa_get_scan(user_id: str, query: str, threshold: float) -> dict | None:
     return best_data
 
 
+@traceable("cache.qa", run_type="retriever")
 def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
     """问答缓存检索：返回与 query 最相似（余弦 >= threshold）的条目 dict，miss 返回 None。
 

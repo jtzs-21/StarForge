@@ -108,6 +108,72 @@ _RE_L3 = re.compile(
     r"L3 candidates=(\d+) best=([\d.]+|-) threshold=([\d.]+) hit=(true|false)")
 
 
+def event_log_path(log_path: Path) -> Path:
+    """结构化事件日志与本日志同目录，扩展名固定。"""
+    return log_path.with_name("starforge.events.jsonl")
+
+
+def read_events(path: Path, since_ts: float, until_ts: float) -> list[dict]:
+    """读 [since, until] 窗口内的结构化事件（epoch 秒）。解析失败的行直接跳过。"""
+    if not path.exists():
+        return []
+    out: list[dict] = []
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        # 事件行前面带 logging 的时间戳前缀，JSON 从第一个 `{` 开始
+        brace = raw.find("{")
+        if brace < 0:
+            continue
+        try:
+            obj = json.loads(raw[brace:])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ts = obj.get("ts")
+        # 没有合法 ts 就无法归属到某一轮，直接丢弃（不能被时间窗口"放过"）。
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            continue
+        if not (since_ts <= ts <= until_ts):
+            continue
+        out.append(obj)
+    return out
+
+
+def parse_events(events: list[dict], thread_id: str) -> dict:
+    """把结构化事件归并成本轮的分段耗时（同段取首次）。"""
+    seg: dict[str, list[float]] = {}
+    usage: dict[str, int] = {}
+    jev: dict | None = None
+    safety: dict | None = None
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        if (ev.get("thread_id") or "") != thread_id:
+            continue
+        kind = ev.get("event")
+        ms = ev.get("ms")
+        # 只接受真实的数字：字符串、布尔、缺失都跳过（否则会污染分位数）。
+        if isinstance(ms, bool) or not isinstance(ms, (int, float)):
+            ms = None
+        if kind == "llm" and ms is not None:
+            seg.setdefault(f"llm {ev.get('route', '?')}", []).append(ms / 1000.0)
+        elif kind == "stage" and ms is not None:
+            seg.setdefault(f"stage {ev.get('stage', '?')}", []).append(ms / 1000.0)
+        elif kind == "usage":
+            for key in ("input", "output", "cache_read"):
+                val = ev.get(key)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    usage[key] = usage.get(key, 0) + val
+        elif kind == "jev":
+            jev = {"ok": ev.get("ok"), "choice": ev.get("choice"),
+                   "confidence": ev.get("confidence")}
+        elif kind == "safety":
+            safety = {"verdict": ev.get("verdict")}
+    return {"seg": {k: v[:1] for k, v in seg.items()},
+            "usage": usage, "jev": jev, "safety": safety}
+
+
 def read_log_window(path: Path, since: datetime, until: datetime) -> list[str]:
     """读 [since, until] 窗口内的日志行（行首时间戳，秒级）。"""
     if not path.exists():
@@ -177,13 +243,24 @@ def main() -> None:
         plan = plan[: args.limit]
 
     rows = []
+    ev_path = event_log_path(log_path)
     for i, (hint, q, phase) in enumerate(plan):
         tid = f"bench-{i:02d}"
         since = datetime.now().replace(microsecond=0)
+        t_since = time.time()
         ttft, wall, status = ask(args.base, q, tid)
         until = (datetime.now() + timedelta(seconds=1)).replace(microsecond=0)
+        t_until = time.time() + 2
         time.sleep(args.sleep)
-        win = parse_window(read_log_window(log_path, since, until), tid)
+        # 优先读结构化事件（字段名显式，不依赖日志排版）；日志里没有这一段时
+        # 再退回文本解析，保证老日志仍可分析。
+        ev_win = parse_events(read_events(ev_path, t_since, t_until), tid)
+        txt_win = parse_window(read_log_window(log_path, since, until), tid)
+        win = {**txt_win}
+        win["seg"] = {**txt_win.get("seg", {}), **ev_win.get("seg", {})}
+        win["usage"] = ev_win.get("usage", {})
+        win["jev"] = ev_win.get("jev")
+        win["safety"] = ev_win.get("safety")
         rows.append({"i": i, "hint": hint, "phase": phase, "q": q, "tid": tid,
                      "ttft": ttft, "wall": wall, "status": status, **win})
         ttft_s = f"{ttft:6.2f}s" if ttft is not None else "   --  "
@@ -247,6 +324,34 @@ def main() -> None:
     l2 = [r["l2_hits"] for r in ok if r["l2_hits"] is not None]
     if l2:
         print(f"  L2 命中分布（冷轮应全 0）：{sorted(l2)}")
+
+    # 用量与分诊：原来只能靠肉眼看日志，现在按轮汇总。
+    with_usage = [r for r in ok if r.get("usage")]
+    if with_usage:
+        total_in = sum(r["usage"].get("input", 0) for r in with_usage)
+        total_out = sum(r["usage"].get("output", 0) for r in with_usage)
+        total_hit = sum(r["usage"].get("cache_read", 0) for r in with_usage)
+        cache_rate = (total_hit / total_in * 100) if total_in else 0.0
+        print(f"\n-- token 用量（{len(with_usage)} 轮有数据）--")
+        print(f"  输入 {total_in} tok · 前缀缓存命中 {total_hit}（{cache_rate:.0f}%）"
+              f" · 输出 {total_out} tok")
+
+    jev_rows = [r for r in ok if r.get("jev")]
+    if jev_rows:
+        ok_n = sum(1 for r in jev_rows if r["jev"].get("ok"))
+        conf = [r["jev"]["confidence"] for r in jev_rows
+                if isinstance(r["jev"].get("confidence"), (int, float))]
+        avg = sum(conf) / len(conf) if conf else 0.0
+        print(f"\n-- JEV 分诊（{len(jev_rows)} 轮）--")
+        print(f"  成功 {ok_n}/{len(jev_rows)} · 平均置信度 {avg:.2f}")
+
+    verdicts: dict[str, int] = {}
+    for r in ok:
+        v = (r.get("safety") or {}).get("verdict")
+        if v:
+            verdicts[v] = verdicts.get(v, 0) + 1
+    if verdicts:
+        print(f"\n-- 安全门 --\n  {verdicts}")
 
 
 if __name__ == "__main__":

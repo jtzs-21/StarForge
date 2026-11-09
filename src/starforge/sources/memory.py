@@ -13,6 +13,8 @@ from pathlib import Path
 
 os.environ["MEM0_TELEMETRY"] = "false"
 
+from starforge.middleware.logger import traceable
+
 from mem0 import Memory
 import mem0.memory.main as _mem0_main
 
@@ -204,6 +206,7 @@ def _stale(expected: int | None) -> bool:
     return expected != memory_generation()
 
 
+@traceable("memory.save", run_type="tool")
 def save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
                   infer: bool = True, user_id: str = USER_ID,
                   expected_generation: int | None = None) -> int:
@@ -319,6 +322,7 @@ def _age_days(created_at: str | None) -> float:
     return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400)
 
 
+@traceable("memory.search", run_type="retriever")
 def search_research(
     query: str,
     limit: int = 10,

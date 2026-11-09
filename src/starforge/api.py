@@ -85,6 +85,9 @@ async def lifespan(app: FastAPI):
     global _warm_task, _jev_warm, _embed_warm
     for warning in settings.validate_web():
         logger.warning("[config] %s", warning)
+    # 追踪在起任何请求之前决定，之后不再改动（Client 只该初始化一次）。
+    from starforge.middleware.logger import configure_tracing
+    configure_tracing()
     from starforge.sources.memory import COLLECTION
     # 进程级单例放 app.state：别再靠模块级全局 + 懒加载（并发首请求会各建一份）。
     app.state.ask_gate = asyncio.Semaphore(settings.max_concurrent_asks)
@@ -138,6 +141,12 @@ async def lifespan(app: FastAPI):
             await close_checkpointer()
         except Exception:
             logger.warning("checkpoint 连接关闭失败", exc_info=True)
+        # 追踪队列里的数据要在进程结束前刷出去，否则最后几轮会丢。
+        try:
+            from starforge.middleware.logger import flush_tracing
+            flush_tracing()
+        except Exception:
+            logger.warning("追踪数据冲刷失败", exc_info=True)
 
 
 app = FastAPI(title="StarForge API", lifespan=lifespan)

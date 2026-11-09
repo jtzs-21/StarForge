@@ -12,3 +12,6 @@ class TeamContext:
     used_tools: set = field(default_factory=set)
     # 个人记忆必须按用户隔离；专家是按名字预先构建的单例，只能随运行传进来。
     user_id: str = ""
+    # 请求归属：专家图里的日志与追踪靠它挂回本轮。
+    request_id: str = ""
+    thread_id: str = ""

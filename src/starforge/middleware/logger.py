@@ -121,12 +121,13 @@ def log_event(event: str, msg: str | None = None, *, level: int = logging.INFO,
     if clash:
         # 只丢撞名的键，其余照写：少一个字段远好过整条链路的事件集体消失。
         # 告警本身也带 `event`，保证按 event 过滤的下游同样看得见它。
+        # 注意**不要**抬高下面那条事件的 level：它是正常事件，只是缺了一个键；
+        # 已经有独立的 log_clash 告警了，再抬一次会让"按 level 告警"的规则误报。
         keep = {k: v for k, v in fields.items() if k not in _RESERVED}
         logger.warning("[log] 字段名撞上 LogRecord 内置属性，已丢弃: %s"
                        "（原事件 %s：%s）", clash, event, text,
                        extra={"event": "log_clash", "dropped": clash,
                               "original_event": event, **keep})
-        level = max(level, logging.WARNING)
     # `event` 等键必须走 `extra`：写进 `msg` 就只能靠正则再抠出来。
     extra = {k: v for k, v in fields.items() if k not in _RESERVED}
     extra["event"] = event
@@ -248,6 +249,32 @@ def _build_handlers(text_fmt: logging.Formatter) -> list[logging.Handler]:
     return handlers
 
 
+def _adopt_root(handlers: list[logging.Handler], root: logging.Logger) -> bool:
+    """把 `handlers` 挂到 root 上，让第三方库的日志也进同一套文件。
+
+    三个约束，每条都有具体理由：
+
+    - **root 已被占用就让位**：uvicorn / pytest / 用户自己的 logging 配置接管
+      时，我们不该往别人的 root 上再挂一遍。
+    - **只挂文件 handler**：控制台那一条已经在 `starforge` 上挂过了，再挂到
+      root 会让每条第三方日志喷两遍。
+    - **不动 root 的 level**：默认 WARNING 正好够 —— LangGraph 的 checkpoint、
+      节点、反序列化告警都是 WARNING。提到 INFO 会把 httpx 每个请求一行、
+      redis、urllib3 的 INFO 全收进来，一轮多专家请求下来多出几十行，而且
+      `.log` 和 `.jsonl` 各来一份。真要 HTTP 明细，单独给 httpx 开 INFO。
+
+    返回是否真的接管了 root。纯函数（除了改传入的 root），可直接喂输入测试。
+    """
+    if root.handlers:
+        return False
+    for handler in handlers:
+        if isinstance(handler, logging.StreamHandler) and not \
+                isinstance(handler, logging.FileHandler):
+            continue
+        root.addHandler(handler)
+    return True
+
+
 def configure_logging() -> None:
     """装配日志：**一份** handler，同时挂在 `starforge` 与 root 上。
 
@@ -276,18 +303,9 @@ def configure_logging() -> None:
         handler.addFilter(_ContextFilter())
         logger.addHandler(handler)
 
-    root = logging.getLogger()
-    # 宿主（uvicorn / pytest / 用户自己的 logging 配置）接管了 root 就不插手；
-    # 控制台那一条也不再重复挂到 root 上，否则每条第三方日志会喷两遍。
-    if not root.handlers:
-        for handler in handlers:
-            if isinstance(handler, logging.StreamHandler) and not \
-                    isinstance(handler, logging.FileHandler):
-                continue
-            root.addHandler(handler)
-        if root.level > logging.INFO:
-            root.setLevel(logging.INFO)
-        logger.info("[log] root logger 为空，第三方库日志一并写入同一套文件")
+    if _adopt_root(handlers, logging.getLogger()):
+        logger.info("[log] root logger 为空，第三方库告警一并写入同一套文件"
+                    "（root 保持 WARNING，不收第三方 INFO）")
 
     logger._starforge_configured = True  # type: ignore[attr-defined]
 

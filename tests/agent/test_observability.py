@@ -105,6 +105,19 @@ def test_collision_warning_is_itself_an_event(monkeypatch):
     assert warn["tool"] == "demo" and warn["ms"] == 5
 
 
+def test_colliding_field_does_not_raise_the_event_level(monkeypatch):
+    """原事件只是缺了个键，它仍是正常事件 —— 不能跟着告警一起升到 WARNING。
+
+    已经有独立的 `log_clash` 了；再抬一次会让"按 level 告警"的规则误报。
+    """
+    _, jsonl = _capture(monkeypatch)
+    L.log_event("tool", "[tool] demo", name="撞车", tool="demo", ms=5)
+
+    ev = next(json.loads(x) for x in jsonl
+              if json.loads(x).get("event") == "tool")
+    assert ev["level"] == "INFO", ev
+
+
 def test_non_colliding_event_is_unaffected(monkeypatch):
     """正常字段照常写完整，告警逻辑不能误伤。"""
     _, jsonl = _capture(monkeypatch)
@@ -210,36 +223,75 @@ def test_no_file_has_two_rotation_handlers(tmp_path, monkeypatch):
 
 
 def test_root_adoption_skips_the_console_handler(tmp_path, monkeypatch):
-    """root 上只挂**指向我们日志目录的文件 handler**；控制台那条不重复挂。
-
-    在 pytest 下 root 已被 pytest 占用，我们按设计让位 —— 所以这里模拟一个
-    空闲的 root，重建装配流程，验证真的挂上去了什么。
-    """
+    """root 只拿文件 handler；控制台那条不重复挂（否则每条日志喷两遍）。"""
     monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
-    root = logging.getLogger()
-    monkeypatch.setattr(root, "handlers", [])
-
     handlers = L._build_handlers(logging.Formatter(L._LOG_FORMAT))
+    root = logging.getLogger("starforge.test_adopt_console")
     try:
-        for h in handlers:
-            h.addFilter(L._ContextFilter())
-        adopted = [h for h in handlers
-                   if not (isinstance(h, logging.StreamHandler)
-                           and not isinstance(h, logging.FileHandler))]
-        assert len(adopted) == 2, adopted          # .log + .jsonl
-        assert all(isinstance(h, logging.FileHandler) for h in adopted)
-        assert len(adopted) < len(handlers), "控制台 handler 应当被排除"
+        assert L._adopt_root(handlers, root) is True
+        kinds = [type(h).__name__ for h in root.handlers]
+        assert kinds == ["RotatingFileHandler", "RotatingFileHandler"], kinds
+        assert all(isinstance(h, logging.FileHandler) for h in root.handlers)
     finally:
+        root.handlers.clear()
         for h in handlers:
             h.close()
 
 
-def test_root_is_left_alone_when_the_host_owns_it():
-    """宿主（uvicorn/pytest/用户配置）接管了 root 时不能插手。"""
-    import inspect
+def test_root_adoption_yields_when_the_host_owns_root(tmp_path, monkeypatch):
+    """宿主（uvicorn/pytest/用户配置）接管了 root 时必须让位，一个都不加。"""
+    monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
+    handlers = L._build_handlers(logging.Formatter(L._LOG_FORMAT))
+    host = logging.NullHandler()
+    root = logging.getLogger("starforge.test_adopt_busy")
+    root.addHandler(host)
+    try:
+        assert L._adopt_root(handlers, root) is False
+        assert root.handlers == [host], "不能往宿主的 root 上再挂"
+    finally:
+        root.handlers.clear()
+        for h in handlers:
+            h.close()
 
-    src = inspect.getsource(L.configure_logging)
-    assert "if not root.handlers:" in src, "root 被占用时必须让位"
+
+def test_root_adoption_leaves_the_level_at_warning(tmp_path, monkeypatch):
+    """root 保持 WARNING：LangGraph 的告警够用，httpx/redis 的 INFO 不会涌进来。
+
+    提到 INFO 会多出几十行，且 `.log` 与 `.jsonl` 各一份 —— 上生产第一天
+    就会觉得吵。
+    """
+    monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
+    handlers = L._build_handlers(logging.Formatter(L._LOG_FORMAT))
+    root = logging.getLogger("starforge.test_adopt_level")
+    root.setLevel(logging.WARNING)
+    try:
+        L._adopt_root(handlers, root)
+        assert root.level == logging.WARNING, \
+            f"root level 被改成 {logging.getLevelName(root.level)}"
+        # 这两条是 level 的实际效果：INFO 被拦，WARNING 放行
+        assert logging.INFO < root.level <= logging.WARNING
+    finally:
+        root.handlers.clear()
+        for h in handlers:
+            h.close()
+
+
+def test_configure_logging_actually_calls_adopt_root(tmp_path, monkeypatch):
+    """装配链路必须真的走 `_adopt_root` —— 否则上面三条测的是没人调的函数。"""
+    called = []
+
+    def spy(handlers, root):
+        called.append(list(handlers))
+        return False                      # 不真挂，免得动到 pytest 的 root
+
+    monkeypatch.setattr(L, "_log_dir", lambda: tmp_path)
+    monkeypatch.setattr(L, "_adopt_root", spy)
+    monkeypatch.setattr(L.logger, "_starforge_configured", False)
+    monkeypatch.setattr(L.logger, "handlers", [])
+    L.configure_logging()
+
+    assert called, "configure_logging 没有调用 _adopt_root"
+    assert called[0], "传进去的 handler 列表不能为空"
 
 
 # ── 文件必须是**合法 JSONL** ──────────────────────────────────────────────

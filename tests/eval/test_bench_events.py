@@ -110,6 +110,25 @@ def test_read_events_respects_the_window_and_skips_bad_lines(tmp_path):
     assert [e["event"] for e in out] == ["in"]
 
 
+def test_read_events_skips_plain_log_lines(tmp_path):
+    """合并成一条记录两种渲染后，文件里也有普通日志行 —— 它们不是事件。
+
+    实测同一次 pytest 里约 17% 的行没有 `event`；不过滤的话"本轮几个事件"
+    这类统计会整体偏高。
+    """
+    log = tmp_path / "e.jsonl"
+    base = time.time()
+    _write_events(log, [
+        {"ts": base, "event": "llm", "ms": 100},
+        {"ts": base, "level": "INFO", "message": "普通文本日志"},
+        {"ts": base, "level": "INFO", "message": "另一条普通日志"},
+        {"ts": base, "event": "usage", "input": 10},
+    ])
+
+    out = read_events(log, base - 1, base + 1)
+    assert [e["event"] for e in out] == ["llm", "usage"]
+
+
 def test_read_events_on_missing_file_is_empty(tmp_path):
     assert read_events(tmp_path / "nope.jsonl", 0, time.time()) == []
 

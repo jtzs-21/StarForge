@@ -83,7 +83,13 @@ def bound_context() -> dict:
 
 
 class _ContextFilter(logging.Filter):
-    """把 contextvars 里的归属补进 LogRecord；调用点显式传的值优先。"""
+    """把 contextvars 里的归属补进 LogRecord；调用点显式传的值优先。
+
+    必须挂在**每个 handler** 上，不能挂在 logger 上：子 logger 传播上来的记录
+    只经过父 logger 的 handler，**不经过父 logger 的 filter**（实测：父 logger
+    挂了 filter，`p.child.info()` 的记录不会触发它）。我们所有模块都用
+    `getLogger(__name__)`，记录几乎全是传播上来的，filter 一旦挂错位置就形同虚设。
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
         for key, value in _log_context.get().items():
@@ -107,52 +113,26 @@ def log_event(event: str, msg: str | None = None, *, level: int = logging.INFO,
 
     `msg` 缺省时用事件名，保证文本日志也有可读内容。
     """
+    text = msg if msg is not None else event
+    # 撞上 LogRecord 内置属性名（message/name/created/args/...）时 `logging`
+    # 会抛 KeyError。必须**在调用前**查出来：事后 except 只能退化成"只记消息"，
+    # 于是整条事件变成一行没有 event 的普通日志 —— 不报错、不告警，最难查。
+    clash = sorted(({*fields, "event"}) & _RESERVED)
+    if clash:
+        # 仍然落一条可读的告警（带上被拒的字段），然后照常写正文，
+        # 但不能假装它是一条正常事件。
+        logger.warning("[log] 字段名撞上 LogRecord 内置属性，已丢弃结构化字段: %s"
+                       "（事件 %s：%s）", clash, event, text)
+        return
     # `event` 等键必须走 `extra`：写进 `msg` 就只能靠正则再抠出来。
-    extra = {k: v for k, v in fields.items() if k != "event"}
+    extra = dict(fields)
     extra["event"] = event
     try:
-        logger.log(level, msg if msg is not None else event, extra=extra)
-    except (KeyError, TypeError):
-        # `extra` 撞上 LogRecord 的内置属性名会被 logging 拒绝 —— 退一步只记消息，
-        # 不能让日志本身把请求打挂。
-        logger.log(level, msg if msg is not None else event)
-
-
-def emit_event(event: str, **fields) -> None:
-    """兼容入口：只带字段、不带人读消息的事件。"""
-    log_event(event, **fields)
-
-
-def event_span(event: str, msg: str | None = None, **fields):
-    """上下文管理器：记一条带 `ms` 的耗时事件（异常也会记，带 `ok=false`）。"""
-    return _EventSpan(event, msg, fields)
-
-
-class _EventSpan:
-    """计时上下文：正常结束记 `ok=true`，异常记 `ok=false` 并继续抛。"""
-
-    def __init__(self, event: str, msg: str | None, fields: dict):
-        self._event = event
-        self._msg = msg
-        self._fields = fields
-        self._t0 = 0.0
-
-    def __enter__(self):
-        self._t0 = time.monotonic()
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        fields = dict(self._fields)
-        fields["ms"] = round((time.monotonic() - self._t0) * 1000, 1)
-        fields["ok"] = exc_type is None
-        if exc is not None:
-            fields["error"] = type(exc).__name__
-        msg = self._msg
-        if msg is None:
-            msg = f"{self._event} {fields['ms']:.0f}ms" + (
-                f"（{fields['error']}）" if exc is not None else "")
-        log_event(self._event, msg, **fields)
-        return False
+        logger.log(level, text, extra=extra)
+    except (KeyError, TypeError) as exc:     # 兜底：真漏网了也要留痕，不静默
+        logger.warning("[log] 写入事件 %s 失败（%s），已退化为纯文本: %s",
+                       event, type(exc).__name__, clash or "unknown")
+        logger.log(level, text)
 
 
 # ── 日志落地 ──────────────────────────────────────────────────────────────
@@ -161,6 +141,11 @@ _LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
 _LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
 _ROTATE_BYTES = 5 * 1024 * 1024
 _ROTATE_COUNT = 5
+# 事件文件单独放宽：合并之后它**不再只装事件**，同一份流量里普通日志也会进来，
+# 单位流量的字节数比纯事件时代高一个量级（实测测试流量下是文本的 1.9 倍）。
+# 沿用 5MB 会让轮转频繁得多，而 bench 只读当前文件，时间窗一旦跨过轮转点就会
+# 静默少数据。
+_EVENT_ROTATE_BYTES = 20 * 1024 * 1024
 
 # `logging` 自己占用的字段名，序列化时不能当成事件的业务字段。
 _RESERVED = frozenset({
@@ -257,15 +242,15 @@ def configure_logging() -> None:
     if dir_ is not None:
         try:
             jh = logging.handlers.RotatingFileHandler(
-                dir_ / "starforge.events.jsonl", maxBytes=_ROTATE_BYTES,
+                dir_ / "starforge.events.jsonl", maxBytes=_EVENT_ROTATE_BYTES,
                 backupCount=_ROTATE_COUNT, encoding="utf-8")
             jh.setFormatter(_JsonFormatter())
             logger.addHandler(jh)
         except OSError:
             pass
 
-    # 归属注入必须在每个 handler 上各挂一份：Filter 挂在 logger 上只在
-    # `logger.handle()` 阶段生效，而我们希望它作用于最终写出的每条记录。
+    # 归属注入必须挂在每个 handler 上：子 logger 传播上来的记录会经过父 logger
+    # 的 handler，但**不经过父 logger 的 filter**（见 `_ContextFilter` 说明）。
     for handler in logger.handlers:
         handler.addFilter(_ContextFilter())
 

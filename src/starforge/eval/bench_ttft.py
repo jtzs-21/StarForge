@@ -114,7 +114,15 @@ def event_log_path(log_path: Path) -> Path:
 
 
 def read_events(path: Path, since_ts: float, until_ts: float) -> list[dict]:
-    """读 [since, until] 窗口内的结构化事件（epoch 秒）。解析失败的行直接跳过。"""
+    """读 [since, until] 窗口内的**结构化事件**（epoch 秒）。
+
+    注意文件里**不只有事件**：合并成"一条记录两种渲染"之后，普通文本日志也会
+    以 JSON 行的形式落进来（同样带 request_id/thread_id，这是白拿的好处）。
+    所以这里按 `event` 字段过滤 —— 否则"本轮有几个事件"这类统计会偏高
+    （实测同一次 pytest 里约 17% 的行没有 event）。
+
+    解析失败的行直接跳过。
+    """
     if not path.exists():
         return []
     out: list[dict] = []
@@ -130,6 +138,11 @@ def read_events(path: Path, since_ts: float, until_ts: float) -> list[dict]:
         try:
             obj = json.loads(raw[brace:])
         except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        # 普通日志行没有 event，不是事件
+        if not obj.get("event"):
             continue
         if not isinstance(obj, dict):
             continue

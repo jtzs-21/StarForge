@@ -11,7 +11,7 @@ import redis
 from langchain.embeddings import init_embeddings
 
 from starforge.config import settings
-from starforge.middleware.logger import event_span, traceable
+from starforge.middleware.logger import traceable
 
 logger = logging.getLogger(__name__)
 

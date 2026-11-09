@@ -59,38 +59,61 @@ def test_json_carries_level_and_logger_for_free(monkeypatch):
     assert obj["logger"] == "starforge"
 
 
-def test_emit_event_survives_unserializable_payload(monkeypatch):
-    """序列化不了也不能把请求打挂 —— 退回最小事件。"""
+def test_unserializable_payload_falls_back_without_killing_the_request(monkeypatch):
+    """序列化不了也不能把请求打挂 —— 退回最小事件（`_JsonFormatter` 兜底）。"""
     _, jsonl = _capture(monkeypatch)
 
     class _Weird:
         def __repr__(self):
             raise RuntimeError("boom")
 
-    L.emit_event("probe", bad=_Weird())
+    L.log_event("probe", "x", bad=_Weird())
 
     obj = json.loads(jsonl[-1])
     assert obj["event"] == "probe"
 
 
-def test_event_span_records_ms_and_ok(monkeypatch):
+# ── 字段名撞上 LogRecord 内置属性：必须吵，不许静默降级 ─────────────────
+# `logging` 对 `extra` 里撞名的键直接抛 KeyError。事后 except 只能退化成
+# "只记消息"——整条事件变成一行没有 event 的普通日志，不报错、不告警。
+
+def test_colliding_field_warns_instead_of_degrading_silently(monkeypatch):
+    """撞名时必须留下 WARNING，而且告警本身在 JSONL 里可见。"""
     _, jsonl = _capture(monkeypatch)
-    with L.event_span("span", k=1):
-        pass
-    obj = json.loads(jsonl[-1])
-    assert obj["event"] == "span" and obj["ok"] is True
-    assert isinstance(obj["ms"], float)
+    L.log_event("tool", "[tool] demo", message="撞车", tool="demo", ms=5)
+
+    objs = [json.loads(x) for x in jsonl]
+    warn = [o for o in objs if o["level"] == "WARNING"]
+    assert warn, objs
+    assert "message" in warn[-1]["message"]
+    # 不能假装它是一条正常事件
+    assert not any(o.get("event") == "tool" for o in objs), objs
 
 
-def test_event_span_records_failure_and_reraises(monkeypatch):
-    """异常要记下来（带类型），但必须继续抛，不能吞。"""
+def test_non_colliding_event_is_unaffected(monkeypatch):
+    """正常字段照常写完整，告警逻辑不能误伤。"""
     _, jsonl = _capture(monkeypatch)
-    with pytest.raises(ValueError):
-        with L.event_span("span"):
-            raise ValueError("x")
+    L.log_event("tool", "[tool] fine", tool="demo", ms=7)
 
     obj = json.loads(jsonl[-1])
-    assert obj["ok"] is False and obj["error"] == "ValueError"
+    assert obj["event"] == "tool" and obj["tool"] == "demo" and obj["ms"] == 7
+
+
+def test_collision_check_covers_the_real_logrecord_attributes():
+    """`_RESERVED` 必须覆盖 `LogRecord` 上真实存在的全部属性，不能靠人肉维护。"""
+    import logging
+
+    real = set(logging.LogRecord("", 0, "", 0, "", (), None).__dict__)
+    missing = real - L._RESERVED
+    assert not missing, f"这些内置属性名漏网，撞上会静默降级: {sorted(missing)}"
+
+
+def test_every_call_site_field_avoids_reserved_names():
+    """现在的调用点都没撞上 —— 这条守住"以后新增字段时别踩"。"""
+    used = {"tool", "ms", "ok", "route", "stage", "verdict", "choice",
+            "confidence", "compound_p", "cached", "error", "input", "output",
+            "cache_read", "request_id", "thread_id", "chars"}
+    assert not (used & L._RESERVED), sorted(used & L._RESERVED)
 
 
 # ── 文件必须是**合法 JSONL** ──────────────────────────────────────────────

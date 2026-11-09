@@ -576,33 +576,167 @@ def test_anonymizer_keeps_grouping_keys_in_metadata():
     assert out["prompt"] == "<str[500]>", out
 
 
-def test_configure_tracing_replaces_the_tracer_global_client(monkeypatch):
-    """tracer 读的是 `langsmith.run_trees._CLIENT` —— 验证它真的被换掉了。
 
-    不能靠 `inspect.getsource` 里有没有 "run_trees" 字样：把赋值行删掉、只留
-    那行 import，grep 式的断言照样过，给的只是"有覆盖"的错觉。
+def _silence_sends(monkeypatch):
+    """把 SDK 所有外发入口堵死 —— 测试永远不访问外部服务。
+
+    只在类上打桩不够：后台线程拿的是已经构造好的 **实例**，会直接调用
+    实例属性上绑定的那个方法对象。所以构造 client 时就把它替换掉。
     """
-    import langsmith.run_trees as run_trees
+    import langsmith.client as cl
 
-    import starforge.middleware.logger as M
+    dead = lambda self, *a, **k: None  # noqa: E731
+    names = ("batch_ingest_runs", "_post_batch_ingest_runs",
+             "_flush_run_ops_buffer", "_send_compressed_multipart_req",
+             "_send_multipart_req", "_multipart_ingest_ops",
+             "_post_ingest_runs", "_create_run_non_batch",
+             "_update_run_non_batch")
+    for name in names:
+        if hasattr(cl.Client, name):
+            monkeypatch.setattr(cl.Client, name, dead, raising=False)
+    # 把已经存在的模块级 client 实例也换成死方法（后台线程直接调实例属性）
+    import langsmith._internal._context as lsctx
+    import langsmith.run_trees as rt
+    existing = []
+    for attr in ("_CLIENT", "_GLOBAL_CLIENT"):
+        obj = getattr(lsctx, attr, None)
+        if not isinstance(obj, type(None)):
+            existing.append(obj)
+    if getattr(rt, "_CLIENT", None) is not None:
+        existing.append(rt._CLIENT)
+    for client in existing:
+        for name in names:
+            if hasattr(client, name):
+                try:
+                    monkeypatch.setattr(client, name, dead.__get__(client), raising=False)
+                except (AttributeError, TypeError):
+                    pass
 
-    sentinel = object()
-    monkeypatch.setenv("LANGSMITH_TRACING", "true")
-    monkeypatch.setenv("LANGSMITH_API_KEY", "test-key")
-    monkeypatch.setattr(M, "_tracing_configured", False)
-    monkeypatch.setattr(M, "_TRACING_ACTIVE", False)
-    monkeypatch.setattr(run_trees, "_CLIENT", sentinel)
 
+
+class _TraceCtx:
+    """把 `configure_tracing` 的全局状态与 SDK 客户端位点一起隔离。"""
+
+    def __init__(self, monkeypatch):
+        import langsmith._internal._context as lsctx
+        import langsmith.run_trees as run_trees
+
+        self.M = __import__("starforge.middleware.logger", fromlist=["x"])
+        self.run_trees = run_trees
+        self.lsctx = lsctx
+        monkeypatch.setenv("LANGSMITH_TRACING", "true")
+        monkeypatch.setenv("LANGSMITH_API_KEY", "test-key")
+        monkeypatch.setattr(self.M, "_tracing_configured", False)
+        monkeypatch.setattr(self.M, "_TRACING_ACTIVE", False)
+
+    def reset(self):
+        self.M._TRACING_ACTIVE = False
+        self.M._tracing_configured = False
+
+
+def test_configure_tracing_wires_every_tracer_entry_point(monkeypatch):
+    """SDK 有多个入口，各自被不同代码读取；少接一条就有一条路径裸传。
+
+    - `run_trees._CLIENT`  → `RunTree.get_cached_client()`（LangChain tracer）
+    - `_context._CLIENT`   → `@traceable`（memory.save / cache.* 用它）
+    """
+    ctx = _TraceCtx(monkeypatch)
     try:
-        assert M.configure_tracing() is True
-        assert run_trees._CLIENT is not sentinel, \
-            "tracer 真正读取的全局客户端没有被替换"
-        assert callable(getattr(run_trees._CLIENT, "_anonymizer", None)), \
-            "替换上去的客户端必须带脱敏回调"
+        assert ctx.M.configure_tracing() is True
+        for name, client in (
+            ("run_trees._CLIENT", ctx.run_trees._CLIENT),
+            ("_context._CLIENT", ctx.lsctx._CLIENT.get()),
+        ):
+            assert callable(getattr(client, "_anonymizer", None)), \
+                f"{name} 没有挂上带脱敏的 client"
     finally:
-        M._TRACING_ACTIVE = False
-        M._tracing_configured = False
-        run_trees._CLIENT = sentinel
+        ctx.reset()
+
+
+def test_configure_tracing_fails_closed_when_a_hook_is_missing(monkeypatch):
+    """上游改名 / 入口缺失时必须**拒绝开启**，而不是谎报已开启。
+
+    隐私控制失败即放行是最糟的情况：日志写着"正文不外传"，而正文在上传。
+    """
+    ctx = _TraceCtx(monkeypatch)
+    real = ctx.run_trees._CLIENT
+    delattr(ctx.run_trees, "_CLIENT")          # 模拟上游改名
+    try:
+        assert ctx.M.configure_tracing() is False, "入口缺失却报成功"
+        assert ctx.M._TRACING_ACTIVE is False
+        # 不能凭空造一个没人读的属性
+        assert not hasattr(ctx.run_trees, "_CLIENT"), "setattr 凭空造了属性"
+    finally:
+        ctx.run_trees._CLIENT = real
+        ctx.reset()
+
+
+def test_anonymizer_self_check_rejects_a_noop_callback(monkeypatch):
+    """自检必须看**输出**：挂了一个不做事的回调等于没有脱敏。"""
+    from langsmith import Client
+
+    M = __import__("starforge.middleware.logger", fromlist=["x"])
+    assert M._anonymizer_attached(Client(anonymizer=M._anonymize, api_key="k"))
+    assert not M._anonymizer_attached(Client(api_key="k"))
+    assert not M._anonymizer_attached(Client(anonymizer=lambda x: x, api_key="k"))
+
+
+def test_redaction_survives_the_whole_send_path(monkeypatch):
+    """端到端：拦截**脱敏之后**的 payload，确认正文没有出现在上传内容里。
+
+    拦在 `Client.create_run` 入口是错的 —— 那时还没脱敏（脱敏在
+    `_run_transform` 里），会误判成"泄露"。这里拦真正要发出的产物。
+    """
+    import json
+
+    from langsmith import traceable
+    from langsmith.run_trees import RunTree
+
+    ctx = _TraceCtx(monkeypatch)
+    sent: list[dict] = []
+    import langsmith.client as cl
+
+    orig = cl.Client._run_transform
+
+    def spy(self, run, update=False, copy=False):
+        out = orig(self, run, update=update, copy=copy)
+        if not update:
+            sent.append(dict(out))
+        return out
+
+    monkeypatch.setattr(cl.Client, "_run_transform", spy)
+    # 后台线程持有的是启动时捕获的 client 引用，改类方法对它无效；
+    # 堵在最底层的 HTTP 调用上，所有路径都会经过这里。
+    import requests
+    monkeypatch.setattr(requests.Session, "request",
+                        lambda self, *a, **k: None)
+    # 测试绝不访问外部服务：把真正发 HTTP 的两条路都断掉（假 key 会被 403，
+    # 即使失败也会拖慢测试并留下噪音）。
+    # 后台线程持有的是**实例**，打类方法管不住它；把实例上的发送点换掉。
+    _silence_sends(monkeypatch)
+    secret = "不该上传的秘密正文ABCD"
+    try:
+        assert ctx.M.configure_tracing() is True
+
+        @traceable(name="probe_traceable")
+        def f(x):
+            return secret
+
+        f({"prompt": secret})
+        rt = RunTree(name="probe_runtree", run_type="chain",
+                     inputs={"prompt": secret})
+        rt.end()
+        rt.post()
+    finally:
+        ctx.reset()
+        # 后台线程可能在 patch 生效前就抓到了 client；等它发完这一轮，
+        # 避免把外发的 HTTP 请求漏到下一个测试里。
+        import time
+        time.sleep(0.2)
+
+    assert sent, "没有捕获到任何将要发送的记录"
+    blob = json.dumps(sent, ensure_ascii=False, default=str)
+    assert secret not in blob, "正文原样出现在待发送内容里"
 
 
 # ── 请求归属：专家图里的事件也要挂回本轮 ──────────────────────────────────

@@ -593,8 +593,64 @@ def _shape_only(value, depth: int = 0, keep_keys=frozenset()):
         f"<{type(value).__name__}>"
 
 
+def _anonymizer_attached(client) -> bool:
+    """确认这个 client 真的挂着我们的脱敏回调（而不是"看起来像"）。"""
+    fn = getattr(client, "_anonymizer", None)
+    if not callable(fn):
+        return False
+    probe = fn({"probe": "secret-text"})
+    # 脱敏后的结构里不能残留原文 —— 读属性不���证明它在工作，得看它的输出。
+    return "secret-text" not in json.dumps(probe, ensure_ascii=False, default=str)
+
+
+def _install_traced_client(client) -> list[str]:
+    """把带脱敏的 client 装到 tracer 真正读取的**每一个**位置上。
+
+    SDK 里有三个独立入口，各自由不同代码读取（读源码确认）：
+
+    - `langsmith.run_trees._CLIENT` —— `RunTree.get_cached_client()` 读它，
+      LangChain 的 tracer 走这条；
+    - `langsmith._internal._context._CLIENT`（ContextVar）—— `@traceable`
+      通过 `langsmith_extra.get("client") or _context._CLIENT.get()` 读它；
+    - `langsmith._internal._context._GLOBAL_CLIENT` —— 新建 RunTree 时的初值。
+
+    只装前者的话，被 `@traceable` 包裹的函数（memory.save / cache.* 等）会
+    悄悄用回默认 client，**正文原样上传**而日志仍写着"不外传"。
+
+    返回实际装上的位置名；调用方据此判断是否真的接上了。
+    """
+    installed: list[str] = []
+    try:
+        import langsmith.run_trees as _rt
+
+        if not hasattr(_rt, "_CLIENT"):
+            raise AttributeError(
+                "langsmith.run_trees._CLIENT 不存在（上游可能改名了）")
+        _rt._CLIENT = client
+        installed.append("run_trees._CLIENT")
+    except Exception as exc:
+        logger.warning("[trace] 无法挂载到 run_trees._CLIENT: %s", exc)
+
+    try:
+        import langsmith._internal._context as _lsctx
+
+        # ContextVar 必须 set 到当前上下文；`_GLOBAL_CLIENT` 管不到已存在
+        # 的调用栈，两个都要设。
+        _lsctx._CLIENT.set(client)
+        _lsctx._GLOBAL_CLIENT = client
+        installed.append("_context._CLIENT")
+    except Exception as exc:
+        logger.warning("[trace] 无法挂载到 _context._CLIENT: %s", exc)
+
+    return installed
+
+
 def configure_tracing() -> bool:
-    """按环境变量决定是否开启 LangSmith 追踪；返回最终是否开启。"""
+    """按环境变量决定是否开启 LangSmith 追踪；返回最终是否开启。
+
+    **失败即关闭**：脱敏是隐私控制，任何一步接不上都必须关掉追踪并明确报告，
+    绝不能"没接上却说接上了"。
+    """
     global _tracing_configured, _TRACING_ACTIVE
     with _tracing_lock:
         if _tracing_configured:
@@ -611,19 +667,21 @@ def configure_tracing() -> bool:
         try:
             from langsmith import Client
 
-            # 用项目自己的单例替换 SDK 默认实例，挂上脱敏回调。
             client = Client(anonymizer=_anonymize)
-            # tracer 实际读的是 `run_trees._CLIENT`（模块级全局），
-            # `_context._CLIENT` 只是 contextvar，设它管不到已有调用栈。
-            import langsmith.run_trees as _rt
 
-            _rt._CLIENT = client
-            try:
-                import langsmith._internal._context as _lsctx
+            # 1) 先验证脱敏本身是活的 —— 接不上就别开。
+            if not _anonymizer_attached(client):
+                logger.error("[trace] 脱敏回调自检失败，**追踪不启用**"
+                             "（否则正文会原样上传）")
+                return False
 
-                _lsctx._GLOBAL_CLIENT = client
-            except Exception:
-                pass
+            # 2) 装到 SDK 读取的每个入口，并确认每个都成功。
+            installed = _install_traced_client(client)
+            if installed != ["run_trees._CLIENT", "_context._CLIENT"]:
+                logger.error("[trace] 脱敏 client 未能挂到全部入口（仅 %s），"
+                             "**追踪不启用**", installed or "无")
+                return False
+
             _TRACING_ACTIVE = True
             logger.info("[trace] LangSmith 追踪已开启（正文不外传，只传结构与时序）")
             return True

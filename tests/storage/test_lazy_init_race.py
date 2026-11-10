@@ -42,7 +42,7 @@ def test_get_client_returns_single_instance(monkeypatch):
 
 
 def test_get_redis_returns_single_instance(monkeypatch):
-    import starforge.core.cache as C
+    import starforge.core.redis_runtime as C
 
     created = []
 
@@ -58,7 +58,8 @@ def test_get_redis_returns_single_instance(monkeypatch):
     monkeypatch.setattr(C, "_r", None)
     monkeypatch.setattr(C.redis.Redis, "from_url", staticmethod(fake_from_url))
 
-    got = _hammer(C._get_redis)
+    monkeypatch.setattr(C, "_retry_at", 0.0)
+    got = _hammer(C.get_cache_redis)
     assert len(created) == 1, f"Redis.from_url 被调用了 {len(created)} 次，期望 1 次"
     assert len({id(x) for x in got}) == 1
 

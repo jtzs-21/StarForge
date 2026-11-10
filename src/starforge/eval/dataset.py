@@ -1,4 +1,4 @@
-"""测评数据集：EvalCase 定义 + 从 YAML 加载 14 道测试题 + 种子记忆。"""
+"""测评数据集：业务断言、可选参考工具调用和种子记忆。"""
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +33,12 @@ class EvalCase:
     must_have_sources: bool = False
     mock_route: str = ""
     mock_trajectory: list = field(default_factory=list)
+    reference_answer: str = ""
+    tool_calls: list[dict] = field(default_factory=list)
+    trajectory_match_mode: str = "superset"
+    tool_args_match_mode: str = "superset"
+    max_tool_calls: int | None = None
+    max_tool_repeats: int | None = None
 
 
 def _parse_case(data: dict) -> EvalCase:
@@ -72,6 +78,12 @@ def _parse_case(data: dict) -> EvalCase:
         must_have_sources=bool(data.get("must_have_sources", False)),
         mock_route=mock_meta.get("route", data.get("expected_route", "")),
         mock_trajectory=[tuple(t) if isinstance(t, list) else t for t in (mock_meta.get("raw_trajectory") or [])],
+        reference_answer=data.get("reference_answer", ""),
+        tool_calls=expected.get("tool_calls") or [],
+        trajectory_match_mode=expected.get("trajectory_match_mode", "superset"),
+        tool_args_match_mode=expected.get("tool_args_match_mode", "superset"),
+        max_tool_calls=expected.get("max_tool_calls"),
+        max_tool_repeats=expected.get("max_tool_repeats"),
     )
     _validate_case(case)
     return case
@@ -82,6 +94,19 @@ ROUTE_LABELS = frozenset({"research", "teach", "person", "observe", "data", "cha
 
 def _validate_case(case: EvalCase) -> None:
     """解析期硬校验：路由断言不能两个都空、也不能两个都写。"""
+    if case.trajectory_match_mode not in {"strict", "unordered", "subset", "superset"}:
+        raise ValueError(f"测评题 {case.id} 的 trajectory_match_mode 无效")
+    if case.tool_args_match_mode not in {"exact", "ignore", "subset", "superset"}:
+        raise ValueError(f"测评题 {case.id} 的 tool_args_match_mode 无效")
+    for name in ("max_tool_calls", "max_tool_repeats"):
+        value = getattr(case, name)
+        if value is not None and (type(value) is not int or value < (1 if name.endswith("repeats") else 0)):
+            raise ValueError(f"测评题 {case.id} 的 {name} 必须是合法整数")
+    if not isinstance(case.tool_calls, list) or any(
+        not isinstance(t, dict) or not isinstance(t.get("name"), str) or not t["name"]
+        or not isinstance(t.get("args", {}), dict) for t in case.tool_calls
+    ):
+        raise ValueError(f"测评题 {case.id} 的 tool_calls 必须包含 name 和 args")
     if not case.expected_route and not case.expected_routes:
         raise ValueError(
             f"测评题 {case.id} 既没写 expected_route 也没写 expected_routes —— "
@@ -120,6 +145,8 @@ def load_yaml_cases() -> list[EvalCase]:
 
 
 CASES: tuple[EvalCase, ...] = tuple(load_yaml_cases())
+if len({c.id for c in CASES}) != len(CASES):
+    raise ValueError("测评数据集包含重复 id")
 
 
 SEEDS: list[dict] = [
@@ -152,5 +179,8 @@ def select_cases(cases: tuple[EvalCase, ...] = CASES, ids: list[str] | None = No
     """按 _STAGE_RANK 排序返回题目。ids 非空时仅返回指定 id（保持原顺序）。"""
     if ids:
         by_id = {c.id: c for c in cases}
-        return [by_id[i] for i in ids if i in by_id]
+        unknown = set(ids) - by_id.keys()
+        if unknown:
+            raise ValueError(f"未找到测评题：{sorted(unknown)}")
+        return [by_id[i] for i in dict.fromkeys(ids)]
     return sorted(cases, key=lambda c: _STAGE_RANK.get(c.stage, 1))

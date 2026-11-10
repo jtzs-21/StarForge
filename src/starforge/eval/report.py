@@ -1,154 +1,163 @@
-"""测评报告：EvalReport 聚合 + rich 控制台表格 + 逐 check 明细 + 可选写 .md。"""
+"""测评报告：行为、质量覆盖率、重复波动、耗时和基线对比。"""
 
-import logging
+import statistics
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from rich.console import Console
 from rich.table import Table
 
-logger = logging.getLogger(__name__)
 console = Console()
 
-_PASS = "[green]✓[/green]"
-_FAIL = "[red]✗[/red]"
-_INVALID = "[yellow]![/yellow]"
+
+def _mean(values):
+    return statistics.mean(values) if values else None
 
 
 @dataclass
 class EvalReport:
-    """一份测评的聚合统计结果。"""
-
     results: list[dict] = field(default_factory=list)
 
     @property
-    def total(self) -> int:
-        return len(self.results)
+    def total(self): return len(self.results)
 
     @property
-    def passed(self) -> int:
-        return sum(1 for r in self.results if r["status"] == "PASS")
+    def passed(self): return sum(r["status"] == "PASS" for r in self.results)
 
     @property
-    def failed(self) -> int:
-        return sum(1 for r in self.results if r["status"] == "FAIL")
+    def failed(self): return sum(r["status"] == "FAIL" for r in self.results)
 
     @property
-    def invalid(self) -> int:
-        return sum(1 for r in self.results if r["status"] == "INVALID")
+    def invalid(self): return sum(r["status"] == "INVALID" for r in self.results)
 
     @property
-    def pass_rate(self) -> float:
-        return self.passed / self.total if self.total else 0.0
+    def pass_rate(self): return self.passed / self.total if self.total else 0.0
 
     @property
-    def avg_score(self) -> float:
-        return sum(r["score"] for r in self.results) / self.total if self.total else 0.0
+    def avg_score(self): return _mean([r["score"] for r in self.results]) or 0.0
 
     @property
-    def avg_quality(self) -> float:
-        """有质量分的题的平均质量分（0-1）。未打分的题不计入。"""
-        qs = [r["quality_score"] for r in self.results if r.get("quality_score")]
-        return sum(qs) / len(qs) if qs else 0.0
+    def avg_quality(self):
+        return _mean([r["quality_score"] for r in self.results if r.get("quality_score") is not None])
+
+    def summary(self):
+        quality_states = Counter(r.get("quality_status", "unknown") for r in self.results)
+        eligible = [r for r in self.results if not r["case"].get("must_refuse")]
+        complete = [r for r in eligible if r.get("quality_status") == "completed"]
+        by_route, grouped = {}, defaultdict(list)
+        for r in self.results:
+            route = r["case"]["expected_route"] or "+".join(r["case"].get("expected_routes") or [])
+            bucket = by_route.setdefault(route, {"total": 0, "pass": 0})
+            bucket["total"] += 1
+            bucket["pass"] += r["status"] == "PASS"
+            grouped[r["case"]["id"]].append(r)
+        by_case = []
+        for case_id, rows in grouped.items():
+            quality = [r["quality_score"] for r in rows if r.get("quality_score") is not None]
+            by_case.append({"id": case_id, "n": len(rows),
+                "pass_rate": sum(r["status"] == "PASS" for r in rows) / len(rows),
+                "quality_mean": _mean(quality),
+                "quality_std": statistics.pstdev(quality) if quality else None,
+                "quality_spread": max(quality) - min(quality) if quality else None})
+        return {"schema_version": 2, "total": self.total, "pass": self.passed,
+            "fail": self.failed, "invalid": self.invalid, "pass_rate": self.pass_rate,
+            "avg_score": self.avg_score, "by_route": by_route, "by_case": by_case,
+            "quality": {"states": dict(quality_states), "eligible": len(eligible),
+                "completed": len(complete), "coverage": len(complete) / len(eligible) if eligible else None,
+                "avg_complete": _mean([r["quality_score"] for r in complete]),
+                "avg_available": self.avg_quality},
+            "performance": {"agent_mean_s": _mean([r["elapsed_s"] for r in self.results]),
+                "judge_mean_s": _mean([r["judge_elapsed_s"] for r in self.results if "judge_elapsed_s" in r]),
+                "evaluation_mean_s": _mean([r["evaluation_elapsed_s"] for r in self.results
+                                            if "evaluation_elapsed_s" in r]),
+                "usage": {k: sum((r.get("record") or {}).get("usage", {}).get(k, 0) for r in self.results)
+                          for k in ("input_tokens", "output_tokens", "cache_read")}},
+            "contaminated_by_memory": sorted({r["case"]["id"] for r in self.results
+                if r["case"].get("stage") == "neutral" and r.get("memory_high")})}
 
 
+def gate_failures(results, *, min_pass_rate=1.0, min_quality_coverage=0.0):
+    if not results:
+        return ["无测评结果"]
+    summary = EvalReport(results).summary()
+    reasons = []
+    if summary["pass_rate"] < min_pass_rate:
+        reasons.append(f"通过率 {summary['pass_rate']:.1%} < {min_pass_rate:.1%}")
+    coverage = summary["quality"]["coverage"]
+    if min_quality_coverage and coverage is not None and coverage < min_quality_coverage:
+        reasons.append(f"完整质量评分覆盖率 {coverage:.1%} < {min_quality_coverage:.1%}")
+    return reasons
 
-def _toolset(names: list) -> str:
-    return ",".join(names) if names else "∅"
+
+def compare_runs(results, baseline, meta, baseline_meta):
+    for key in ("schema_version", "dataset_hash", "criteria_version", "mode"):
+        if not meta.get(key) or meta.get(key) != baseline_meta.get(key):
+            raise ValueError(f"基线不可比：{key} 不一致或缺失")
+    for key in ("judge", "min_quality"):
+        if meta.get(key) != baseline_meta.get(key):
+            raise ValueError(f"基线不可比：{key} 不一致")
+    for key in ("criteria_hash", "judge_config_hash"):
+        if not meta.get(key) or meta[key] != baseline_meta.get(key):
+            raise ValueError(f"基线不可比：{key} 不一致或缺失")
+    for package in ("agentevals", "openevals"):
+        if meta.get("dependencies", {}).get(package) != baseline_meta.get("dependencies", {}).get(package):
+            raise ValueError(f"基线不可比：评估器依赖 {package} 不一致")
+    def index(rows):
+        result = {(r["case"]["id"], r.get("repeat", 1)): r for r in rows}
+        if len(result) != len(rows):
+            raise ValueError("基线包含重复的 case/repeat")
+        return result
+    now, before = index(results), index(baseline)
+    if now.keys() != before.keys():
+        raise ValueError("基线不可比：题目/重复次数不同")
+    pairs = [(now[k], before[k]) for k in now]
+    quality = [a["quality_score"] - b["quality_score"] for a, b in pairs
+               if a.get("quality_status") == b.get("quality_status") == "completed"
+               and a.get("quality_score") is not None and b.get("quality_score") is not None]
+    return {"pairs": len(pairs), "pass_rate_delta": EvalReport(results).pass_rate - EvalReport(baseline).pass_rate,
+            "quality_pairs": len(quality), "quality_delta": _mean(quality),
+            "agent_mean_delta_s": _mean([a["elapsed_s"] - b["elapsed_s"] for a, b in pairs])}
 
 
-def render_report(results: list[dict], out_md: Path | None = None) -> None:
-    """打印每题对比表（含分数列）+ 汇总，可选写 markdown 文件。"""
-    report = EvalReport(results)
-
-    table = Table(title="StarForge Agent 测评 — 路由 + 工具轨迹 + 内容")
-    table.add_column("ID", style="cyan", no_wrap=True)
-    table.add_column("问题", max_width=28, overflow="fold")
-    table.add_column("路由", justify="center")
-    table.add_column("轨迹", justify="center")
-    table.add_column("内容", justify="center")
-    table.add_column("得分", justify="right")
-    table.add_column("质量", justify="right")
-    table.add_column("前置", justify="center")
-    table.add_column("结果", justify="center")
-
-    lines = []
-    header = "| ID | 问题 | 路由 | 轨迹 | 内容 | 得分 | 质量 | 前置 | 结果 |"
-    lines.append(header)
-    lines.append("|---|---|---|---|---|---|---|---|---|")
-
-    for c in results:
-        route_mark = _PASS if c["route_pass"] else _FAIL
-        traj_mark = _PASS if c["traj_pass"] else _FAIL
-        pre_mark = _PASS if c["precondition_ok"] else _INVALID
-        verdict = {"PASS": "[green]PASS[/green]", "INVALID": "[yellow]INVALID[/yellow]",
-                   "FAIL": "[red]FAIL[/red]"}[c["status"]]
-        score = f"{c['score']:.2f}"
-        quality = f"{c['quality_score']:.2f}" if c.get("quality_score") else "--"
-        has_content_assert = (c["case"].get("must_refuse") or c["case"].get("must_not_contain")
-                              or c["case"].get("must_contain"))
-        content_mark = (_PASS if c["content_pass"] else _FAIL) if has_content_assert else "–"
-        content_txt = ("✓" if c["content_pass"] else "✗") if has_content_assert else "–"
-
-        table.add_row(
-            c["case"]["id"], c["case"]["question"], route_mark, traj_mark, content_mark,
-            score, quality, pre_mark, verdict,
-        )
-        lines.append(
-            f"| {c['case']['id']} | {c['case']['question']} | {'✓' if c['route_pass'] else '✗'} "
-            f"| {'✓' if c['traj_pass'] else '✗'} | {content_txt} | {score} | {quality} "
-            f"| {'✓' if c['precondition_ok'] else '!'} | {c['status']} |"
-        )
-
-    quality_note = f"，质量均分 {report.avg_quality:.2f}" if any(r.get("quality_score") for r in report.results) else ""
-
+def render_report(results, out_md: Path | None = None, *, gate_reasons=None, comparison=None):
+    report, lines = EvalReport(results), []
+    table = Table(title="StarForge 测评（mock 仅校验判定框架；行为与质量分列）")
+    for name in ("ID/次", "行为", "质量状态", "质量分", "门禁"):
+        table.add_column(name)
+    lines.extend(["| ID/次 | 行为 | 质量状态 | 质量分 | 门禁 |", "|---|---|---|---|---|"])
+    for r in results:
+        quality = f"{r['quality_score']:.2f}" if r.get("quality_score") is not None else "--"
+        behavior = "PASS" if r.get("behavior_pass", r["overall_pass"]) else "FAIL"
+        label = f"{r['case']['id']}/{r.get('repeat', 1)}"
+        state = r.get("quality_status", "unknown")
+        table.add_row(label, behavior, state, quality, r["status"])
+        lines.append(f"| {label} | {behavior} | {state} | {quality} | {r['status']} |")
+    summary = report.summary()
+    q = summary["quality"]
+    quality_text = f"{q['avg_complete']:.3f}" if q["avg_complete"] is not None else "无完整评分"
+    coverage = f"{q['coverage']:.1%}" if q["coverage"] is not None else "不适用"
+    note = (f"{report.total} 次 → PASS {report.passed} / FAIL {report.failed} / INVALID {report.invalid}；"
+            f"通过率 {report.pass_rate:.1%}。完整质量均分：{quality_text}；覆盖率：{coverage}。"
+            f"质量状态：{q['states']}。")
+    lines.extend(["", note, "", "partial 仅含可评维度；skipped/failed 不充当零分，completed 的真实零分参与均值。"])
+    if gate_reasons:
+        lines.extend(["", "门禁失败：" + "；".join(gate_reasons)])
+    if comparison:
+        lines.extend(["", f"基线配对比较：{comparison}"])
     if out_md:
-        out_md.write_text(
-            "\n".join(lines) + "\n\n" +
-            f"**汇总**：{report.total} 题 → 通过 {report.passed} / 失败 {report.failed} / INVALID {report.invalid}"
-            f"（通过率 {report.pass_rate:.0%}，均分 {report.avg_score:.2f}{quality_note}）\n",
-            encoding="utf-8",
-        )
-
-    try:
-        console.print(table)
-        console.print(
-            f"\n[bold]汇总：[/] {report.total} 题 → [green]通过 {report.passed}[/green] / "
-            f"[red]失败 {report.failed}[/red] / [yellow]INVALID {report.invalid}[/yellow]"
-            f"（通过率 {report.pass_rate:.0%}，均分 {report.avg_score:.2f}{quality_note}）"
-        )
-        if out_md:
-            console.print(f"[dim]markdown 报告已存：{out_md}[/dim]")
-    except Exception as exc:
-        print(f"[汇总] {report.total} 题 → 通过 {report.passed} / 失败 {report.failed} / "
-              f"INVALID {report.invalid}（通过率 {report.pass_rate:.0%}，均分 {report.avg_score:.2f}）")
-        if out_md:
-            print(f"[报告] {out_md}")
-        logger.warning("控制台表格打印失败（结果文件不受影响）: %s", exc)
+        out_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    console.print(table)
+    console.print(note, markup=False)
+    if gate_reasons:
+        console.print("门禁失败：" + "；".join(gate_reasons), style="red", markup=False)
 
 
-def render_detail(results: list[dict]) -> None:
-    """逐 case 逐 check 打印明细。"""
-    for c in results:
-        icon = "[green]✓[/green]" if c["status"] == "PASS" else ("[yellow]![/yellow]" if c["status"] == "INVALID" else "[red]✗[/red]")
-        console.print(f"  {icon} {c['case']['id']} [dim]({c['case']['question']})[/dim]")
-        want = c['case']['expected_route'] or " + ".join(c['case'].get('expected_routes') or [])
-        console.print(f"    路由: 实际 {c['route_actual']} vs 预期 {want} "
-                      f"{'[green]✓[/green]' if c['route_pass'] else '[red]✗[/red]'} "
-                      f"[dim]score={c['route_score']:.2f}[/dim]")
-        seq = " → ".join(c.get("subtask_routes") or []) or "（无交接）"
-        console.print(f"    交接: {seq} [dim]（不同专家 {len(set(c.get('subtask_routes') or []))}，"
-                      f"declared_parts={c.get('parts_declared', 0)}）[/dim]")
-        for ch in c.get("route_checks", []):
-            c_icon = "[green]✓[/green]" if ch["passed"] else "[red]✗[/red]"
-            console.print(f"      {c_icon} {ch['name']} [dim]({ch['detail']})[/dim]")
-        if c["status"] != "PASS" and c.get("route_reasons"):
-            console.print(f"      [dim]原因: {'; '.join(c['route_reasons'])}[/dim]")
-        console.print(f"    轨迹: {_toolset(c['traj_names'])} vs 允许 {_toolset(c['case']['allowed_tools'])} "
-                      f"{'[green]✓[/green]' if c['traj_pass'] else '[red]✗[/red]'} "
-                      f"[dim]score={c['traj_score']:.2f}[/dim]")
-        for ch in c.get("traj_checks", []):
-            c_icon = "[green]✓[/green]" if ch["passed"] else "[red]✗[/red]"
-            console.print(f"      {c_icon} {ch['name']} [dim]({ch['detail']})[/dim]")
-        if c["status"] != "PASS" and c.get("traj_reasons"):
-            console.print(f"      [dim]原因: {'; '.join(c['traj_reasons'])}[/dim]")
+def render_detail(results):
+    for r in results:
+        console.print(f"{r['case']['id']}/{r.get('repeat', 1)} {r['status']}", markup=False)
+        for group in ("route_checks", "traj_checks", "content_checks"):
+            for check in r.get(group, []):
+                console.print(f"  {'✓' if check['passed'] else '✗'} {check['name']}: {check['detail']}", markup=False)
+        if r.get("quality_error"):
+            console.print("  质量评分：" + r["quality_error"], markup=False)

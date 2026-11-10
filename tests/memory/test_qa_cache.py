@@ -1,154 +1,104 @@
-"""问答缓存的向量索引：不再全表扫描（全部离线）。"""
-
-import json
-
+"""QA 的单文档一致性、作用域和失效契约。"""
 import pytest
-
-import starforge.core.cache as C
-
-
-class _FakeRedis:
-    def __init__(self, data=None):
-        self.data = dict(data or {})
-
-    def get(self, key):
-        return self.data.get(key)
-
-    def set(self, key, value, ex=None):
-        self.data[key] = value
-
-    def scan_iter(self, pattern, count=None):
-        prefix = pattern.rstrip("*")
-        return [k for k in list(self.data) if k.startswith(prefix)]
+from starforge.core import cache as C
+from starforge.config import settings
 
 
-class _FakeIndex:
-    def __init__(self, hits=None):
-        self.hits = hits or []
-        self.loaded: list = []
-        self.dropped: list = []
-        self.queries: list = []
-
-    def load(self, data, id_field=None, ttl=None):
-        self.loaded.append((list(data), ttl))
-
-    def query(self, q):
-        self.queries.append(q)
-        return self.hits
-
-    def drop_documents(self, ids):
-        self.dropped.append(list(ids))
+def test_qa_has_one_authoritative_document(redis_cache):
+    r, _ = redis_cache
+    C.qa_set("u", "问题", "长" * 2000, old_topic="旧主题", topics=["主题"])
+    assert len(r.data) == 1
+    row = next(iter(r.data.values()))
+    assert "ref" not in row
+    assert C.json.loads(row["body"])["memory_text"] == "长" * 2000
+    assert len(row["emb"]) == settings.cache_vector_dimensions * 4
+    assert len(r.expires) == 1
 
 
-@pytest.fixture(autouse=True)
-def _clean(monkeypatch):
-    monkeypatch.setattr(C, "_SEMANTIC_CACHE", True)
-    monkeypatch.setattr(C, "_embed", lambda q: [0.1] * 4)
-    monkeypatch.setattr(C, "_qa_state", {"index": None, "dims": None, "broken": False})
-    yield
+def test_qa_semantic_lookup_is_scoped_to_user(redis_cache):
+    C.qa_set("u1", "原问题", "自己的记忆")
+    C.qa_set("u2", "另一个问题", "别人的记忆")
+    assert C.qa_get("u1", "新问法")["memory_text"] == "自己的记忆"
+    assert C.qa_get("u3", "原问题") is None
 
 
-def _payload(**kw):
-    base = {"query": "问句", "memory_text": "- 一条记忆", "old_memory": "",
-            "old_topic": "", "topics": []}
-    base.update(kw)
-    return json.dumps(base, ensure_ascii=False)
+def test_search_cache_is_also_scoped(redis_cache):
+    C.semantic_set("原问题", "甲的结果", 60, scope="甲")
+    assert C.semantic_get("新问法", scope="甲") == "甲的结果"
+    assert C.semantic_get("原问题", scope="乙") is None
 
 
-# ── 写入 ──────────────────────────────────────────────────────────────────
-
-def test_qa_set_writes_a_pointer_not_the_body(monkeypatch):
-    """索引里只放 user/ref/向量 —— 正文留在原来的 JSON key 里，别把索引撑大。"""
-    redis = _FakeRedis()
-    idx = _FakeIndex()
-    monkeypatch.setattr(C, "_get_redis", lambda: redis)
-    monkeypatch.setattr(C, "_qa_index", lambda dims: idx)
-
-    C.qa_set("u1", "木星大红斑是什么", "长" * 2000)
-
-    rows, ttl = idx.loaded[0]
-    assert rows[0]["user"] == "u1"
-    assert rows[0]["ref"].startswith(C.QA_PREFIX)
-    assert set(rows[0]) == {"id", "user", "ref", "emb"}, rows[0]
-    assert ttl == C.QA_TTL
-    assert "长" * 2000 in list(redis.data.values())[0], "正文没写进原 key"
+def test_qa_respects_semantic_threshold(redis_cache, monkeypatch):
+    C.qa_set("u", "原问题", "正文")
+    monkeypatch.setattr(C, "_embed", lambda q: [0.0, 1.0, 0.0])
+    assert C.qa_get("u", "无关问题", 0.7) is None
+    assert C.qa_get("u", "无关问题", 0.0)["sim"] == pytest.approx(0.0)
 
 
-def test_qa_set_survives_a_broken_index(monkeypatch):
-    """索引写失败不能影响缓存本身（正文照样写）。"""
-    redis = _FakeRedis()
-    monkeypatch.setattr(C, "_get_redis", lambda: redis)
-
-    class _Boom:
-        def load(self, *a, **kw):
-            raise RuntimeError("索引挂了")
-
-    monkeypatch.setattr(C, "_qa_index", lambda dims: _Boom())
-
-    C.qa_set("u1", "问句", "正文")      # 不抛就算过
-    assert any("正文" in v for v in redis.data.values())
+def test_invalidation_deletes_body_and_vector_together(redis_cache):
+    r, _ = redis_cache
+    C.qa_set("u", "问题一", "失效的正文", topics=["木星,大红斑"])
+    C.qa_set("u", "问题二", "保留的正文", old_topic="土星")
+    C.invalidate_qa_for_topic("木星,大红斑")
+    assert len(r.data) == 1
+    assert C.qa_get("u", "问题一")["memory_text"] == "保留的正文"
+    C.invalidate_qa_for_topic("土星")
+    assert r.data == {}
+    assert C.qa_get("u", "问题一") is None
 
 
-# ── 读取 ──────────────────────────────────────────────────────────────────
-
-def _hit(ref, distance):
-    return {"id": ref.split(":")[-1], "ref": ref, "vector_distance": distance}
-
-
-def test_qa_get_hits_through_the_index(monkeypatch):
-    key = f"{C.QA_PREFIX}u1:abc"
-    redis = _FakeRedis({key: _payload()})
-    idx = _FakeIndex([_hit(key, 0.1)])          # 距离 0.1 → 相似度 0.9
-    monkeypatch.setattr(C, "_get_redis", lambda: redis)
-    monkeypatch.setattr(C, "_qa_index", lambda dims: idx)
-
-    out = C.qa_get("u1", "木星大红斑是什么")
-
-    assert out["memory_text"] == "- 一条记忆"
-    assert abs(out["sim"] - 0.9) < 1e-6, out["sim"]
+def test_invalidation_falls_back_to_bounded_maintenance(redis_cache, monkeypatch):
+    r, _ = redis_cache
+    for n in range(140):
+        C.qa_set("u", f"问题{n}", "正文", topics=["主题"])
+    monkeypatch.setattr(C, "_get_index", lambda: None)
+    C.invalidate_qa_for_topic("主题")
+    assert not r.data
+    assert max(r.batches) <= C._BATCH_SIZE
+    assert all(call[2] == C._SCAN_COUNT for call in r.calls if call[0] == "scan")
 
 
-def test_qa_get_misses_below_the_threshold(monkeypatch):
-    key = f"{C.QA_PREFIX}u1:abc"
-    redis = _FakeRedis({key: _payload()})
-    monkeypatch.setattr(C, "_get_redis", lambda: redis)
-    monkeypatch.setattr(C, "_qa_index", lambda dims: _FakeIndex([_hit(key, 0.5)]))
-
-    assert C.qa_get("u1", "不相关的问题", threshold=0.7) is None
-
-
-def test_qa_get_drops_a_pointer_whose_body_expired(monkeypatch):
-    """索引条目还在、正文 key 已过期：当 miss，顺手清掉指针。"""
-    key = f"{C.QA_PREFIX}u1:gone"
-    redis = _FakeRedis({})
-    idx = _FakeIndex([_hit(key, 0.05)])
-    monkeypatch.setattr(C, "_get_redis", lambda: redis)
-    monkeypatch.setattr(C, "_qa_index", lambda dims: idx)
-
-    assert C.qa_get("u1", "任意") is None
-    assert idx.dropped, "过期指针没清"
+def test_embedding_failure_replaces_old_vector_atomically(redis_cache, monkeypatch):
+    r, _ = redis_cache
+    C.qa_set("u", "问题", "旧正文")
+    def fail(_):
+        raise RuntimeError("embedding down")
+    monkeypatch.setattr(C, "_embed", fail)
+    C.qa_set("u", "问题", "新正文")
+    row = next(iter(r.data.values()))
+    assert row["has_vector"] == "0" and "emb" not in row
+    assert C.qa_get("u", "问题")["memory_text"] == "新正文"
+    assert C.qa_get("u", "类似问题") is None
 
 
-def test_qa_get_falls_back_to_scanning_when_the_index_is_unavailable(monkeypatch):
-    """没有 RediSearch / 建索引失败时退回老实现，功能不受影响。"""
-    key = f"{C.QA_PREFIX}u1:old"
-    redis = _FakeRedis({key: _payload(emb=[0.1] * 4)})
-    monkeypatch.setattr(C, "_get_redis", lambda: redis)
-    monkeypatch.setattr(C, "_qa_index", lambda dims: None)
-
-    out = C.qa_get("u1", "任意问题")
-
-    assert out is not None and out["memory_text"] == "- 一条记忆", out
+def test_changed_model_or_policy_cannot_hit_old_cache(redis_cache, monkeypatch):
+    C.qa_set("u", "问题", "正文")
+    monkeypatch.setattr(settings, "redis_cache_version", "next")
+    assert C.qa_get("u", "问题") is None
 
 
-def test_the_scan_fallback_only_sees_this_users_entries(monkeypatch):
-    redis = _FakeRedis({
-        f"{C.QA_PREFIX}u1:a": _payload(emb=[0.1] * 4),
-        f"{C.QA_PREFIX}u2:b": _payload(emb=[0.1] * 4, memory_text="- 别人的记忆"),
-    })
-    monkeypatch.setattr(C, "_get_redis", lambda: redis)
-    monkeypatch.setattr(C, "_qa_index", lambda dims: None)
+def test_clearing_cache_includes_old_vectors_and_preserves_sessions(redis_cache):
+    r, _ = redis_cache
+    C.qa_set("u", "问题", "正文")
+    r.data.update({"qa:old": "x", "qavec:old": {}, "semantic:old": "x",
+                   "mem:old": "x", "checkpoint:keep": "session"})
+    assert C.clear_caches() == 5
+    assert r.data == {"checkpoint:keep": "session"}
 
-    out = C.qa_get("u1", "任意问题")
 
-    assert out["memory_text"] == "- 一条记忆", "扫描兜底串了别人的库"
+def test_clearing_cache_preserves_coordination_keys_and_other_namespaces(redis_cache):
+    r, _ = redis_cache
+    C.qa_set("u", "问题", "记忆")
+    C.semantic_set("问题", "搜索", 60)
+    previous = C._prefix().replace(C._fingerprint(), "previous")
+    r.data[previous + "qa:user:query"] = {"body": "old version"}
+    preserved = {
+        settings.redis_cache_namespace + ":lease:asks": {"active": 1},
+        settings.redis_cache_namespace + ":lease:search:query": "owner",
+        settings.redis_cache_namespace + ":metadata:keep": "metadata",
+        "other:namespace:qa:user:query": "other app",
+        "checkpoint:keep": "session",
+    }
+    r.data.update(preserved)
+    assert C.clear_caches() == 3
+    assert r.data == preserved

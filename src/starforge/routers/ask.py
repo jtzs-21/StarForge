@@ -6,9 +6,12 @@ from contextlib import aclosing
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.sse import EventSourceResponse
+from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 
 from starforge.config import settings
 from starforge.core.security import require_token
+from starforge.core.coordination import ask_slot
+from starforge.core.errors import CheckpointUnavailable, is_storage_unavailable
 from starforge.middleware.logger import bind_context as bind_log_context
 from starforge.middleware.logger import reset_context as reset_log_context
 from starforge.schemas.ask import AskEvent, AskRequest, AskResponse, ThreadsExistRequest
@@ -35,13 +38,14 @@ def _no_store(response: Response) -> None:
 async def _get_multiagent(request: Request):
     """取进程级图单例：lifespan 里起好的 task，多个请求 await 同一个，不会各建一张。"""
     task = getattr(request.app.state, "graph_task", None)
-    if task is None:  # 没跑 lifespan（脚本、测试直连 ASGI）时现建
-        return await build_multiagent()
+    if task is None:
+        task = request.app.state.graph_task = asyncio.create_task(build_multiagent())
     try:
-        return await task
+        # 一个等待者断开不能取消所有请求共用的建图任务。
+        return await asyncio.shield(task)
     except Exception:
-        # 建图失败别变成永久故障：清掉，下个请求重试一次。
-        request.app.state.graph_task = None
+        if request.app.state.graph_task is task:
+            request.app.state.graph_task = None
         raise
 
 
@@ -62,7 +66,7 @@ async def ask(req: AskRequest, request: Request):
     # thread_id，不再靠每个调用点手写 —— 手写漏一次，那一段事件就成了无主孤儿。
     token = bind_log_context(request_id, req.thread_id)
     try:
-        async with _gate(request), asyncio.timeout(settings.answer_deadline_seconds):
+        async with asyncio.timeout(settings.answer_deadline_seconds), _gate(request), ask_slot(request.app):
             result = await graph.ainvoke(
                 {"request": req.request, "user_id": settings.user_id,
                  "request_id": request_id, "thread_id": req.thread_id},
@@ -79,6 +83,10 @@ async def ask(req: AskRequest, request: Request):
     except TimeoutError:
         logger.warning("[ask] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
         raise HTTPException(status_code=504, detail="回答超时，已中止本轮") from None
+    except Exception as exc:
+        if is_storage_unavailable(exc):
+            raise CheckpointUnavailable("会话存储暂不可用，请稍后重试") from exc
+        raise
     finally:
         reset_log_context(token)
         schedule_prune(req.thread_id)
@@ -106,7 +114,7 @@ async def ask_stream(req: AskRequest, request: Request) -> AsyncIterator[AskEven
         request_id = uuid.uuid4().hex
         token = bind_log_context(request_id, req.thread_id)
         try:
-            async with _gate(request), asyncio.timeout(settings.answer_deadline_seconds):
+            async with asyncio.timeout(settings.answer_deadline_seconds), _gate(request), ask_slot(request.app):
                 async with aclosing(
                     stream_answer(req.request, thread_id=req.thread_id, graph=graph)
                 ) as evs:
@@ -120,8 +128,13 @@ async def ask_stream(req: AskRequest, request: Request) -> AsyncIterator[AskEven
     except TimeoutError:
         logger.warning("[stream] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
         yield {"error": "回答超时，已中止本轮"}
+    except (CheckpointUnavailable, RedisConnectionError, RedisTimeoutError):
+        yield {"error": "会话存储暂不可用，请稍后重试"}
     except Exception as exc:
-        yield {"error": str(exc)}
+        if is_storage_unavailable(exc):
+            yield {"error": "会话存储暂不可用，请稍后重试"}
+        else:
+            yield {"error": str(exc)}
     finally:
         schedule_prune(req.thread_id)
 

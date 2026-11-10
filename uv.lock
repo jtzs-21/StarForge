@@ -8,6 +8,18 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "agentevals"
+version = "0.0.9"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "openevals" },
+]
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/31/ce/ebc8548e37d7352954980bb791594f262e084405c0bf29e749e44c8b341e/agentevals-0.0.9.tar.gz", hash = "sha256:35131a5e4b60d2a6ac3203d3d15983aa5f9162b8acb1b8700f9b2c777df1150d", size = 40136, upload-time = "2025-07-24T17:46:16.483Z" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/7f/57/d5c3f161dcb74a2d853d44e02850be4341c92a3865d0562c10eca4ffc901/agentevals-0.0.9-py3-none-any.whl", hash = "sha256:4da425c1183fe8d24600e4316a31baca74e2bdc4d5e03d202fc1b314ece4cb02", size = 27453, upload-time = "2025-07-24T17:46:15.27Z" },
+]
+
+[[package]]
 name = "aiohappyeyeballs"
 version = "2.7.1"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
@@ -1323,6 +1335,21 @@ wheels = [
 ]
 
 [[package]]
+name = "openevals"
+version = "0.2.2"
+source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
+dependencies = [
+    { name = "langchain" },
+    { name = "langchain-openai" },
+    { name = "langsmith" },
+    { name = "rich" },
+]
+sdist = { url = "https://pypi.tuna.tsinghua.edu.cn/packages/75/bf/31d3010958e5f2ff7388b099d2f6f5131216c2db7f5bc3c4427cec3af3dd/openevals-0.2.2.tar.gz", hash = "sha256:d999b6d044f41f9f6c517cd83565d9be90df8571074f64c513841b74717c872b", size = 145032, upload-time = "2026-10-22T00:19:14.169Z" }
+wheels = [
+    { url = "https://pypi.tuna.tsinghua.edu.cn/packages/5e/9b/437a4a8cf0bc3eff236b1675c9e5645648476b31d46ff773f1582e65ac7d/openevals-0.2.2-py3-none-any.whl", hash = "sha256:b37d702efc79071acecb298556b210b0b1fdab3ed5ca9d2aed41e96cf9304e0a", size = 108703, upload-time = "2026-10-22T00:19:12.503Z" },
+]
+
+[[package]]
 name = "opentelemetry-api"
 version = "1.45.2"
 source = { registry = "https://pypi.tuna.tsinghua.edu.cn/simple" }
@@ -2100,6 +2127,7 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rapidfuzz" },
     { name = "redis" },
+    { name = "redisvl" },
     { name = "rich" },
     { name = "skyfield" },
     { name = "skyfield-data" },
@@ -2111,7 +2139,15 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "agentevals" },
+    { name = "langsmith" },
+    { name = "openevals" },
     { name = "pytest" },
+]
+eval = [
+    { name = "agentevals" },
+    { name = "langsmith" },
+    { name = "openevals" },
 ]
 
 [package.metadata]
@@ -2136,6 +2172,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rapidfuzz", specifier = ">=3.14.6" },
     { name = "redis", specifier = ">=8.1.0" },
+    { name = "redisvl", specifier = ">=0.31.0,<0.32" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "skyfield", specifier = ">=1.55" },
     { name = "skyfield-data", specifier = ">=7.0.0" },
@@ -2146,7 +2183,17 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=9.1.1" }]
+dev = [
+    { name = "agentevals", specifier = ">=0.0.9" },
+    { name = "langsmith", specifier = ">=0.14.17,<0.15" },
+    { name = "openevals", specifier = ">=0.2.2" },
+    { name = "pytest", specifier = ">=9.1.1" },
+]
+eval = [
+    { name = "agentevals", specifier = ">=0.0.9" },
+    { name = "langsmith", specifier = ">=0.14.17,<0.15" },
+    { name = "openevals", specifier = ">=0.2.2" },
+]
 
 [[package]]
 name = "starlette"

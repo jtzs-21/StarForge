@@ -1,127 +1,171 @@
-"""StarForge 测评 CLI 入口。"""
+"""StarForge 本地测评 CLI：重复/并发、历史重评、基线与 CI 门禁。"""
 
 import argparse
 import json
 import logging
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
 from starforge.eval.dataset import CASES, select_cases
-from starforge.eval.report import render_detail, render_report
-from starforge.eval.runner import EvalRunner, seed_memories
+from starforge.eval.experiments import build_metadata
+from starforge.eval.report import EvalReport, compare_runs, gate_failures, render_detail, render_report
+from starforge.eval.runner import EvalRunner, case_from_record, seed_memories, validate_rescore_records
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("starforge.eval")
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="StarForge 测评（路由 + 工具轨迹）")
-    p.add_argument("--ids", help="逗号分隔的 case id 子集（调试）")
-    p.add_argument("--limit", type=int, default=0, help="只跑前 N 题")
-    p.add_argument("--mock", action="store_true", help="离线模式：不触网不调 LLM，秒级验证判定引擎")
-    p.add_argument("--detail", action="store_true", help="额外打印逐 check 明细")
-    p.add_argument("--seed", action="store_true", help="先预置种子记忆（seeded 题依赖，仅真实模式）")
-    p.add_argument("--clean-redis", action="store_true", help="跑前清空 qa/semantic/mem 缓存（仅真实模式）")
-    p.add_argument("--out", help="结果保存目录（默认 data/eval-runs/时间戳）")
-    return p.parse_args()
+def _positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("必须为正整数")
+    return number
 
 
-def flush_redis() -> None:
-    """删掉 qa:*/semantic:*/mem:* 前缀的键，避免跨运行缓存"备忘录化"。"""
-    from starforge.core.cache import _get_redis
-
-    r = _get_redis()
-    if r is None:
-        logger.info("Redis 不可用，跳过缓存清理")
-        return
-    prefixes = ("qa:", "semantic:", "mem:")
-    deleted = 0
-    for prefix in prefixes:
-        for key in r.scan_iter(f"{prefix}*"):
-            try:
-                r.delete(key)
-                deleted += 1
-            except Exception:
-                continue
-    logger.info("缓存清理完成：删除 %d 个键（%s）", deleted, "/".join(prefixes))
+def _rate(value):
+    number = float(value)
+    if not 0 <= number <= 1:
+        raise argparse.ArgumentTypeError("必须在 0–1 内")
+    return number
 
 
-def persist(run_dir: Path, meta: dict, cases: list[dict]) -> None:
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description="StarForge 本地 Agent 测评（LangSmith/OpenEvals/AgentEvals）")
+    p.add_argument("--ids", help="逗号分隔的 case id")
+    p.add_argument("--limit", type=_positive, help="只跑前 N 题")
+    p.add_argument("--mock", action="store_true", help="离线校验判定框架；不执行回答内容/质量评测")
+    p.add_argument("--detail", action="store_true")
+    p.add_argument("--seed", action="store_true", help="显式向记忆库写入种子（仅真实模式）")
+    p.add_argument("--clean-redis", action="store_true", help="显式清理 qa/semantic/mem 缓存（不含会话）")
+    p.add_argument("--out", type=Path, help="新的结果保存目录")
+    p.add_argument("--concurrency", type=_positive, default=1)
+    p.add_argument("--repeat", type=_positive, default=1)
+    p.add_argument("--no-judge", action="store_true", help="跳过所有 LLM 裁判")
+    p.add_argument("--min-quality", type=_rate, help="每条非拒绝题须完成三维评分且达到此分（0–1）")
+    p.add_argument("--min-quality-coverage", type=_rate, default=0.0, help="完整质量评分最低覆盖率")
+    p.add_argument("--min-pass-rate", type=_rate, default=1.0, help="最低通过率；未达标返回退出码 1")
+    p.add_argument("--compare", type=Path, help="同数据集/判据版本的基线结果目录")
+    p.add_argument("--rescore", type=Path, help="重评已有结果目录或 cases.json；不重新执行 agent")
+    args = p.parse_args(argv)
+    if args.min_quality is not None or args.min_quality_coverage:
+        if args.mock or args.no_judge:
+            p.error("质量门禁不能与 --mock/--no-judge 同用")
+    if args.rescore and (args.mock or args.seed or args.clean_redis or args.repeat != 1):
+        p.error("--rescore 保留原重复次数，不能与 --mock/--seed/--clean-redis/--repeat 同用")
+    if args.mock and (args.seed or args.clean_redis):
+        p.error("--mock 不允许 --seed/--clean-redis")
+    return args
+
+
+def flush_redis():
+    """保留明确前缀的缓存维护入口，不影响会话。"""
+    from starforge.core.cache import clear_caches
+    deleted = clear_caches()
+    logger.info("缓存清理完成：删除 %d 个键（含旧向量指针，不含会话）", deleted)
+
+
+def _write_json(path, data):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    temporary.replace(path)
+
+
+def persist(run_dir, meta, cases):
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "run_meta.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    (run_dir / "cases.json").write_text(
-        json.dumps(cases, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    passed = sum(1 for c in cases if c["status"] == "PASS")
-    invalid = sum(1 for c in cases if c["status"] == "INVALID")
-    failed = sum(1 for c in cases if c["status"] == "FAIL")
-    by_route = {}
-    for c in cases:
-        r = c["case"]["expected_route"] or "+".join(c["case"].get("expected_routes") or ["?"])
-        by_route.setdefault(r, {"total": 0, "pass": 0})
-        by_route[r]["total"] += 1
-        if c["status"] == "PASS":
-            by_route[r]["pass"] += 1
-    contaminated = [c["case"]["id"] for c in cases
-                    if c["case"].get("stage") == "neutral" and c.get("memory_high")]
-    if contaminated:
-        logger.warning("冷库题被长期记忆污染 %d 道（结果仍有效但行为已偏离冷库场景）：%s",
-                       len(contaminated), "、".join(contaminated))
-
-    summary = {
-        "contaminated_by_memory": contaminated,
-        "total": len(cases), "pass": passed, "fail": failed, "invalid": invalid,
-        "pass_rate": round(passed / len(cases), 3) if cases else 0.0,
-        "avg_score": round(sum(c["score"] for c in cases) / len(cases), 3) if cases else 0.0,
-        "by_route": by_route,
-    }
-    (run_dir / "summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    logger.info("结果已写：%s", run_dir)
+    _write_json(run_dir / "run_meta.json", meta)
+    _write_json(run_dir / "cases.json", cases)
+    _write_json(run_dir / "summary.json", EvalReport(cases).summary())
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
+    started = time.monotonic()
+    out = args.out or (Path(__file__).resolve().parents[3] / "data" / "eval-runs"
+                      / datetime.now().strftime("%Y-%m-%dT%H-%M-%S-%f"))
+    meta, created_output = None, False
+    try:
+        ids = [s.strip() for s in args.ids.split(",") if s.strip()] if args.ids else None
+        records, source_meta = None, None
+        if args.rescore:
+            source = args.rescore / "cases.json" if args.rescore.is_dir() else args.rescore
+            source_metadata = source.parent / "run_meta.json"
+            if source_metadata.exists():
+                source_meta = json.loads(source_metadata.read_text(encoding="utf-8"))
+            records = json.loads(source.read_text(encoding="utf-8"))
+            validate_rescore_records(records, source_meta)
+            available = {r["case"]["id"] for r in records}
+            if ids and not set(ids) <= available:
+                raise ValueError(f"重评记录未包含这些题：{sorted(set(ids) - available)}")
+            if ids:
+                records = [r for r in records if r["case"]["id"] in ids]
+            if args.limit:
+                selected = list(dict.fromkeys(r["case"]["id"] for r in records))[:args.limit]
+                records = [r for r in records if r["case"]["id"] in selected]
+            cases = list({r["case"]["id"]: case_from_record(r) for r in records}.values())
+        else:
+            cases = select_cases(CASES, ids)
+            if args.limit:
+                cases = cases[:args.limit]
+        if not cases:
+            raise ValueError("没有匹配的测评题")
+        mode = "rescore" if records is not None else ("mock" if args.mock else "real")
+        meta = build_metadata(cases, mode=mode, repeat=args.repeat, concurrency=args.concurrency,
+            judge=not args.no_judge and not args.mock, min_quality=args.min_quality,
+            min_pass_rate=args.min_pass_rate, min_quality_coverage=args.min_quality_coverage,
+            seeded=args.seed, clean_redis=args.clean_redis,
+            origin=str(args.rescore.resolve()) if args.rescore else None)
+        baseline, baseline_meta = None, None
+        if args.compare:
+            baseline_meta = json.loads((args.compare / "run_meta.json").read_text(encoding="utf-8"))
+            baseline = json.loads((args.compare / "cases.json").read_text(encoding="utf-8"))
+            compare_runs([], [], meta, baseline_meta)  # 在任何付费执行之前拒绝不可比配置。
+        out.mkdir(parents=True, exist_ok=False)
+        created_output = True
+        meta["status"] = "running"
+        _write_json(out / "run_meta.json", meta)
+        seen = set()
 
-    ids = [x.strip() for x in (args.ids or "").split(",") if x.strip()] if args.ids else None
-    cases = select_cases(CASES, ids)
-    if args.limit:
-        cases = cases[: args.limit]
+        def on_result(rows):
+            # 每条只追加一次完整证据，避免每完成一题就重写此前所有大 trace。
+            with (out / "cases.partial.jsonl").open("a", encoding="utf-8") as stream:
+                for row in rows:
+                    key = (row["case"]["id"], row.get("repeat", 1))
+                    if key not in seen:
+                        stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+                        seen.add(key)
 
-    out = Path(args.out) if args.out else Path(__file__).resolve().parents[3] / "data" / "eval-runs" / datetime.now().strftime("%Y-%m-%dT%H-%M-%S")
-    meta = {
-        "started_at": datetime.now().isoformat(),
-        "mode": "real" if not args.mock else "mock", "num_cases": len(cases),
-        "ids": ids, "limit": args.limit, "seeded": args.seed, "clean_redis": args.clean_redis,
-    }
-    runner = EvalRunner(
-        mock=args.mock,
-        on_result=None if args.mock else (lambda rs: persist(out, meta, rs)),
-    )
-
-    if args.mock:
-        logger.info("[MOCK] 离线模式：%d 题，不触网", len(cases))
-        results = runner.run(cases)
-        render_report(results)
+        runner = EvalRunner(mock=args.mock, on_result=on_result, concurrency=args.concurrency,
+                            repeat=args.repeat, judge=not args.no_judge, min_quality=args.min_quality,
+                            metadata=meta)
+        if args.clean_redis:
+            flush_redis()
+        if args.seed:
+            seed_memories()
+        logger.info("开始 %s 测评：%d 题，结果目录 %s", mode, len(cases), out)
+        results = runner.regrade(records, source_meta=source_meta) if records is not None else runner.run(cases)
+        reasons = gate_failures(results, min_pass_rate=args.min_pass_rate,
+                                 min_quality_coverage=args.min_quality_coverage)
+        comparison = compare_runs(results, baseline, meta, baseline_meta) if baseline is not None else None
+        meta.update(status="failed_gate" if reasons else "completed", gate_failures=reasons,
+                    finished_at=datetime.now().astimezone().isoformat(),
+                    elapsed_s=round(time.monotonic() - started, 4))
+        persist(out, meta, results)
+        _write_json(out / "experiment.json", runner.experiment)
+        if comparison is not None:
+            _write_json(out / "comparison.json", comparison)
+        render_report(results, out / "report.md", gate_reasons=reasons, comparison=comparison)
         if args.detail:
             render_detail(results)
-        return 0
-
-    if args.clean_redis:
-        flush_redis()
-    if args.seed:
-        seed_memories()
-
-    logger.info("开始真实测评：%d 题（结果目录 %s，每题增量落盘）", len(cases), out)
-    results = runner.run(cases)
-
-    persist(out, meta, results)
-    render_report(results, out / "report.md")
-    if args.detail:
-        render_detail(results)
-    return 0
+        logger.info("结果已写：%s", out)
+        return 1 if reasons else 0
+    except Exception as exc:
+        logger.error("测评失败（%s）：%s", type(exc).__name__, exc)
+        if created_output:
+            meta.update(status="error", error_type=type(exc).__name__)
+            _write_json(out / "run_meta.json", meta)
+        return 2
 
 
 if __name__ == "__main__":

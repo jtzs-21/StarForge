@@ -1,7 +1,7 @@
 # StarForge Agent 测评系统（路由 + 工具轨迹 + 内容安全 + 回答质量）
 
-> 本地自建，真实调用（跑 LLM + 搜索），产出控制台表格 + JSON 存档。
-> 不绑定 LangSmith/Ragas 等云框架。
+> 当前运行方式与评分语义见 [原生评测入口](agent-eval-native.md)：LangSmith 本地执行、AgentEvals 参数匹配、OpenEvals 证据评分，不依赖云平台。
+> 本文保留业务断言与演进说明；下文旧 CLI/裁判实现细节以原生评测入口为准。
 
 ## 0. 四层测评概览
 

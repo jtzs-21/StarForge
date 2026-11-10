@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated
 
 from starforge.config import settings
+from starforge.core.execution_policy import is_evaluating
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +29,6 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.runnables import RunnableConfig
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.errors import NodeError
@@ -57,6 +57,8 @@ from starforge.orchestration.agents import (
     science_teacher_prompt,
 )
 from starforge.core.cache import qa_get, qa_set, semantic_get_stats
+from starforge.core.errors import CheckpointUnavailable
+from starforge.core.redis_runtime import connection_args
 from starforge.middleware.logger import (
     bound_context,
     display_thread,
@@ -754,6 +756,8 @@ async def memory_postprocess_node(state: AgentState) -> dict:
 
 def memory_creator_node(state: AgentState) -> dict:
     """记忆创建：后台线程执行（fire-and-forget，不阻塞回答返回）。"""
+    if is_evaluating() or not _MEMORY_PERSIST:
+        return {}
     threading.Thread(target=_memory_creator_worker, args=(state.model_dump(),)).start()
     return {}
 
@@ -811,7 +815,7 @@ def _used_web_tools(used_tools) -> bool:
 
 
 def _memory_creator_worker(state: dict) -> None:
-    if not _MEMORY_PERSIST:
+    if is_evaluating() or not _MEMORY_PERSIST:
         return
     # 产品规则：**命中记忆 且 没有联网**才不沉淀。只要联网查过就存 ——
     # 判据看运行时事实（专家实际调过哪些工具），不看"记忆够不够覆盖"。
@@ -846,13 +850,15 @@ def _memory_creator_worker(state: dict) -> None:
 
 def memory_updater_node(state: AgentState) -> dict:
     """记忆更新：后台线程执行（fire-and-forget，不阻塞回答返回）。"""
+    if is_evaluating() or not _MEMORY_PERSIST:
+        return {}
     threading.Thread(target=_memory_updater_worker, args=(state.model_dump(),)).start()
     return {}
 
 
 def _memory_updater_worker(state: dict) -> None:
     """更新记忆：**不删旧的**，用同一个 topic 再沉淀一次，交给 mem0 去重。"""
-    if not _MEMORY_PERSIST:
+    if is_evaluating() or not _MEMORY_PERSIST:
         return
     if state.get("memory_high") and not _used_web_tools(state.get("used_tools")):
         return                      # 命中记忆且没联网 → 不沉淀（产品规则）
@@ -881,7 +887,7 @@ def _memory_updater_worker(state: dict) -> None:
 
 def profile_updater_node(state: AgentState) -> dict:
     """用户画像（L3）：每轮末尾落库。"""
-    if not _MEMORY_PERSIST:
+    if is_evaluating() or not _MEMORY_PERSIST:
         return {}
     for p in state.profiles:
         if isinstance(p, dict) and p.get("key") and p.get("value"):
@@ -1028,7 +1034,7 @@ def load_memory_node(state: AgentState) -> dict:
     """
     t0 = time.monotonic()
     request = state.request
-    cached = qa_get(state.user_id, request)
+    cached = None if is_evaluating() else qa_get(state.user_id, request)
     if cached:
         memory_text = _drop_stale_tags(cached.get("memory_text", ""),
                                        cached.get("query"), request)
@@ -1086,7 +1092,7 @@ def load_memory_node(state: AgentState) -> dict:
             "以下是此前搜索到的资料（含来源），可作参考：\n"
             + wrap_untrusted(search_hit, "search_cache")
         )
-    if not cached and memory_hits:
+    if not is_evaluating() and not cached and memory_hits:
         topics = list({hit["entity"].get("topic", "") for _q, hit in rows
                        if hit["entity"].get("topic")})
         qa_set(state.user_id, request, memory_text, old_memory, old_topic, topics)
@@ -1622,34 +1628,68 @@ def route_after_compose(state: AgentState) -> str:
 
 
 _async_checkpointer = None
+_checkpointer_lock = asyncio.Lock()
+_checkpoint_retry_at = 0.0
+
+
+async def _close_saver(cp) -> None:
+    # AsyncRedisSaver 0.6 通过异步上下文退出关闭自有连接，并解除 RedisVL 的持有。
+    if cp is None:
+        return
+    if hasattr(cp, "__aexit__"):
+        await cp.__aexit__(None, None, None)
+        return
+    for name in ("aclose", "close"):
+        fn = getattr(cp, name, None)
+        if fn is not None:
+            result = fn()
+            if asyncio.iscoroutine(result):
+                await result
+            return
 
 
 async def _get_async_checkpointer():
-    """进程级单例：异步 AsyncRedisSaver（带 TTL）。失败回退 InMemorySaver。"""
-    global _async_checkpointer
-    if _async_checkpointer is None:
+    """只发布初始化成功的持久 saver；失败冷却后重试，不分叉会话历史。"""
+    global _async_checkpointer, _checkpoint_retry_at
+    if _async_checkpointer is not None:
+        return _async_checkpointer
+    async with _checkpointer_lock:
+        if _async_checkpointer is not None:
+            return _async_checkpointer
+        if time.monotonic() < _checkpoint_retry_at:
+            raise CheckpointUnavailable("会话存储暂不可用，请稍后重试")
+        cp = None
         try:
-            _async_checkpointer = AsyncRedisSaver(
-                redis_url=settings.redis_url,
+            cp = AsyncRedisSaver(
+                redis_url=settings.checkpoint_redis_url,
+                connection_args=connection_args(checkpoint=True),
                 ttl={
                     "default_ttl": settings.checkpoint_ttl_minutes,
                     "refresh_on_read": True,
                 },
             )
-            await _async_checkpointer.setup()
+            await cp.setup()
+            _async_checkpointer = cp
+            _checkpoint_retry_at = 0.0
             logger.info(
-                "会话 checkpoint 已持久化(异步, Redis): %s（TTL %d 天）",
-                settings.redis_url,
+                "会话 checkpoint 已持久化（TTL %d 天）",
                 settings.checkpoint_ttl_minutes // (24 * 60),
             )
-        except Exception as exc:
-            logger.warning("Redis checkpoint 不可用，回退内存 InMemorySaver: %s", exc)
-            _async_checkpointer = InMemorySaver()
+        except BaseException as exc:
+            try:
+                await _close_saver(cp)
+            except Exception:
+                logger.warning("初始化失败后的 checkpoint 连接清理失败", exc_info=True)
+            if not isinstance(exc, Exception):
+                raise
+            _checkpoint_retry_at = time.monotonic() + settings.redis_retry_cooldown
+            logger.warning("Redis checkpoint 暂不可用，冷却后重试（%s）", type(exc).__name__)
+            raise CheckpointUnavailable("会话存储暂不可用，请稍后重试") from exc
     return _async_checkpointer
 
 
 async def delete_thread(thread_id: str) -> bool:
-    """删除某会话的 Redis checkpoint（前端删除会话时调用）。回退内存 saver 时无法持久删除。"""
+    """删除某会话的持久 checkpoint；失败明确返回 False。"""
     try:
         cp = await _get_async_checkpointer()
         if hasattr(cp, "adelete_thread"):
@@ -1663,20 +1703,16 @@ async def delete_thread(thread_id: str) -> bool:
 
 async def close_checkpointer() -> None:
     """进程退出时释放 checkpoint 的 Redis 连接池。"""
-    global _async_checkpointer
+    global _async_checkpointer, _checkpoint_retry_at
+    if _prune_tasks:
+        done, pending = await asyncio.wait(_prune_tasks, timeout=settings.redis_checkpoint_timeout)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*done, *pending, return_exceptions=True)
     cp = _async_checkpointer
     _async_checkpointer = None
-    for name in ("aclose", "close"):
-        fn = getattr(cp, name, None)
-        if fn is None:
-            continue
-        try:
-            result = fn()
-            if asyncio.iscoroutine(result):
-                await result
-            return
-        except Exception as exc:
-            logger.warning("关闭 checkpoint 连接失败（%s）: %s", name, exc)
+    _checkpoint_retry_at = 0.0
+    await _close_saver(cp)
 
 
 _prune_tasks: set = set()
@@ -1713,11 +1749,11 @@ async def thread_exists(thread_id: str) -> bool:
     try:
         cp = await _get_async_checkpointer()
         if not hasattr(cp, "aget_tuple"):
-            return True
+            raise CheckpointUnavailable("会话存储不支持状态查询")
         return (await cp.aget_tuple({"configurable": {"thread_id": thread_id}})) is not None
     except Exception as exc:
         logger.warning("查询会话是否存活失败(%s): %s", thread_id, exc)
-        return True
+        raise CheckpointUnavailable("会话存储暂不可用，无法确认会话状态") from exc
 
 
 _TEAM_NODE_TIMEOUT = TimeoutPolicy(
@@ -1792,7 +1828,7 @@ def _build_graph() -> StateGraph:
 
 
 async def build_multiagent(checkpointer=None):
-    """构建异步图。默认持久化 AsyncRedisSaver（会话跨重启保留），供 ainvoke/astream。"""
+    """构建异步图；默认使用持久 saver，测试可显式传入内存 saver。"""
     if checkpointer is None:
         checkpointer = await _get_async_checkpointer()
     return _build_graph().compile(checkpointer=checkpointer)
@@ -1855,11 +1891,12 @@ def _is_process_text(text: str) -> bool:
 
 
 _TOOL_STATUS = {
-    "search_web": "🔍 正在联网搜索…",
-    "fetch_web_page": "📄 正在读取网页/PDF 原文…",
-    "observe_sky": "🔭 正在计算天象…",
-    "nasa_apod": "🖼️ 正在获取今日天文图…",
-    "nasa_neo": "☄️ 正在查询近地小行星…",
+    "search_web": "正在联网搜索…",
+    "fetch_web_page": "正在读取网页/PDF 原文…",
+    "observe_sky": "正在计算天象…",
+    "nasa_apod": "正在获取今日天文图…",
+    "nasa_neo": "正在查询近地小行星…",
+    "get_date_info": "正在查询今日历法…",
 }
 
 _TOOL_LABEL = {
@@ -1971,17 +2008,23 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 kind = (payload or {}).get("progress")
                 name = (payload or {}).get("name") or ""
                 if kind == "tool_start":
-                    if name in _TOOL_STATUS:
-                        yield {"status": _TOOL_STATUS[name]}
+                    if name not in _WORKER_TOOL_NAMES:
+                        status = _TOOL_STATUS.get(name, "正在执行查询…")
+                        yield {"status": status, "tool_start": {
+                            "id": (payload or {}).get("id") or "",
+                            "name": name, "label": _TOOL_LABEL.get(name, name),
+                            "status": status,
+                        }}
                 elif kind == "tool_result":
                     content = (payload or {}).get("content") or ""
-                    ok = not is_failure(content)
+                    ok = (payload or {}).get("ok") is not False and not is_failure(content)
                     _k = str(path[0]) if path else ""
                     _t_start = _t_tool.get(_k)
                     if _t_start is not None:
                         _ms = int((time.monotonic() - _t_start) * 1000)
                         _t_tool_span[_k] = max(_t_tool_span.get(_k, 0), _ms)
                     yield {"tool_result": {
+                        "id": (payload or {}).get("id") or "",
                         "name": name,
                         "label": _TOOL_LABEL.get(name, name),
                         "ok": ok,

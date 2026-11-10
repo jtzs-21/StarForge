@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChatInput from './ChatInput.vue'
 import MessageBubble from './MessageBubble.vue'
+import ResponseProgress from './ResponseProgress.vue'
 import { canAnimate } from '../shell'
 import {
   curSession, editAndResend, questionFor, regenerate, sessionTitle, state,
@@ -18,34 +19,8 @@ const messages = computed<Message[]>(() => curSession().messages)
 const streamingHere = computed(() => state.streaming && state.streamingThreadId === curSession().id)
 const shortId = computed(() => curSession().id.slice(0, 8))
 
-/**
- * 真正渲染的消息列表，**带上每条在真数组里的下标**。
- *
- * 下标是必需的：消息操作（重新生成 / 编辑重发）要 `splice` 的是 `curSession().messages`，
- * 而 `v-for` 拿到的一直是渲染列表的下标。两者在"思考态"下会错位一格
- * （下面那段过滤），于是"重新生成第二条"实际动的是第三条。这里一次算清，
- * 下游不再有第二次推算的机会。
- *
- * 为什么 `i` 直接取自 `list` 而不是过滤后的数组：过滤只可能删掉**末尾**那一条，
- * 所以前面的下标是恒等的。写 `list.slice(0, n).map(...)` 是想把这条前提写在代码里 ——
- * 哪天有人改成过滤中间的元素，这里就必须跟着改。
- *
- * 过滤本身修的是"思考时出现两个框"：发问时 store 会先塞一条**空的**助手占位消息
- * （好让后面的 token 有地方累加），而思考气泡此时也在显示 —— 于是并排出现
- * 一个空气泡和一个"正在分析…"。占位消息在正文到达前没有任何可显示的内容，
- * 它只该是一个**占位**，不该是一行气泡。
- */
-interface Row { m: Message; i: number }
-
-const rows = computed<Row[]>(() => {
-  const list = messages.value
-  let n = list.length
-  if (streamingHere.value && !state.hasContent) {
-    const last = list[n - 1]
-    if (last && last.role === 'assistant' && !last.content) n -= 1
-  }
-  return list.slice(0, n).map((m, i) => ({ m, i }))
-})
+// 保留真实下标；进度与正文属于同一条助手消息。
+const rows = computed(() => messages.value.map((m, i) => ({ m, i })))
 
 const showWelcome = computed(() => messages.value.length === 0)
 
@@ -88,22 +63,10 @@ watch(messages, async () => {
   if (pinned.value) scrollToBottom()
 }, { deep: true })
 
-/**
- * 思考内容一变就滚 —— 上面那个 watch **盯不到它**：`state.thinking` 不在
- * `messages` 里（它和 toolLines 一样是 store 上的临时进度，不进 Message）。
- * 不补这条的话，思考流长到超过一屏，新内容就长在可视区外了 ——
- * 这不会红任何测试，只有真机能发现。
- *
- * 两段滚动：思考块自己滚到底（尾部跟随，最新一行始终可见，旧的可往上回看）；
- * 外层仍按 `pinned` 规则跟随，与正文的滚动行为一致。
- */
-const thinkBox = ref<HTMLElement | null>(null)
-watch(() => state.thinking, async () => {
+async function onProgressResize(): Promise<void> {
   await nextTick()
-  const t = thinkBox.value
-  if (t) t.scrollTop = t.scrollHeight
   if (pinned.value) scrollToBottom()
-})
+}
 
 /**
  * 用户自己发了新消息 → **强制**回到底部，不管他之前翻到哪儿。
@@ -250,50 +213,25 @@ function fill(q: string): void {
       </div>
 
       <template v-else>
-        <!-- `m.role === 'assistant'` 不能省：只判"是不是最后一条"的话，**用户自己
-             刚发的那条**在流式期间会被标成 streaming —— 于是它的气泡也带上那道
-             "正在生成"的呼吸蓝光（实测：elementFromPoint 在流式时命中的是用户气泡，
-             className 里带着 is-streaming）。历史消息不该跟着闪，用户消息更不该。 -->
-        <MessageBubble
-          v-for="row in rows"
-          :key="row.i"
-          :message="row.m"
-          :index="row.i"
-          :print-target="state.printIdx === row.i"
-          :streaming="streamingHere && row.m.role === 'assistant' && row.i === rows[rows.length - 1].i"
-          @copy="onCopy"
-          @regen="regenerate"
-          @resend="editAndResend"
-          @export-md="onExportMd"
-          @print="printAnswer"
-        />
-
-        <!-- 正文到达前先显示思考态：避免用户对着空气泡等十几秒 -->
-        <div v-if="streamingHere && !state.hasContent" class="chat-thinking">
-          <div class="chat-thinking-avatar" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="12" cy="12" r="9" />
-              <path d="M3.6 9h16.8M3.6 15h16.8M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z" />
-            </svg>
-          </div>
-          <div class="chat-thinking-bubble">
-            <div class="chat-thinking-head">
-              <span class="chat-thinking-dots"><span /><span /><span /></span>
-              <span class="chat-thinking-text">{{ state.status || '正在思考…' }}</span>
-            </div>
-            <!-- 专家思考的实时增量（只在流式期显示：正文一到，这个气泡整个消失）。
-                 类名用 chat-reasoning 而非 chat-thinking* —— 后者是这整块加载占位的
-                 命名空间。ref 给 watch 用：思考块自己滚到底，尾部跟随（见 script）。 -->
-            <div v-if="state.thinking" ref="thinkBox" class="chat-reasoning">{{ state.thinking }}</div>
-            <!-- 工具结果逐条列出：只显示最后一条会丢掉「三次抓取挂了两次」这个信息，
-                 而搜索失败可见正是它存在的理由 -->
-            <ul v-if="state.toolLines.length" class="chat-tool-lines">
-              <li v-for="(t, i) in state.toolLines" :key="i" :class="{ failed: !t.ok }">
-                {{ t.ok ? '✓' : '✗' }} {{ t.label }} · {{ t.summary }}
-              </li>
-            </ul>
-          </div>
-        </div>
+        <template v-for="row in rows" :key="row.i">
+          <ResponseProgress
+            v-if="row.m.role === 'assistant' && row.m.progress"
+            :progress="row.m.progress"
+            @resize="onProgressResize"
+          />
+          <MessageBubble
+            v-if="row.m.role === 'user' || row.m.content || row.m.notice || row.m.error || row.m.stopped"
+            :message="row.m"
+            :index="row.i"
+            :print-target="state.printIdx === row.i"
+            :streaming="streamingHere && row.m.role === 'assistant' && row.i === messages.length - 1"
+            @copy="onCopy"
+            @regen="regenerate"
+            @resend="editAndResend"
+            @export-md="onExportMd"
+            @print="printAnswer"
+          />
+        </template>
       </template>
 
       <!-- 「回到最新」：脱离跟随之后才出现。脱离的唯一原因是用户自己往上翻，
@@ -574,89 +512,4 @@ function fill(q: string): void {
 }
 .mq-chip:hover { background: var(--color-surface-hover); color: var(--color-accent); }
 
-/* ── 思考态 ── */
-.chat-thinking {
-  display: flex; align-items: flex-end; gap: 10px;
-  margin: 10px 0; padding: 0 32px;
-  animation: cinemaIn 0.52s var(--ease-cinema);
-}
-.chat-thinking-avatar {
-  width: 34px; height: 34px; border-radius: 50%; flex-shrink: 0;
-  background: linear-gradient(135deg, var(--color-nebula-2), var(--color-accent));
-  color: var(--color-accent-contrast);
-  display: flex; align-items: center; justify-content: center;
-  box-shadow: 0 0 18px var(--color-accent-glow);
-  /* 呼吸的光晕：让"它在干活"这件事在余光里也看得见 */
-  animation: avatarGlow 2.4s ease-in-out infinite;
-}
-@keyframes avatarGlow {
-  0%, 100% { box-shadow: 0 0 14px rgba(212, 120, 92, 0.20); }
-  50%      { box-shadow: 0 0 24px rgba(212, 120, 92, 0.42); }
-}
-.chat-thinking-bubble {
-  display: flex; flex-direction: column; gap: 8px;
-  background: var(--color-assistant-bubble);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg); border-bottom-left-radius: 4px;
-  padding: 12px 18px; box-shadow: var(--shadow-sm);
-  position: relative; overflow: hidden;
-}
-/* 一道横向扫过的高光，表示"正在检索/生成" —— 比转圈更贴合"扫描"的语义 */
-.chat-thinking-bubble::after {
-  content: ''; position: absolute; inset: 0 auto 0 0;
-  width: 40%;
-  background: linear-gradient(90deg, transparent, var(--color-accent-subtle), transparent);
-  animation: scan 2.6s ease-in-out infinite;
-  pointer-events: none;
-}
-@keyframes scan {
-  0%   { transform: translateX(-120%); }
-  60%  { transform: translateX(280%); }
-  100% { transform: translateX(280%); }
-}
-
-.chat-thinking-head { display: flex; align-items: center; gap: 12px; position: relative; z-index: 1; }
-/* ── 思考内容（流式期临时显示）──
-   限高 + 内部滚动：DeepSeek 思考动辄数千字，不限高会把气泡撑出屏幕好几屏。
-   尾部跟随不在这里做（在 watch 里滚 thinkBox），CSS 只负责给出高度上限。
-   pre-wrap 保留思考里的换行 —— 它是成段的文字，压成一行就没法读了。 */
-.chat-reasoning {
-  max-height: 168px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-  font-size: 12.5px; line-height: 1.7;
-  color: var(--color-text-muted);
-  white-space: pre-wrap; word-break: break-word;
-  position: relative; z-index: 1;   /* 让开气泡那道扫光（::after），同 head/tool-lines */
-}
-.chat-tool-lines {
-  list-style: none; margin: 0; padding: 0;
-  display: flex; flex-direction: column; gap: 4px;
-  font-size: 12px; color: var(--color-text-dim);
-  position: relative; z-index: 1;
-}
-/* 逐条滑入 + 聚焦：工具结果一条条到齐，是流式过程里最能说明"它真的在干活"
-   的地方，值得给一个看得见的入场 */
-.chat-tool-lines li { animation: toolLineIn 0.4s var(--ease-cinema) backwards; }
-@keyframes toolLineIn {
-  from { opacity: 0; transform: translateX(-8px); filter: blur(4px); }
-  to   { opacity: 1; transform: translateX(0); filter: blur(0); }
-}
-.chat-tool-lines .failed { color: var(--color-danger); }
-.chat-thinking-dots { display: flex; gap: 4px; }
-.chat-thinking-dots span {
-  width: 6px; height: 6px; border-radius: 50%;
-  background: var(--color-accent);
-  box-shadow: 0 0 8px var(--color-accent-glow);
-  animation: dotPulse 1.4s ease-in-out infinite;
-}
-.chat-thinking-dots span:nth-child(2) { animation-delay: 0.2s; }
-.chat-thinking-dots span:nth-child(3) { animation-delay: 0.4s; }
-@keyframes dotPulse {
-  0%, 80%, 100% { opacity: 0.25; transform: scale(0.75); }
-  40% { opacity: 1; transform: scale(1); }
-}
-.chat-thinking-text { font-size: 13px; color: var(--color-text-dim); }
 </style>

@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from starforge.config import settings
 from starforge.core.exception_handlers import register_exception_handlers
-from starforge.routers import ask, memory
+from starforge.routers import ask, cache, memory
 
 WEB_DIST = Path(__file__).parent.parent.parent / "web" / "dist"
 
@@ -105,6 +105,8 @@ async def lifespan(app: FastAPI):
             graph_task = getattr(app.state, "graph_task", None)
             if graph_task is not None and not graph_task.done():
                 graph_task.cancel()
+            if graph_task is not None:
+                await asyncio.gather(graph_task, return_exceptions=True)
         except Exception:
             logger.warning("图构建任务取消失败", exc_info=True)
         try:
@@ -141,6 +143,13 @@ async def lifespan(app: FastAPI):
             await close_checkpointer()
         except Exception:
             logger.warning("checkpoint 连接关闭失败", exc_info=True)
+        try:
+            from starforge.core.coordination import close_coordination
+            from starforge.core.redis_runtime import close_cache
+            await close_coordination(app)
+            await asyncio.to_thread(close_cache)
+        except Exception:
+            logger.warning("缓存连接关闭失败", exc_info=True)
         # 追踪队列里的数据要在进程结束前刷出去，否则最后几轮会丢。
         try:
             from starforge.middleware.logger import flush_tracing
@@ -163,6 +172,7 @@ app.add_middleware(
 register_exception_handlers(app)
 app.include_router(ask.router)
 app.include_router(memory.router)
+app.include_router(cache.router)
 
 class _CachedStatic(StaticFiles):
     """给静态资源加上显式的 Cache-Control。"""

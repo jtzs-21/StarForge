@@ -18,13 +18,12 @@ from langchain.agents.middleware import AgentMiddleware, AgentState, after_model
 logger = logging.getLogger("starforge")
 logger.propagate = False
 
-_trajectory_recorder: list | None = None
+_trajectory_recorder: ContextVar[list | None] = ContextVar("trajectory_recorder", default=None)
 
 
 def set_trajectory_recorder(recorder: list | None) -> None:
     """打开/关闭轨迹录制。recorder 传 list 则开始录制，传 None 停止。"""
-    global _trajectory_recorder
-    _trajectory_recorder = recorder
+    _trajectory_recorder.set(recorder)
 
 
 def safe_thread(thread_id: str) -> str:
@@ -377,7 +376,8 @@ class _ToolMonitor(AgentMiddleware):
     _CONTENT_LIMIT = 2000
 
     def _start(self, request) -> None:
-        emit_progress({"progress": "tool_start", "name": request.tool_call["name"]})
+        emit_progress({"progress": "tool_start", "name": request.tool_call["name"],
+                       "id": request.tool_call.get("id", "")})
 
     def _record(self, request, result, elapsed: float, state=None) -> None:
         tool_name = request.tool_call["name"]
@@ -391,13 +391,18 @@ class _ToolMonitor(AgentMiddleware):
                   tool=tool_name, ms=round(elapsed * 1000, 1), ok=True,
                   request_id=rid, thread_id=event_thread(tid),
                   chars=len(str(content)))
-        if _trajectory_recorder is not None:
-            _trajectory_recorder.append(
+        recorder = _trajectory_recorder.get()
+        if recorder is not None:
+            recorder.append(
                 (tool_name, args, round(elapsed, 3)))
         emit_progress({"progress": "tool_result", "name": tool_name,
+                       "id": request.tool_call.get("id", ""),
                        "content": str(content)[:self._CONTENT_LIMIT]})
 
     def _failed(self, request, exc: Exception, elapsed: float = 0.0, state=None) -> None:
+        # 异常也要结束对应的进度项；不把异常文本推给浏览器。
+        emit_progress({"progress": "tool_result", "name": request.tool_call["name"],
+                       "id": request.tool_call.get("id", ""), "ok": False})
         args = dict(request.tool_call.get("args", {}))
         rid, tid = _ids_from(state) if state is not None else ("", "")
         log_event("tool", f"[tool] {request.tool_call['name']} | "

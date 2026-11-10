@@ -60,6 +60,15 @@ def test_same_query_in_one_batch_searches_once(counted):
     assert all(strip(o) == strip(outs[0]) for o in outs), "并发返回的内容不一致"
     assert "https://a.example" in outs[0]
 
+
+def test_cached_search_skips_distributed_lease(counted, monkeypatch):
+    W.search_web.func("已经搜过的问题")
+    def unexpected(*args):
+        pytest.fail("cached search attempted a distributed lease")
+    monkeypatch.setattr(W, "search_singleflight", unexpected)
+    assert "https://a.example" in W.search_web.func("已经搜过的问题")
+    assert len(counted) == 1
+
 def test_different_queries_still_run_in_parallel(counted):
     """不同 query 不受锁影响（锁按 query 分，不是全局串行）——否则会把并行的好处抹掉。"""
     queries = [f"木星大红斑 {i}" for i in range(4)]

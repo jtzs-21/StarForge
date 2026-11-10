@@ -107,6 +107,7 @@ function makeStore(overrides = {}) {
   return load('store.ts', {
     vue: { reactive: x => x, computed: fn => ({ get value() { return fn() } }) },
     './types': load('types.ts'),
+    './utils/progress': load('utils/progress.ts'),
     './api': { deleteThread: async () => {}, threadsExist: async () => ({}), ...overrides },
   })
 }
@@ -155,6 +156,7 @@ test('regeneration sends the history prefix and uses canonical done text', async
   const store = load('store.ts', {
     vue: { reactive: x => x, computed: fn => ({ get value() { return fn() } }) },
     './types': types,
+    './utils/progress': load('utils/progress.ts'),
     './api': {
       async *askStream(text, id, signal, history) {
         calls.push({ text, id, history })
@@ -173,4 +175,120 @@ test('regeneration sends the history prefix and uses canonical done text', async
   await store.editAndResend(0, '改写问题')
   assert.deepEqual(calls[1].history, [])
   assert.equal(store.state.streaming, false)
+})
+
+const progress = load('utils/progress.ts')
+const startTool = (id, name = 'search_web') => ({ tool_start: {
+  id, name, label: name === 'search_web' ? '联网搜索' : '读取网页', status: '正在联网搜索…',
+} })
+const endTool = (id, ok = true, name = 'search_web') => ({ tool_result: {
+  id, name, label: name === 'search_web' ? '联网搜索' : '读取网页', ok, summary: ok ? '完成' : '失败',
+} })
+
+test('parallel calls of the same tool complete by ID and preserve the pending task', () => {
+  const p = progress.createProgress(1000)
+  progress.updateProgress(p, startTool('a'), 2000)
+  progress.updateProgress(p, startTool('b'), 3000)
+  assert.equal(progress.progressTitle(p), '正在处理 2 项任务')
+  progress.updateProgress(p, endTool('b'), 4000)
+  assert.equal(p.tools[0].status, 'running')
+  assert.equal(p.tools[1].status, 'success')
+  assert.equal(progress.progressTitle(p), '正在联网搜索…')
+  progress.updateProgress(p, endTool('a', false), 5000)
+  assert.match(progress.progressTitle(p), /整理资料/)
+  assert.match(progress.progressSummary(p), /已完成 1 次搜索.*1 项未成功/)
+})
+
+test('waiting feedback follows actual event silence and never advances a stage on its own', () => {
+  const p = progress.createProgress(1000)
+  progress.updateProgress(p, startTool('a'), 2000)
+  assert.equal(progress.waitingHint(p, 16999), '')
+  assert.match(progress.waitingHint(p, 17000), /等待工具/)
+  assert.equal(p.stages.length, 2)
+  progress.updateProgress(p, { thinking: '收到新内容' }, 18000)
+  assert.equal(progress.waitingHint(p, 20000), '')
+  progress.updateProgress(p, { delta: '正文' }, 21000)
+  assert.equal(progress.waitingHint(p, 60000), '')
+})
+
+test('resets keep execution history, clear obsolete reasoning, and allow the next answer', () => {
+  const p = progress.createProgress(1000)
+  progress.updateProgress(p, endTool('a'), 2000)
+  progress.updateProgress(p, { thinking: '原思考', delta: '旧正文' }, 3000)
+  progress.updateProgress(p, { reset: '正在整合多个部分…' }, 4000)
+  assert.equal(p.firstContentAt, undefined)
+  assert.equal(p.thinking, '')
+  assert.equal(p.tools.length, 1)
+  assert.match(progress.progressTitle(p), /整合/)
+  progress.updateProgress(p, { delta: '新正文' }, 5000)
+  assert.equal(p.firstContentAt, 5000)
+  progress.finishProgress(p, 'complete', 6000)
+  assert.equal(progress.progressTitle(p), '回答已完成')
+})
+
+test('legacy result-only events work, reasoning is bounded, and interrupted calls never report success', () => {
+  const p = progress.createProgress(1000)
+  progress.updateProgress(p, { tool_result: { name: 'fetch_web_page', label: '读取网页', ok: true, summary: '完成' } }, 2000)
+  progress.updateProgress(p, { thinking: '思'.repeat(24001) }, 3000)
+  assert.equal(p.thinking.length, 24000)
+  assert.equal(p.thinkingTruncated, true)
+  assert.match(progress.progressSummary(p), /已读取 1 篇原文/)
+  progress.updateProgress(p, startTool('pending'), 4000)
+  progress.finishProgress(p, 'stopped', 5000)
+  assert.equal(p.tools.at(-1).status, 'interrupted')
+  assert.equal(progress.progressTitle(p), '已停止生成')
+  assert.equal(progress.waitingHint(p, 60000), '')
+})
+
+test('progress survives completion in its own message but never enters localStorage or API history', async () => {
+  const histories = []
+  const store = makeStore({
+    async *askStream(_text, _id, _signal, history) {
+      histories.push(history)
+      yield startTool('a')
+      yield endTool('a')
+      yield { thinking: '本次思考' }
+      yield { done: true, answer: '最终答案' }
+    },
+  })
+  await store.ask('q')
+  const message = store.curSession().messages.at(-1)
+  assert.equal(message.progress.outcome, 'complete')
+  assert.equal(message.progress.thinking, '本次思考')
+  const saved = localStorage.getItem('starforge_sessions')
+  assert.equal(saved.includes('本次思考'), false)
+  assert.equal(saved.includes('progress'), false)
+  assert.equal(message.content, '最终答案')
+  await store.ask('下一题', true, store.curSession().messages.slice())
+  assert.deepEqual(histories[1], [{ role: 'user', content: 'q' }, { role: 'assistant', content: '最终答案' }])
+})
+
+test('tool start protocol validates IDs and required fields', () => {
+  for (const tool_start of [null, {}, { name: 'x', label: 'x', status: 'x', id: 4 }]) {
+    assert.throws(() => api.parseFrame('data: ' + JSON.stringify({ tool_start })))
+  }
+  assert.equal(api.parseFrame('data: ' + JSON.stringify(startTool('a'))).tool_start.id, 'a')
+})
+
+test('switching sessions during generation keeps progress attached to the original answer', async () => {
+  let resume
+  const blocked = new Promise(resolve => { resume = resolve })
+  const store = makeStore({
+    async *askStream() {
+      yield startTool('a')
+      await blocked
+      yield endTool('a')
+      yield { done: true, answer: '原会话回答' }
+    },
+  })
+  const original = store.curSession()
+  const running = store.ask('原问题')
+  store.newSession()
+  try {
+    assert.equal(store.curSession().messages.length, 0)
+    assert.equal(store.state.streamingThreadId, original.id)
+  } finally { resume(); await running }
+  assert.equal(store.curSession().messages.length, 0)
+  assert.equal(original.messages.at(-1).progress.outcome, 'complete')
+  assert.equal(original.messages.at(-1).progress.tools.length, 1)
 })

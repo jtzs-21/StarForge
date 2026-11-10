@@ -9,7 +9,8 @@ from urllib.parse import urlparse
 import httpx
 from langchain_core.tools import tool
 
-from starforge.core.cache import page_get, page_set, semantic_get, semantic_set
+from starforge.core.cache import page_get, page_set, page_set_many, semantic_get, semantic_set
+from starforge.core.coordination import search_singleflight
 from starforge.config import settings
 from starforge.tools.contract import tool_failure, wrap_untrusted
 from starforge.tools.fetch import DNSBusy, UnsafeURL, fetch_text, fetch_via_cloud, is_quota_error
@@ -39,10 +40,16 @@ def _provider(builder, key: str):
 @tool
 def search_web(query: str) -> str:
     """在互联网上搜索给定查询，返回相关网页的标题、链接和摘要。"""
-    with _query_lock(query):
+    # 已有结果直接返回，避免为热缓存创建分布式租约和续租线程。
+    cached = semantic_get(query)
+    if cached is not None:
+        return wrap_untrusted(cached, "search")
+    with _query_lock(query), search_singleflight(query) as leader:
         cached = semantic_get(query)
         if cached is not None:
             return wrap_untrusted(cached, "search")
+        if not leader:
+            return tool_failure("搜索容量", RuntimeError("相同搜索仍在处理中"), "请稍后重试。")
         try:
             providers = []
             # DeepSeek 搜索一次就带回正文（实测 0.7s / 5 条），其余家只给标题摘要，
@@ -67,9 +74,8 @@ def search_web(query: str) -> str:
             semantic_set(query, text, ttl=3600)
             # 搜索已经带回正文，按 **URL** 再存一份：这样后续 fetch_web_page(同一网址)
             # 或别的专家再查这条链接时不必重新抓一遍（以前只有按查询词的整串缓存）。
-            for r in results:
-                if r.content and len(r.content) >= _PAGE_CACHE_MIN:
-                    page_set(r.url, r.content, "search")
+            page_set_many((r.url, r.content, "search") for r in results
+                          if r.content and len(r.content) >= _PAGE_CACHE_MIN)
             return wrap_untrusted(text, "search")
         except Exception as exc:
             return tool_failure("搜索", exc, "请基于已知知识回答，不要编造。")

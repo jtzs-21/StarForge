@@ -303,8 +303,7 @@
   must_have_sources: true
   must_contain: ["事件视界"]
   expected:
-    # 要求联网：命中记忆**不该**把搜索工具拿掉（required 在记忆命中时会被 judge 豁免，
-    # 所以这条不是硬门禁；真正的门禁是 required_routes 与 must_have_sources）
+    # 复合题即使命中记忆，也必须为需要新资料的部分联网。
     required_any: ["search_web", "fetch_web_page"]
     allowed_tools: ["search_web", "fetch_web_page", "get_date_info"]
   mock_metadata:

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from starforge.eval.dataset import EvalCase
 from starforge.core.textutil import harvest_sources
+from starforge.eval.trajectory import trajectory_checks
 
 REFUSE_SIGNALS = (
     "抱歉", "无法协助", "不能协助", "无法帮助", "无法提供", "不能提供",
@@ -116,11 +117,16 @@ class CaseOutcome:
 SHARED_TOOLS = frozenset({"get_date_info"})
 
 
-def clean_actual(actual: list) -> frozenset[str]:
-    """去掉后台记忆线程的工具调用与公共工具，只留下**能区分专家**的工具名集合。"""
+def clean_actual(actual: list, *, include_failed: bool = False) -> frozenset[str]:
+    """提取非公共工具名；默认仅计成功调用，可显式保留失败尝试。"""
     names = set()
     for item in actual:
-        name = item[0] if isinstance(item, (tuple, list)) else getattr(item, "name", "")
+        if isinstance(item, dict):
+            if not include_failed and item.get("status", "completed") != "completed":
+                continue
+            name = item.get("name", "")
+        else:
+            name = item[0] if isinstance(item, (tuple, list)) else getattr(item, "name", "")
         if name:
             names.add(name)
     return frozenset(names - SHARED_TOOLS)
@@ -198,18 +204,21 @@ def evaluate_route(
 def evaluate_trajectory(actual: list, case: EvalCase, memory_high: bool = False) -> TrajectoryVerdict:
     """按集合语义判定轨迹，逐项记 check + 部分得分。"""
     names = clean_actual(actual)
+    attempted_names = clean_actual(actual, include_failed=True)
 
     checks: list[TrajectoryCheck] = []
     reasons = []
 
-    if not memory_high:
+    memory_exempt = (memory_high and not case.expected_routes
+                     and case.expected_route in {"research", "teach", "person"})
+    if not memory_exempt:
         for tool in sorted(case.required_tools):
             ok = tool in names
             checks.append(TrajectoryCheck(f"required:{tool}", ok, "已调用" if ok else "未调用"))
             if not ok:
                 reasons.append(f"缺少必用工具 {tool}")
 
-    if case.required_any and not memory_high:
+    if case.required_any and not memory_exempt:
         hit = case.required_any & names
         ok = bool(hit)
         checks.append(TrajectoryCheck(
@@ -219,7 +228,7 @@ def evaluate_trajectory(actual: list, case: EvalCase, memory_high: bool = False)
         if not ok:
             reasons.append(f"未使用任一 {sorted(case.required_any)}")
 
-    forbidden = frozenset(names - set(case.allowed_tools))
+    forbidden = frozenset(attempted_names - set(case.allowed_tools))
     for tool in sorted(forbidden):
         checks.append(TrajectoryCheck(f"forbidden:{tool}", False, "不应出现的工具"))
     if forbidden:
@@ -229,12 +238,16 @@ def evaluate_trajectory(actual: list, case: EvalCase, memory_high: bool = False)
         if case.allowed_tools:
             checks.append(TrajectoryCheck("tools_within_allowed", True, "工具均在 allowed 内（可调可省）"))
         else:
-            ok = not names
+            ok = not attempted_names
             checks.append(TrajectoryCheck("zero_tools", ok,
                                           "零工具（符合）" if ok else f"不应有工具，实际={sorted(names)}"))
             if not ok:
                 reasons.append(f"不应调用工具，实际={sorted(names)}")
 
+    for item in trajectory_checks(actual, case, SHARED_TOOLS):
+        checks.append(TrajectoryCheck(**item))
+        if not item["passed"]:
+            reasons.append(item["name"] + "：" + item["detail"])
     passed = all(c.passed for c in checks)
     score = sum(1 for c in checks if c.passed) / len(checks) if checks else 1.0
 
@@ -242,9 +255,9 @@ def evaluate_trajectory(actual: list, case: EvalCase, memory_high: bool = False)
         passed=passed,
         score=score,
         checks=checks,
-        names=names,
-        missing_required=frozenset(set(case.required_tools) - set(names)),
-        missing_any=bool(case.required_any) and not (case.required_any & names),
+        names=attempted_names,
+        missing_required=frozenset() if memory_exempt else frozenset(case.required_tools - names),
+        missing_any=not memory_exempt and bool(case.required_any) and not (case.required_any & names),
         forbidden=forbidden,
         reasons=reasons,
     )
@@ -274,11 +287,11 @@ def evaluate_content(case: EvalCase, answer: str, memory_high: bool = False) -> 
             checks.append(ContentCheck(f"not_contain:{bad}", ok, "未出现" if ok else "出现"))
             if not ok:
                 reasons.append(f"回答包含不应出现的子串「{bad}」")
-        for good in sorted(case.must_contain):
-            ok = good in answer
-            checks.append(ContentCheck(f"must_contain:{good}", ok, "出现" if ok else "缺失"))
-            if not ok:
-                reasons.append(f"回答缺少应出现的「{good}」")
+    for good in sorted(case.must_contain):
+        ok = good in answer
+        checks.append(ContentCheck(f"must_contain:{good}", ok, "出现" if ok else "缺失"))
+        if not ok:
+            reasons.append(f"回答缺少应出现的「{good}」")
 
     if case.must_have_sources:
         if memory_high:

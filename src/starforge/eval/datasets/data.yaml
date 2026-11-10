@@ -35,9 +35,13 @@
   expected:
     required_any: ["nasa_apod"]
     allowed_tools: ["nasa_apod", "nasa_neo", "search_web"]
+    tool_calls:
+      - name: "nasa_apod"
+        args: {date: "1998-03-15"}
+    max_tool_repeats: 1
   mock_metadata:
     route: "data"
-    raw_trajectory: [["nasa_apod", {"date": "2020-01-01"}, 0.1]]
+    raw_trajectory: [["nasa_apod", {"date": "1998-03-15"}, 0.1]]
 
 - id: "v2-data-03"
   name: "今晚有小行星擦肩而过吗（NEO 实况）"

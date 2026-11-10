@@ -312,6 +312,12 @@ async function main() {
     await page.type('.composer-input', '木星大红斑')
     await page.click('.send-btn')
 
+    await page.waitForSelector('.progress-toggle')
+    check('处理详情默认折叠', await page.$eval('.progress-toggle', el => el.getAttribute('aria-expanded') === 'false'))
+    await page.click('.progress-toggle')
+    await page.waitForSelector('.thinking-toggle')
+    await page.click('.thinking-toggle')
+
     // 思考块：两帧必须**累加**成一句（增量拼反了这里只看得到后半截）。
     // 放在工具行断言之前 —— 思考帧比工具行先到，先等它能把两个等待的窗口都留足。
     const thinkShown = await waitOrFalse(page, () =>
@@ -346,8 +352,8 @@ async function main() {
           'notice 被丢弃了（这正是它不能用 status 通道的原因）')
     check('notice 排在正文之后',
           (reply?.indexOf('反气旋') ?? -1) < (reply?.indexOf('未取得外部来源') ?? -1))
-    // 思考只活在流式期：正文一到，气泡整个消失（不持久化，Message 里也没有它）
-    check('正文到达后思考块消失', !(await page.$('.chat-reasoning')))
+    check('正文到达后自动收起思考块', !(await page.$('.chat-reasoning')))
+    check('正文到达后仍能查看处理过程', !!(await page.$('.response-progress.compact .progress-toggle')))
 
     // 刷新后仍在：notice 要随消息一起持久化，不能只活在流式过程中。
     // 先等流真正收尾：persist() 在 send() 的 finally 里跑，而 notice 到达时

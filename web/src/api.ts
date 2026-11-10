@@ -46,10 +46,16 @@ export function parseFrame(block: string): StreamFrame | null {
       throw new Error('模型用量字段无效')
     }
   }
+  if ('tool_start' in obj) {
+    const t = obj.tool_start as Record<string, unknown> | null
+    if (!t || typeof t !== 'object' || !['name', 'label', 'status'].every(k => typeof t[k] === 'string')
+      || ('id' in t && typeof t.id !== 'string')) throw new Error('工具开始字段无效')
+  }
   if ('tool_result' in obj) {
     const t = obj.tool_result as Record<string, unknown> | null
     if (!t || typeof t !== 'object' || typeof t.ok !== 'boolean'
-      || !['name', 'label', 'summary'].every(k => typeof t[k] === 'string')) {
+      || !['name', 'label', 'summary'].every(k => typeof t[k] === 'string')
+      || ('id' in t && typeof t.id !== 'string')) {
       throw new Error('工具结果字段无效')
     }
   }

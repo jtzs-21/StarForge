@@ -55,4 +55,42 @@ def _no_rerank_call(monkeypatch):
 
     monkeypatch.setattr(_retrieval, "_client", lambda: _Boom())
 
+
+@pytest.fixture(autouse=True)
+def _no_shared_redis_coordination(monkeypatch):
+    # 单元测试不写真实租约；跨进程行为在显式启用的隔离集成测试中验证。
+    from starforge.config import settings
+    monkeypatch.setattr(settings, "redis_coordination_enabled", False)
+
+
+@pytest.fixture(autouse=True)
+def _checkpoint_io_is_explicit(monkeypatch):
+    # 普通单测显式使用内存 saver；原生生产 saver 的测试自行构造并清理。
+    from langgraph.checkpoint.memory import InMemorySaver
+    from starforge.orchestration import multiagent as m
+    from starforge.api import app
+    import asyncio
+
+    monkeypatch.setattr(m, "_async_checkpointer", InMemorySaver())
+    monkeypatch.setattr(m, "_checkpointer_lock", asyncio.Lock())
+    monkeypatch.setattr(m, "_checkpoint_retry_at", 0.0)
+    monkeypatch.setattr(m, "_prune_tasks", set())
+    monkeypatch.setattr(app.state, "graph_task", None, raising=False)
+
+
+@pytest.fixture
+def redis_cache(monkeypatch):
+    from starforge.core import cache as c
+    from starforge.config import settings
+    from tests.redis_fakes import FakeIndex, FakeRedis
+
+    r = FakeRedis()
+    monkeypatch.setattr(settings, "cache_vector_dimensions", 3)
+    monkeypatch.setattr(c, "_SEMANTIC_CACHE", True)
+    monkeypatch.setattr(c, "_get_redis", lambda: r)
+    monkeypatch.setattr(c, "_embed", lambda q: [1.0, 0.0, 0.0])
+    idx = FakeIndex(r, c._prefix())
+    monkeypatch.setattr(c, "_get_index", lambda: idx if c._prefix() == idx.prefix else FakeIndex(r, c._prefix()))
+    return r, idx
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))

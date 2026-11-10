@@ -1,99 +1,123 @@
-"""Redis 缓存模块 —— 外部调用点的可选加速层。"""
-
+"""可选 Redis 缓存：确定键直读、单文档向量检索与有界维护。"""
 import hashlib
 import json
 import logging
 import math
 import threading
+import time
 from functools import lru_cache
+from itertools import islice
 
-import redis
 from langchain.embeddings import init_embeddings
 
 from starforge.config import settings
+from starforge.core.execution_policy import is_evaluating
+from starforge.core.cache_metrics import observe, snapshot as metrics_snapshot
+from starforge.core.redis_runtime import cache_error, get_cache_redis as _get_redis, shared_instance
 from starforge.middleware.logger import traceable
 
 logger = logging.getLogger(__name__)
-
 _SEMANTIC_CACHE = True
+_SCAN_COUNT = 500
+_BATCH_SIZE = 128
+QA_TTL = 86400 * 7
+PAGE_PREFIX = "page:"
+PAGE_TTL = 3600
+
+# 单键原子更新正文、元数据、向量与 TTL。调用前校验参数，避免脚本中途类型错误。
+_WRITE_RECORD = """
+redis.call('HSET', KEYS[1], unpack(ARGV, 2))
+if redis.call('HGET', KEYS[1], 'has_vector') == '0' then
+    redis.call('HDEL', KEYS[1], 'emb')
+end
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+return 1
+"""
+_WRITE_PAGE = """
+local old = redis.call('GET', KEYS[1])
+if old and ARGV[3] == 'search' then
+    local ok, data = pcall(cjson.decode, old)
+    if ok and type(data) == 'table' and data.source == 'fetch' then return 0 end
+end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[1])
+return 1
+"""
 
 
 def set_semantic_cache(enabled: bool) -> None:
-    """开关语义缓存（L1 qa:* + L3 semantic:*，读写都关）。"""
     global _SEMANTIC_CACHE
     _SEMANTIC_CACHE = enabled
 
 
-_r = None
-_r_lock = threading.Lock()
+def semantic_cache_enabled() -> bool:
+    return _SEMANTIC_CACHE and not is_evaluating()
 
 
-def _get_redis():
-    global _r
-    if _r is not None:
-        return _r if _r else None
-    with _r_lock:
-        if _r is None:
-            try:
-                client = redis.Redis.from_url(
-                    settings.redis_url, socket_timeout=1, decode_responses=True
-                )
-                client.ping()
-                _r = client
-            except Exception as exc:
-                logger.warning("Redis 不可用，缓存降级：%s", exc)
-                _r = False
-    return _r if _r else None
+def _key_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _fingerprint() -> str:
+    identity = [settings.embedding_model, settings.embedding_base_url,
+                settings.cache_vector_dimensions, settings.redis_cache_version]
+    return _key_hash(json.dumps(identity))[:20]
+
+
+def _prefix() -> str:
+    return f"{settings.redis_cache_namespace}:{_fingerprint()}:"
+
+
+def _record_key(kind: str, scope: str, query: str) -> str:
+    return f"{_prefix()}{kind}:{_key_hash(scope)}:{_key_hash(query)}"
 
 
 def cache_get(key: str):
-    """读缓存（JSON 反序列化）。miss 或 Redis 不可用时返回 None。"""
-    r = _get_redis()
-    if r is None:
-        return None
-    try:
-        raw = r.get(key)
-        return json.loads(raw) if raw is not None else None
-    except Exception:
-        return None
+    with observe("value", "get") as event:
+        r = _get_redis()
+        if r is None:
+            event["outcome"] = "unavailable"
+            return None
+        try:
+            raw = r.get(key)
+            if raw is None:
+                return None
+            data = json.loads(raw)
+            event.update(outcome="exact_hit", bytes=len(raw.encode("utf-8")))
+            return data
+        except Exception as exc:
+            event["outcome"] = "error"
+            cache_error(exc)
+            return None
 
 
 def cache_set(key: str, value, ttl: int) -> None:
-    """写缓存（JSON 序列化）。Redis 不可用或失败时静默忽略。"""
-    r = _get_redis()
-    if r is None:
-        return
-    try:
-        r.set(key, json.dumps(value, ensure_ascii=False), ex=ttl)
-    except Exception:
-        pass
+    with observe("value", "set") as event:
+        r = _get_redis()
+        if r is None:
+            event["outcome"] = "unavailable"
+            return
+        try:
+            if ttl <= 0:
+                return
+            raw = json.dumps(value, ensure_ascii=False)
+            r.set(key, raw, ex=int(ttl))
+            event.update(outcome="write", bytes=len(raw.encode("utf-8")))
+        except Exception as exc:
+            event["outcome"] = "error"
+            cache_error(exc)
 
-
-def _key_hash(s: str) -> str:
-    """生成稳定的缓存 key 哈希。"""
-    return hashlib.md5(s.encode("utf-8")).hexdigest()
-
-
-
-SEMANTIC_PREFIX = "semantic:"
-
-_SCAN_COUNT = 500
 
 _embed_model = None
 _embed_lock = threading.Lock()
 
 
 def _get_embed_model():
-    """懒加载 embedding 模型（双检锁，线程安全）。"""
     global _embed_model
     if _embed_model is None:
         with _embed_lock:
             if _embed_model is None:
-                # DashScope 走 OpenAI 兼容口，但它不吃 token 数组：必须关掉
-                # 本地分词（check_embedding_ctx_length），否则请求直接被拒。
                 _embed_model = init_embeddings(
-                    settings.embedding_model,
-                    provider="openai",
+                    settings.embedding_model, provider="openai",
                     api_key=settings.embedding_api_key,
                     base_url=settings.embedding_base_url,
                     check_embedding_ctx_length=False,
@@ -102,385 +126,350 @@ def _get_embed_model():
 
 
 @lru_cache(maxsize=512)
-def _embed_cached(query: str) -> tuple[float, ...]:
-    """带进程内记忆化的 embedding。"""
+def _embed_cached(query: str, model_version: str = "") -> tuple[float, ...]:
     return tuple(_get_embed_model().embed_query(query))
 
 
 def _embed(query: str) -> list[float]:
-    """调阿里 DashScope 生成 query 的 embedding 向量（与记忆系统同一模型）。"""
-    return list(_embed_cached(query))
+    with observe("embedding", "get") as event:
+        before = _embed_cached.cache_info().hits
+        result = list(_embed_cached(query, _fingerprint()))
+        event["outcome"] = "exact_hit" if _embed_cached.cache_info().hits > before else "computed"
+        return result
 
 
-def _cosine(a: list[float], b: list[float]) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    na = math.sqrt(sum(x * x for x in a))
-    nb = math.sqrt(sum(x * x for x in b))
-    return dot / (na * nb) if na and nb else 0.0
+_index_state: dict = {"identity": None, "index": None, "retry_at": 0.0}
+_index_lock = threading.Lock()
 
 
-# L3 是全量读回再算余弦，条目多了会直接压在首字上，所以超阈值喊一次。
-_SEMANTIC_WARN_LIMIT = 200
-_SEMANTIC_WARNED = False
+def _index_failed(exc: Exception) -> None:
+    with _index_lock:
+        _index_state.update(index=None, retry_at=time.monotonic() + settings.redis_retry_cooldown)
+    cache_error(exc)
 
 
-def _warn_semantic_growth(count: int, nbytes: int) -> None:
-    """条目过多时打一次性告警（带本轮读回的字节数）。"""
-    global _SEMANTIC_WARNED
-    if _SEMANTIC_WARNED or count < _SEMANTIC_WARN_LIMIT:
-        return
-    _SEMANTIC_WARNED = True
-    logger.warning(
-        "[cache] L3 语义缓存已 %d 条（本轮读回 %.1fMB）。它没有索引也没有用户维度，"
-        "每问一次都要全量读回 + 逐条算余弦，而这段在首字之前 —— 条目再涨就要改索引了。",
-        count, nbytes / 1048576,
-    )
-
-
-@traceable("cache.semantic", run_type="retriever")
-def semantic_get_stats(query: str, threshold: float = 0.7) -> tuple[str | None, dict]:
-    """语义缓存检索（带命中遥测）。返回 (结果或 None, 统计)。"""
-    if not _SEMANTIC_CACHE:
-        return None, {"candidates": 0, "best": None, "threshold": threshold,
-                      "hit": False, "embed_fail": False}
-    r = _get_redis()
-    if r is None:
-        return None, {"candidates": 0, "best": None, "threshold": threshold,
-                      "hit": False, "embed_fail": False}
-    entries = []
-    keys = list(r.scan_iter(f"{SEMANTIC_PREFIX}*", count=_SCAN_COUNT))
-    if not keys:
-        return None, {"candidates": 0, "best": None, "threshold": threshold,
-                      "hit": False, "embed_fail": False}
-    # 一次 MGET 取回：逐条 get 是 N 次往返，而这段跑在首字之前。
-    try:
-        raws = r.mget(keys)
-    except Exception:
-        raws = []
-    for raw in raws or []:
-        if not raw:
-            continue
-        try:
-            entries.append(json.loads(raw))
-        except Exception:
-            continue
-    _warn_semantic_growth(len(keys), sum(len(x or "") for x in (raws or [])))
-    if not entries:
-        return None, {"candidates": 0, "best": None, "threshold": threshold,
-                      "hit": False, "embed_fail": False}
-    try:
-        emb = _embed(query)
-    except Exception:
-        return None, {"candidates": len(entries), "best": None,
-                      "threshold": threshold, "hit": False, "embed_fail": True}
-    best, best_sim, nearest_query = None, -1.0, None
-    for data in entries:
-        try:
-            sim = _cosine(emb, data["emb"])
-        except Exception:
-            continue
-        if sim > best_sim:
-            best_sim, best = sim, data["result"]
-            nearest_query = str(data.get("query") or "?")
-    hit = best_sim > threshold
-    stats = {"candidates": len(entries),
-             "best": (best_sim if best is not None else None),
-             "threshold": threshold, "hit": hit, "embed_fail": False,
-             "nearest": nearest_query}
-    return (best if hit else None), stats
-
-
-def semantic_get(query: str, threshold: float = 0.7):
-    """语义缓存检索：返回与 query 最相似（余弦 > threshold）的缓存结果。"""
-    return semantic_get_stats(query, threshold)[0]
-
-
-def semantic_set(query: str, result: str, ttl: int) -> None:
-    """写入一条语义缓存：query 的 embedding + 结果 + **原始查询词**。"""
-    if not _SEMANTIC_CACHE:
-        return
-    r = _get_redis()
-    if r is None:
-        return
-    try:
-        emb = _embed(query)
-        r.set(
-            f"{SEMANTIC_PREFIX}{_key_hash(query)}",
-            json.dumps({"emb": emb, "result": result, "query": query},
-                       ensure_ascii=False),
-            ex=ttl,
-        )
-    except Exception:
-        pass
-
-
-
-PAGE_PREFIX = "page:"
-# 页面正文的缓存时长。搜索/抓取都可能写它，一小时足够一轮对话复用。
-PAGE_TTL = 3600
-
-
-def page_get(url: str) -> dict | None:
-    """按 URL 取缓存的页面正文：`{"text", "source", "chars"}`，miss 返回 None。
-
-    `source` 区分来源：
-      - `"fetch"`：真抓过全文
-      - `"search"`：搜索结果自带的正文节选（DeepSeek 搜索一次就带回正文，
-        所以这里不再只由 fetch 写入）
-    调用方据此判断"能不能直接当全文用"。
-    """
-    r = _get_redis()
-    if r is None or not url:
-        return None
-    try:
-        raw = r.get(f"{PAGE_PREFIX}{_key_hash(url)}")
-        return json.loads(raw) if raw else None
-    except Exception:
-        return None
-
-
-def page_set(url: str, text: str, source: str, ttl: int = PAGE_TTL) -> None:
-    """把一页正文按 URL 缓存（搜索节选与抓取全文共用一把键，靠 `source` 区分）。"""
-    if not url or not text:
-        return
-    r = _get_redis()
-    if r is None:
-        return
-    try:
-        r.set(
-            f"{PAGE_PREFIX}{_key_hash(url)}",
-            json.dumps({"url": url, "text": text, "source": source,
-                        "chars": len(text)}, ensure_ascii=False),
-            ex=ttl,
-        )
-    except Exception:
-        pass
-
-
-QA_PREFIX = "qa:"
-QA_TTL = 86400 * 7
-
-
-def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "", old_topic: str = "", topics: list | None = None) -> None:
-    """写一条问答缓存：query 的 embedding + 记忆片段 + 最相关旧记忆 + 覆盖的主题。"""
-    if not _SEMANTIC_CACHE:
-        return
-    r = _get_redis()
-    if r is None:
-        return
-    key = f"{QA_PREFIX}{user_id}:{_key_hash(query)}"
-    try:
-        emb = _embed(query)
-        r.set(
-            key,
-            json.dumps({
-                "emb": emb,
-                # 记下原问题：语义缓存按相似度复用，复用时要判断"这标签还准不准"
-                "query": query,
-                "memory_text": memory_text,
-                "old_memory": old_memory,
-                "old_topic": old_topic,
-                "topics": topics or [],
-            }, ensure_ascii=False),
-            ex=QA_TTL,
-        )
-        # 索引里**只放向量和指针**：一条缓存带 1~2k 字正文，几千条就是几 MB 的
-        # 倒排索引，而检索只需要 user + 向量 + 指针。
-        idx = _qa_index(len(emb))
-        if idx is not None:
-            import numpy as _np
-
-            # hash 存储里向量必须是 float32 的字节串（传 list 会被 redisvl 拒掉）
-            idx.load([{"id": f"{user_id}:{_key_hash(query)}", "user": user_id, "ref": key,
-                       "emb": _np.asarray(emb, dtype="float32").tobytes()}],
-                     id_field="id", ttl=QA_TTL)
-    except Exception:
-        pass
-
-
-def warn_if_eviction_unsafe() -> None:
-    """启动自检：noeviction 且设了上限时告警（写缓存失败会被吞，表现只是变慢）。"""
-    r = _get_redis()
-    if r is None:
-        return
-    try:
-        policy = str((r.config_get("maxmemory-policy") or {}).get("maxmemory-policy") or "")
-        maxmem = int((r.config_get("maxmemory") or {}).get("maxmemory") or 0)
-    except Exception:
-        logger.debug("[cache] 读不到 maxmemory-policy（托管实例常见），跳过淘汰策略自检")
-        return
-    if maxmem <= 0:
-        return              # 没设上限就不会触发淘汰，这条告警只会是噪音
-    if policy != "noeviction":
-        logger.info("[cache] Redis 淘汰策略 %s（maxmemory %.0fMB）", policy, maxmem / 1048576)
-        return
-    logger.warning(
-        "[cache] Redis 是 noeviction 且设了 maxmemory（%.0fMB）：写满后**新增缓存会全部失败**，"
-        "而下游把异常吞了，表现出来只是越来越慢。建议 CONFIG SET maxmemory-policy volatile-ttl"
-        "（按剩余 TTL 淘汰：1h 缓存先走，30d 会话最后）。",
-        maxmem / 1048576,
-    )
-
-
-def invalidate_qa_for_topic(topic: str) -> None:
-    """按主题失效问答缓存：删掉所有依赖该主题的 qa 缓存条目。"""
-    if not topic:
-        return
-    r = _get_redis()
-    if r is None:
-        return
-    try:
-        # scan_iter基于游标的迭代器，每次只取一小批，避免一次性拉取所有 key 导致阻塞
-        for k in r.scan_iter(f"{QA_PREFIX}*", count=_SCAN_COUNT):
-            try:
-                d = json.loads(r.get(k))
-                if topic in d.get("topics", []) or d.get("old_topic") == topic:
-                    r.delete(k)
-            except Exception:
-                continue
-    except Exception:
-        pass
-
-
-_QA_INDEX_NAME = "starforge_qa_vec"
-_QA_VEC_PREFIX = "qavec:"
-_qa_state: dict = {"index": None, "dims": None, "broken": False}
-_qa_lock = threading.Lock()
-
-
-def _qa_index(dims: int):
-    """问答缓存的向量索引（懒创建）。不可用返回 None —— 调用方退回全表扫描。"""
-    st = _qa_state
-    if st["broken"]:
-        return None
-    if st["index"] is not None and st["dims"] == dims:
-        return st["index"]
-    with _qa_lock:
-        if st["broken"]:
-            return None
-        if st["index"] is not None and st["dims"] == dims:
+def _get_index():
+    """暂时停用失败的相似检索，保留精确缓存；冷却后重新探测。"""
+    identity = _prefix()
+    st = _index_state
+    if st["identity"] == identity:
+        if st["index"] is not None:
             return st["index"]
+        if time.monotonic() < st["retry_at"]:
+            return None
+    with _index_lock:
+        if st["identity"] == identity:
+            if st["index"] is not None:
+                return st["index"]
+            if time.monotonic() < st["retry_at"]:
+                return None
+        r = _get_redis()
+        if r is None:
+            return None
         try:
             from redisvl.index import SearchIndex
             from redisvl.schema import IndexSchema
 
             schema = IndexSchema.from_dict({
-                "index": {"name": _QA_INDEX_NAME, "prefix": _QA_VEC_PREFIX,
-                          "storage_type": "hash"},
-                "fields": [
-                    {"name": "user", "type": "tag"},
-                    {"name": "ref", "type": "tag"},
-                    {"name": "emb", "type": "vector",
-                     "attrs": {"dims": int(dims), "algorithm": "flat",
-                               "datatype": "float32", "distance_metric": "cosine"}},
-                ],
+                "index": {"name": "starforge_cache_" + _key_hash(identity)[:20],
+                          "prefix": identity, "storage_type": "hash"},
+                "fields": [{"name": name, "type": "tag"}
+                           for name in ("kind", "scope", "topics", "has_vector")]
+                + [{"name": "emb", "type": "vector", "attrs": {
+                    "dims": settings.cache_vector_dimensions, "algorithm": "flat",
+                    "datatype": "float32", "distance_metric": "cosine",
+                }}],
             })
-            idx = SearchIndex(schema, redis_client=_get_redis())
-            if not idx.exists():
-                idx.create(overwrite=False)
-            st.update(index=idx, dims=int(dims))
+            idx = SearchIndex(schema, redis_client=r)
+            idx.create(overwrite=False)
+            st.update(identity=identity, index=idx, retry_at=0.0)
             return idx
-        except Exception:
-            # 没有 RediSearch / 建索引失败：退回扫描，功能不受影响，只是慢
-            logger.warning("问答缓存向量索引不可用，退回全表扫描", exc_info=True)
-            st["broken"] = True
+        except Exception as exc:
+            st.update(identity=identity, index=None,
+                      retry_at=time.monotonic() + settings.redis_retry_cooldown)
+            logger.warning("缓存索引暂不可用，保留精确缓存（%s）", type(exc).__name__)
+            cache_error(exc)
             return None
 
 
-def _qa_get_scan(user_id: str, query: str, threshold: float) -> dict | None:
-    """老实现：扫全部 qa key 逐条算余弦。只在向量索引不可用时兜底。
+def _vector(query: str) -> bytes:
+    import numpy as np
+    emb = np.asarray(_embed(query), dtype="float32")
+    if emb.shape != (settings.cache_vector_dimensions,) or not np.isfinite(emb).all():
+        raise ValueError("invalid cache embedding")
+    if not np.any(emb):
+        raise ValueError("zero cache embedding")
+    return emb.tobytes()
 
-    先确认"真有条目"再付 embedding —— 缓存空着的时候那次网络往返纯属浪费。
-    """
-    r = _get_redis()
-    if r is None:
-        return None
-    keys = list(r.scan_iter(f"{QA_PREFIX}{user_id}:*", count=_SCAN_COUNT))
-    if not keys:
-        return None
-    try:
-        emb = _embed(query)
-    except Exception:
-        return None
-    best_data, best_sim = None, threshold
-    for key in keys:
+
+def _write(kind: str, scope: str, query: str, payload: dict, ttl: int) -> None:
+    if not semantic_cache_enabled() or ttl <= 0:
+        return
+    with observe(kind, "set") as event:
+        r = _get_redis()
+        if r is None:
+            event["outcome"] = "unavailable"
+            return
         try:
-            data = json.loads(r.get(key))
-            sim = _cosine(emb, data["emb"])
-        except Exception:
-            continue
-        if sim > best_sim:
-            best_sim, best_data = sim, data
-    if best_data is not None:
-        best_data = {**best_data, "sim": best_sim}
-    return best_data
+            raw = json.dumps({**payload, "query": query}, ensure_ascii=False)
+            topics = {t for t in payload.get("topics", []) if isinstance(t, str)}
+            if payload.get("old_topic"):
+                topics.add(payload["old_topic"])
+            fields = {"kind": kind, "scope": _key_hash(scope), "body": raw,
+                      "topics": ",".join(sorted(_key_hash(t) for t in topics))}
+            try:
+                fields.update(emb=_vector(query), has_vector="1")
+            except Exception:
+                # embedding 故障仍保存精确结果；原子移除旧向量，避免语义错配。
+                fields["has_vector"] = "0"
+                event["embed_fail"] = True
+            args = [item for pair in fields.items() for item in pair]
+            r.eval(_WRITE_RECORD, 1, _record_key(kind, scope, query), int(ttl), *args)
+            event.update(outcome="write", bytes=len(raw.encode("utf-8")))
+        except Exception as exc:
+            event["outcome"] = "error"
+            cache_error(exc)
+
+
+def _payload(raw, kind: str) -> dict | None:
+    try:
+        data = json.loads(raw)
+        field = "memory_text" if kind == "qa" else "result"
+        return data if isinstance(data, dict) and isinstance(data.get(field), str) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _lookup(kind: str, scope: str, query: str, threshold: float):
+    stats = {"candidates": 0, "best": None, "threshold": threshold,
+             "hit": False, "embed_fail": False, "mode": "miss"}
+    if not semantic_cache_enabled():
+        stats["mode"] = "disabled"
+        return None, stats
+    with observe(kind, "get") as event:
+        r = _get_redis()
+        if r is None:
+            stats["mode"] = event["outcome"] = "unavailable"
+            return None, stats
+        try:
+            raw = r.hget(_record_key(kind, scope, query), "body")
+            data = _payload(raw, kind)
+            if data is not None:
+                stats.update(candidates=1, best=1.0, hit=True,
+                             nearest=data.get("query", "?"), mode="exact_hit")
+                event.update(outcome="exact_hit", bytes=len(raw.encode("utf-8")))
+                return data, stats
+            idx = _get_index()
+            if idx is None:
+                stats["mode"] = event["outcome"] = "index_unavailable"
+                return None, stats
+            from redisvl.query import CountQuery, VectorQuery
+            from redisvl.query.filter import Tag
+            filters = ((Tag("kind") == kind) & (Tag("scope") == _key_hash(scope))
+                       & (Tag("has_vector") == "1"))
+            stats["candidates"] = int(idx.query(CountQuery(filters)))
+            if not stats["candidates"]:
+                return None, stats
+            try:
+                vector = _vector(query)
+            except Exception:
+                stats.update(embed_fail=True, mode="embed_error")
+                event["outcome"] = "embed_error"
+                return None, stats
+            hits = idx.query(VectorQuery(
+                vector=vector, vector_field_name="emb", dtype="float32",
+                return_fields=["body"], filter_expression=filters,
+                return_score=True, num_results=3,
+            ))
+            event["bytes"] = sum(len((h.get("body") or "").encode("utf-8")) for h in hits)
+            for hit in hits:
+                data = _payload(hit.get("body"), kind)
+                sim = 1.0 - float(hit.get("vector_distance", "nan"))
+                if data is None or not math.isfinite(sim):
+                    continue
+                sim = max(-1.0, min(1.0, sim))
+                stats.update(best=sim, nearest=data.get("query", "?"))
+                if sim >= threshold:
+                    stats.update(hit=True, mode="semantic_hit")
+                    event["outcome"] = "semantic_hit"
+                    return data, stats
+                break
+            return None, stats
+        except Exception as exc:
+            stats["mode"] = event["outcome"] = "error"
+            _index_failed(exc)
+            return None, stats
 
 
 @traceable("cache.qa", run_type="retriever")
 def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
-    """问答缓存检索：返回与 query 最相似（余弦 >= threshold）的条目 dict，miss 返回 None。
+    data, stats = _lookup("qa", user_id, query, threshold)
+    return {**data, "sim": stats["best"]} if data is not None else None
 
-    走向量索引（KNN + user 过滤），不再 `SCAN qa:*` 全表扫描 —— 那种写法每问一次都要
-    把全部缓存读回 Python 逐条算余弦，缓存一多就是 O(N) 的网络 + CPU。
-    """
-    if not _SEMANTIC_CACHE:
-        return None
+
+def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "",
+           old_topic: str = "", topics: list | None = None) -> None:
+    _write("qa", user_id, query, {"memory_text": memory_text, "old_memory": old_memory,
+           "old_topic": old_topic, "topics": topics or []}, QA_TTL)
+
+
+@traceable("cache.semantic", run_type="retriever")
+def semantic_get_stats(query: str, threshold: float = 0.7, *, scope: str | None = None):
+    data, stats = _lookup("semantic", settings.user_id if scope is None else scope, query, threshold)
+    return (data["result"] if data is not None else None), stats
+
+
+def semantic_get(query: str, threshold: float = 0.7, *, scope: str | None = None):
+    return semantic_get_stats(query, threshold, scope=scope)[0]
+
+
+def semantic_set(query: str, result: str, ttl: int, *, scope: str | None = None) -> None:
+    _write("semantic", settings.user_id if scope is None else scope, query, {"result": result}, ttl)
+
+
+def page_get(url: str) -> dict | None:
+    return cache_get(PAGE_PREFIX + _key_hash(url)) if url else None
+
+
+def page_set_many(pages, ttl: int = PAGE_TTL) -> None:
+    """批量保存页面；已有抓取全文不会被搜索节选覆盖。"""
+    if ttl <= 0:
+        return
+    with observe("page", "set") as event:
+        r = _get_redis()
+        if r is None:
+            event["outcome"] = "unavailable"
+            return
+        try:
+            count = 0
+            for batch in _batches(pages):
+                pipe = r.pipeline(transaction=False)
+                for url, text, source in batch:
+                    if not url or not text or source not in ("fetch", "search"):
+                        continue
+                    raw = json.dumps({"url": url, "text": text, "source": source,
+                                      "chars": len(text)}, ensure_ascii=False)
+                    pipe.eval(_WRITE_PAGE, 1, PAGE_PREFIX + _key_hash(url), int(ttl), raw, source)
+                    event["bytes"] += len(raw.encode("utf-8"))
+                    count += 1
+                pipe.execute()
+            event.update(outcome="write", records=count)
+        except Exception as exc:
+            event["outcome"] = "error"
+            cache_error(exc)
+
+
+def page_set(url: str, text: str, source: str, ttl: int = PAGE_TTL) -> None:
+    if url and text:
+        page_set_many([(url, text, source)], ttl)
+
+
+def _batches(items):
+    it = iter(items)
+    while batch := list(islice(it, _BATCH_SIZE)):
+        yield batch
+
+
+def invalidate_qa_for_topic(topic: str) -> None:
+    """按 TAG 删除权威文档；索引不可用时只在维护路径分批扫描。"""
+    if not topic:
+        return
+    with observe("qa", "invalidate") as event:
+        r = _get_redis()
+        if r is None:
+            event["outcome"] = "unavailable"
+            return
+        deleted = 0
+        tag = _key_hash(topic)
+        try:
+            idx = _get_index()
+            if idx is not None:
+                try:
+                    from redisvl.query import FilterQuery
+                    from redisvl.query.filter import Tag
+                    query = FilterQuery((Tag("kind") == "qa") & (Tag("topics") == tag),
+                                        return_fields=["id"], num_results=_BATCH_SIZE)
+                    while hits := idx.query(query):
+                        removed = r.unlink(*(h["id"] for h in hits))
+                        deleted += removed
+                        if not removed:
+                            break
+                    event.update(outcome="invalidated", records=deleted)
+                    return
+                except Exception as exc:
+                    _index_failed(exc)
+            event["fallback"] = True
+            for keys in _batches(r.scan_iter(_prefix() + "qa:*", count=_SCAN_COUNT)):
+                pipe = r.pipeline(transaction=False)
+                for key in keys:
+                    pipe.hget(key, "topics")
+                matches = [key for key, topics in zip(keys, pipe.execute())
+                           if tag in (topics or "").split(",")]
+                if matches:
+                    deleted += r.unlink(*matches)
+            event.update(outcome="invalidated", records=deleted)
+        except Exception as exc:
+            event["outcome"] = "error"
+            cache_error(exc)
+
+
+def clear_caches() -> int:
+    """评测维护：分批清当前缓存和旧双写缓存，保留所有会话检查点。"""
     r = _get_redis()
     if r is None:
-        return None
+        return 0
+    deleted = 0
+    # 仅清内容文档。namespace 下还有 lease:search:* / lease:asks，活跃租约不能删。
+    namespace = settings.redis_cache_namespace
+    patterns = (f"{namespace}:*:qa:*", f"{namespace}:*:semantic:*",
+                "qa:*", "qavec:*", "semantic:*", "mem:*")
+    for pattern in patterns:
+        for keys in _batches(r.scan_iter(pattern, count=_SCAN_COUNT)):
+            deleted += r.unlink(*keys)
+    return deleted
 
-    # 先看索引里有没有东西，再决定要不要付 embedding —— 缓存空了以后第一条查询
-    # 不该白调一次外部接口（一次就是 150ms 起的网络往返）。
-    from starforge.core import store as _store
 
-    idx = _qa_index(_qa_state["dims"] or _store.DIM)
-    if idx is not None:
-        try:
-            if int((idx.info() or {}).get("num_docs") or 0) == 0:
-                return None
-        except Exception:
-            pass
-
-    if idx is None:
-        return _qa_get_scan(user_id, query, threshold)
-
+def warn_if_eviction_unsafe() -> None:
+    r = _get_redis()
+    if r is None:
+        return
     try:
-        emb = _embed(query)
-    except Exception:
-        return None
+        policy = str(r.config_get("maxmemory-policy").get("maxmemory-policy", ""))
+        maxmem = int(r.config_get("maxmemory").get("maxmemory", 0))
+        if not maxmem:
+            logger.warning("Redis 缓存未设置 maxmemory，内存增长没有上限")
+        elif policy == "noeviction":
+            logger.warning("Redis 缓存使用 noeviction，达到 %.0fMiB 后写入会失败", maxmem / 1048576)
+        if shared_instance() and policy != "noeviction":
+            logger.warning("Redis 缓存与会话共享实例，%s 也可能淘汰带 TTL 的会话；"
+                           "需要可靠保留会话时请分别配置 REDIS_CACHE_URL 与 REDIS_CHECKPOINT_URL", policy)
+    except Exception as exc:
+        logger.debug("Redis 配置自检不可用（%s）", type(exc).__name__)
 
+
+def diagnostics() -> dict:
+    result = {"metrics": metrics_snapshot(), "shared_with_checkpoints": shared_instance()}
+    r = _get_redis()
+    if r is None:
+        return {**result, "redis": {"available": False}}
     try:
-        from redisvl.query import VectorQuery
-        from redisvl.query.filter import Tag
-
-        hits = idx.query(VectorQuery(
-            vector=emb, vector_field_name="emb",
-            # 必须显式要 `ref`：默认只回分数，拿不到正文指针
-            return_fields=["ref"],
-            filter_expression=Tag("user") == user_id,
-            return_score=True, num_results=1,
-        ))
-    except Exception:
-        logger.warning("问答缓存向量检索失败，退回全表扫描", exc_info=True)
-        return _qa_get_scan(user_id, query, threshold)
-
-    if not hits:
-        return None
-    hit = hits[0]
-    # COSINE 距离 = 1 - 余弦相似度
-    sim = 1.0 - float(hit.get("vector_distance", 1.0))
-    if sim < threshold:
-        return None
-    raw = r.get(hit.get("ref") or "")
-    if raw is None:
-        # 索引指针还在、正文已过期或被删：当 miss，顺手清掉这条指针
-        try:
-            idx.drop_documents([hit["id"]])
-        except Exception:
-            pass
-        return None
-    try:
-        data = json.loads(raw)
-    except Exception:
-        return None
-    return {**data, "sim": sim}
+        pipe = r.pipeline(transaction=False)
+        for section in ("memory", "persistence", "stats"):
+            pipe.info(section)
+        memory, persistence, stats = pipe.execute()
+        result["redis"] = {"available": True, **{
+            name: source.get(name) for source, names in (
+                (memory, ("used_memory", "maxmemory", "maxmemory_policy")),
+                (persistence, ("aof_enabled", "aof_last_write_status", "rdb_last_bgsave_status")),
+                (stats, ("evicted_keys", "expired_keys")),
+            ) for name in names
+        }}
+        idx = _index_state.get("index")
+        if idx is not None:
+            info = idx.info()
+            result["index"] = {k: info.get(k) for k in
+                               ("num_docs", "indexing", "hash_indexing_failures", "vector_index_sz_mb")}
+    except Exception as exc:
+        cache_error(exc)
+        result["redis"] = {"available": False, "error": type(exc).__name__}
+    return result

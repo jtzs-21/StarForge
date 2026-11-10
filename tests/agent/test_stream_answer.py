@@ -177,6 +177,34 @@ def test_one_tool_call_yields_exactly_one_status():
     events = asyncio.run(_collect([_progress("search_web")]))
     assert sum(1 for ev in events if "搜索" in (ev.get("status") or "")) == 1, f"{events}"
 
+
+def test_parallel_tool_progress_preserves_call_identity():
+    events = asyncio.run(_collect([
+        _part(("researcher:1",), "custom", {
+            "progress": "tool_start", "name": "search_web", "id": "call-a",
+        }),
+        _part(("researcher:1",), "custom", {
+            "progress": "tool_result", "name": "search_web", "id": "call-a", "content": "- 资料",
+        }),
+    ]))
+    start = next(ev["tool_start"] for ev in events if "tool_start" in ev)
+    result = next(ev["tool_result"] for ev in events if "tool_result" in ev)
+    assert start["id"] == result["id"] == "call-a"
+    assert start["label"] == "联网搜索"
+    assert result["ok"] is True
+
+
+def test_tool_exception_progress_is_failed_without_leaking_details():
+    events = asyncio.run(_collect([
+        _part(("researcher:1",), "custom", {
+            "progress": "tool_result", "name": "fetch_web_page", "id": "call-b", "ok": False,
+        }),
+    ]))
+    result = next(ev["tool_result"] for ev in events if "tool_result" in ev)
+    assert result["ok"] is False
+    assert result["id"] == "call-b"
+    assert result["summary"] == "失败"
+
 # ── 多部分请求：中间专家正文压制，只流合成答案 ──────────────────────────
 #
 # **真实形状是实测出来的**（迁移到 subagents pattern 之后变了）：

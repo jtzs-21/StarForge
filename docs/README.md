@@ -28,7 +28,9 @@
 
 根目录还有三份**总纲类**文档（不属于快照，会随代码更新）：
 
-- `agent-eval.md` / `agent-eval-v2.md` —— 测评体系说明`n- `code-comment-policy.md` —— 源代码注释边界
+- `agent-eval-native.md` —— 当前测评入口、原生能力、结果字段与 CI 门禁
+- `agent-eval.md` / `agent-eval-v2.md` —— 测评业务断言与题集说明
+- `code-comment-policy.md` —— 源代码注释边界
 - `memory-system.md` —— 记忆系统设计
 
 ## 2026-09-15 的目录重构

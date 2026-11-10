@@ -1,7 +1,8 @@
 import { computed, reactive } from 'vue'
 import { askStream, deleteThread, threadsExist } from './api'
 import { emptyStats } from './types'
-import type { Message, Session, ToolResult } from './types'
+import type { Message, Session } from './types'
+import { createProgress, finishProgress, updateProgress } from './utils/progress'
 
 const LS_KEY = 'starforge_sessions'
 const THREAD_KEY = 'starforge_thread'
@@ -37,26 +38,12 @@ export const state = reactive({
   stopped: false,
   /** 当前这一轮是否已经收到过正文（没收够之前显示状态行而不是空气泡） */
   hasContent: false,
-  /** 正文到达前的进度提示 */
-  status: '',
   /**
    * 输入框里的草稿。
    * 放在 store 而不是 ChatInput 的局部 ref：欢迎页的示例问题要能把它填进去，
    * 那是另一个组件。不直接发送 —— 这些是真会联网的查询，点错一下代价不小。
    */
   draft: '',
-  /**
-   * 本轮已跑完的工具结果（临时进度，不持久化）。
-   * 用列表而不是复用一行 status：一次回答可能搜好几轮，只显示最后一条会丢掉
-   * "三次抓取里挂了两次"这个信息 —— 而搜索失败在界面上可见，正是它存在的理由。
-   */
-  toolLines: [] as ToolResult[],
-  /**
-   * 本轮专家的思考增量累加（临时进度，不持久化 —— 与 toolLines 同一生命周期）。
-   * 只在流式期显示：正文一开始，thinking 气泡整个消失，这段也随之不可见。
-   * 不进 Message / persist()：DeepSeek 思考动辄数千字，存进 localStorage 会明显膨胀。
-   */
-  thinking: '',
   /**
    * 正在"打印为 PDF"的那条消息下标（见 utils/export.ts）。
    * 放在 store 而不是让打印函数去 querySelector：渲染逻辑才是"第几条对应哪个节点"
@@ -86,7 +73,10 @@ function persist(): void {
     }
   }
   try {
-    localStorage.setItem(LS_KEY, JSON.stringify(state.sessions))
+    // 处理详情只在本次页面会话中保留，原始思考不进入浏览器持久存储。
+    localStorage.setItem(LS_KEY, JSON.stringify(state.sessions.map(s => ({
+      ...s, messages: s.messages.map(({ progress: _progress, ...message }) => message),
+    }))))
   } catch {
     // 配额满（或隐私模式）就放弃这次持久化——不该因为存不下而让界面崩掉
   }
@@ -177,9 +167,6 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
   let completed = false
   state.stopped = false
   state.hasContent = false
-  state.status = '正在分析你的问题…'
-  state.toolLines = []
-  state.thinking = ''
 
   // 本轮计时：首 token 等待从**请求发出的那一刻**算起（含检索/路由），
   // 那才是用户实际等的时间 —— 从第一个字算起会把最煎熬的那段排除掉。
@@ -191,7 +178,8 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
   // 先占位再更新：占位消息也要经 reactive 代理读写，
   // 直接改本地原始对象不会触发视图更新（reactive 是 Proxy，不追踪原对象）。
   const idx = s.messages.length
-  s.messages.push({ role: 'assistant', content: '', ts: Date.now() })
+  s.messages.push({ role: 'assistant', content: '', ts: Date.now(), progress: createProgress() })
+  const progress = s.messages[idx].progress!
   let pendingText = ''
   let renderTimer: ReturnType<typeof setTimeout> | undefined
   function flushText(): void {
@@ -234,9 +222,11 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
     }
     for await (const f of askStream(text, s.id, abortC.signal,
       history?.map(({ role, content }) => ({ role, content })))) {
+      updateProgress(progress, f)
       if (f.done) {
         flushText()
         if (typeof f.answer !== 'string') throw new Error('服务器缺少最终回答')
+        state.hasContent = true
         // **自愈式收尾**：`done.answer` 是权威版，但绝不整段瞬时替换 ——
         // 服务端没流够就接着打字补完（用户看到的永远是打字机，不是"整段蹦"）。
         const target = f.answer
@@ -263,12 +253,9 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
       }
       if (f.reset) {
         flushText()
-        // 重规划：上一版作废。清空已显示的内容、工具行与思考，从零重来。
+        // 正文重来，已执行的工具仍保留在处理详情中。
         s.messages[idx].content = ''
-        state.toolLines = []
-        state.thinking = ''
         state.hasContent = false
-        state.status = f.reset
       } else if (f.delta) {
         if (!ttftSeen) {          // 只记首个正文帧：均值要的是"多久见到第一个字"
           ttftSeen = true
@@ -287,20 +274,8 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
         // 一批工具的总耗时（服务端按批算好了才发，并行不会重复计）
         st.toolMs += f.tool_time
       } else if (f.tool_result) {
-        state.status = ''      // 有具体结果了，把上位那句"正在搜…"撤掉
         st.steps++
         st.toolCalls++
-        state.toolLines.push(f.tool_result)
-      } else if (f.thinking) {
-        // 思考**增量**，累加（SDK 每个 chunk 只装自己那段）。
-        // **不置 hasContent** —— 一置位，thinking 气泡整个消失（它的 v-if 是
-        // streaming && !hasContent），思考内容自己也跟着没了。
-        // 也不改 state.status：思考不是"还在等什么"的进度文案，
-        // 而且 status 分支带 !hasContent 门，两者职责不同。
-        state.thinking += f.thinking
-      } else if (f.status && !state.hasContent) {
-        // 只在尚无正文时展示：status 说的是"还在等什么"，等到正文出现它就没意义了
-        state.status = f.status
       } else if (f.error) {
         state.hasContent = true
         s.messages[idx].error = f.error
@@ -322,12 +297,11 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
     }
   } finally {
     flushText()
+    finishProgress(progress, state.stopped ? 'stopped' : s.messages[idx].error || !completed ? 'error' : 'complete')
     state.streaming = false
     state.streamingThreadId = ''
     state.stopped = false
     state.hasContent = false
-    state.status = ''
-    state.thinking = ''    // 几十 KB 的思考不该留在内存里跨轮累积
     abortC = null
     s.ts = Date.now()
     // 这一轮成功到达后端 → 检查点已重新写上，"上下文已过期"不再成立，撤掉标记。

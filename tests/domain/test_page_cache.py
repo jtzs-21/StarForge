@@ -6,19 +6,7 @@ import starforge.core.cache as C
 from starforge.tools import web_tools as W
 
 
-class _FakeRedis:
-    """够用的 dict 替身：get / set（带 ex）。"""
-
-    def __init__(self):
-        self.data: dict[str, str] = {}
-        self.set_calls: list[tuple[str, int | None]] = []
-
-    def get(self, key):
-        return self.data.get(key)
-
-    def set(self, key, value, ex=None):
-        self.data[key] = value
-        self.set_calls.append((key, ex))
+from tests.redis_fakes import FakeRedis as _FakeRedis
 
 
 @pytest.fixture
@@ -69,7 +57,7 @@ class _Result:
 def test_search_caches_each_result_by_url(monkeypatch):
     """DeepSeek 搜索自带正文 —— 按 URL 存一份，后续抓同一链接就不用再走网络。"""
     written: list[tuple[str, str]] = []
-    monkeypatch.setattr(W, "page_set", lambda url, text, src: written.append((url, src)))
+    monkeypatch.setattr(W, "page_set_many", lambda pages: written.extend((url, src) for url, text, src in pages))
     monkeypatch.setattr(W, "semantic_get", lambda q: None)
     monkeypatch.setattr(W, "semantic_set", lambda *a, **kw: None)
     monkeypatch.setattr(W, "_provider", lambda builder, key: type(
@@ -154,3 +142,16 @@ def test_fetch_reuses_the_body_the_search_already_brought_back(monkeypatch):
     out = W.fetch_web_page.func("https://a.example/1")
 
     assert "搜索带回来的正文" in out, out[:80]
+
+
+def test_search_excerpt_never_overwrites_fetched_body(redis):
+    url = "https://a.example/full"
+    C.page_set(url, "完整正文", "fetch")
+    C.page_set(url, "搜索节选", "search")
+    assert C.page_get(url)["text"] == "完整正文"
+
+
+def test_pages_are_written_in_bounded_batches(redis):
+    C.page_set_many((f"https://a.example/{i}", "正文", "search") for i in range(300))
+    assert len(redis.data) == 300 and len(redis.batches) == 3
+    assert max(redis.batches) <= C._BATCH_SIZE

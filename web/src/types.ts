@@ -19,6 +19,32 @@ export interface Message {
   error?: string
   /** 用户自己按了停止 */
   stopped?: boolean
+  /** 本次打开页面期间的处理详情；不写入 localStorage。 */
+  progress?: ResponseProgress
+}
+
+export interface ProgressTool {
+  id?: string
+  name: string
+  label: string
+  activity?: string
+  status: 'running' | 'success' | 'failed' | 'interrupted'
+  summary?: string
+  startedAt: number
+  endedAt?: number
+}
+
+export interface ResponseProgress {
+  startedAt: number
+  lastEventAt: number
+  firstContentAt?: number
+  endedAt?: number
+  outcome: 'running' | 'complete' | 'stopped' | 'error'
+  status: string
+  stages: { label: string; at: number }[]
+  tools: ProgressTool[]
+  thinking: string
+  thinkingTruncated: boolean
 }
 
 export interface Session {
@@ -83,18 +109,14 @@ export function emptyStats(): UsageStats {
  * SSE 帧。服务端每次 yield 一个。
  *
  * 三种帧的区别是**生命周期**，不是措辞：
- * - status：临时进度（"正在联网搜索…"）。只在尚无正文时展示，正文一开始就被丢弃，
- *   因为它描述的是"还在等什么"，等到了就没意义了。
+ * - status / tool_start：当前阶段及工具开始；按调用 ID 跟踪并行任务。
  * - delta：回答正文，逐帧累加。
  * - notice：**附在回答末尾的说明**（如"本轮未取得外部来源"）。必须保留 ——
  *   它描述的是这条回答本身的性质，正文流完之后才产生，用 status 会被前端静默丢掉。
  * - tool_result：某个工具**跑完之后**的结果（成功/失败 + 一行摘要）。与 status 分开，
- *   是因为"正在搜"和"搜到了没有"是两件事：原先只有前者，搜索失败在界面上完全不可见，
- *   用户只看到一个没有来源的回答，看不出是搜索挂了。与 status 一样是临时进度，不持久化。
- * - thinking：专家的思考增量（DeepSeek reasoning_content）。**只在流式期展示**：
- *   不持久化（动辄数千字，存进 localStorage 会明显膨胀），正文一开始它就随
- *   thinking 气泡一起消失（气泡的 v-if 是 streaming && !hasContent）。注意它是
- *   **增量**不是全量 —— SDK 每个 chunk 只装自己那段，前端用 `+=` 累加。
+ *   是因为"正在搜"和"搜到了没有"是两件事。结果保留在本次页面的处理详情中，不持久化。
+ * - thinking：专家的思考增量（DeepSeek reasoning_content）。默认折叠，限制长度，
+ *   仅在本次页面的处理详情中保留，不持久化。SDK 每个 chunk 只装自己那段。
  * - usage：一次模型调用的用量。**推送时机与正文无关**（agent 可能调好几次模型），
  *   所以既不是进度也不是正文 —— 它是"这次回答花了多少"的账，逐次累加。
  * - tool_time：**一批**工具跑完的总耗时（毫秒）。一批 = 一次模型调用同时派发出的
@@ -107,6 +129,7 @@ export interface StreamFrame {
   answer?: string
   request_id?: string
   status?: string
+  tool_start?: { id?: string; name: string; label: string; status: string }
   delta?: string
   /**
    * 丢弃已显示的正文，重新开始（有界重规划触发了重写）。
@@ -123,6 +146,7 @@ export interface StreamFrame {
 }
 
 export interface ToolResult {
+  id?: string
   name: string
   label: string
   ok: boolean

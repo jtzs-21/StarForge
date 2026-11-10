@@ -1,4 +1,5 @@
 from dotenv import load_dotenv
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 load_dotenv()
@@ -23,6 +24,19 @@ class Settings(BaseSettings):
     apihz_id: str = ""
     apihz_key: str = ""
     redis_url: str = "redis://localhost:6379"
+    redis_cache_url: str = ""
+    redis_checkpoint_url: str = ""
+    redis_connect_timeout: float = Field(default=0.5, gt=0)
+    redis_cache_timeout: float = Field(default=1.0, gt=0)
+    redis_checkpoint_timeout: float = Field(default=3.0, gt=0)
+    redis_retry_cooldown: float = Field(default=5.0, gt=0)
+    redis_max_connections: int = Field(default=64, ge=1)
+    redis_cache_namespace: str = Field(default="starforge:cache:v2", pattern=r"^[A-Za-z0-9:_-]+$")
+    redis_cache_version: str = "1"
+    cache_vector_dimensions: int = Field(default=1024, ge=1)
+    search_lease_seconds: float = Field(default=60.0, ge=3)
+    search_wait_seconds: float = Field(default=30.0, gt=0)
+    redis_coordination_enabled: bool = True
     judge_api_key: str = ""
     judge_base_url: str = "https://api.xiaomimimo.com/v1"
     judge_model: str = "mimo-v2.6-flash"
@@ -42,7 +56,7 @@ class Settings(BaseSettings):
     # 团队节点多久没产出就判卡死（秒）：流式出字/工具返回都会刷新它。
     team_idle_timeout_seconds: float = 180.0
 
-    max_concurrent_asks: int = 8
+    max_concurrent_asks: int = Field(default=8, ge=1)
 
     # LangSmith 追踪：默认关。开启时只上传结构与时序，正文已被脱敏回调挡掉。
     langsmith_tracing: bool = False
@@ -50,6 +64,14 @@ class Settings(BaseSettings):
 
     checkpoint_ttl_minutes: int = 30 * 24 * 60
     checkpoint_keep_last: int = 2
+
+    @property
+    def cache_redis_url(self) -> str:
+        return self.redis_cache_url or self.redis_url
+
+    @property
+    def checkpoint_redis_url(self) -> str:
+        return self.redis_checkpoint_url or self.redis_url
 
     def validate_web(self) -> list[str]:
         """Web 启动前的配置自检：核心必填缺失直接报错；可选能力缺失返回 warning 文案。"""

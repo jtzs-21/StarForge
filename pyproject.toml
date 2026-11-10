@@ -24,6 +24,7 @@ dependencies = [
     "pyyaml>=6.0",
     "rapidfuzz>=3.14.6",
     "redis>=8.1.0",
+    "redisvl>=0.31.0,<0.32",
     "rich>=15.0.0",
     "skyfield>=1.55",
     "skyfield-data>=7.0.0",
@@ -46,5 +47,11 @@ default = true
 
 [dependency-groups]
 dev = [
+    { include-group = "eval" },
     "pytest>=9.1.1",
+]
+eval = [
+    "agentevals>=0.0.9",
+    "langsmith>=0.14.17,<0.15",
+    "openevals>=0.2.2",
 ]

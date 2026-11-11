@@ -58,6 +58,15 @@ class Settings(BaseSettings):
 
     max_concurrent_asks: int = Field(default=8, ge=1)
 
+    context_history_chars: int = Field(default=16000, ge=1000)
+    context_summary_chars: int = Field(default=4000, ge=500)
+    context_memory_chars: int = Field(default=12000, ge=1000)
+    context_profile_chars: int = Field(default=2000, ge=200)
+    context_handoff_chars: int = Field(default=8000, ge=1000)
+    context_summary_trigger_chars: int = Field(default=24000, ge=2000)
+    context_summary_input_chars: int = Field(default=32000, ge=8000)
+    context_tool_trigger_tokens: int = Field(default=24000, ge=1000)
+
     # LangSmith 追踪：默认关。开启时只上传结构与时序，正文已被脱敏回调挡掉。
     langsmith_tracing: bool = False
     langsmith_project: str = "StarForge"

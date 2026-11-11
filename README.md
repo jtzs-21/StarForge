@@ -46,7 +46,7 @@ cd web && npm run dev     # 终端 2：Vite 5173，/api 自动代理到 8000
    ↓
 begin_turn（集中重置"按轮"通道 —— 一处归零，入口不用各记一遍）
    ↓
-summarize（≥10 轮时压缩历史）
+summarize（≥10 轮或历史超体量时分批压缩，保留最近两轮）
    ↓
 load_memory（统一检索：Redis 问答缓存 → Milvus 混合检索 → 搜索缓存）
    ↓
@@ -88,6 +88,10 @@ LangGraph 内建的 `Overwrite` 实现（见 `summarize_node`）—— 于是"�
 > 详见 [docs/2026-09-12-stage9-remove-evidence-gate.md](docs/2026-09-12-stage9-remove-evidence-gate.md)。
 
 ### 记忆系统
+
+上下文注入统一经过预算选择：历史优先保留最近问答，记忆与画像按完整条目选取，
+专家只接收自包含任务和有限背景。超预算资料通过原有工具按需补查；摘要失败保留原历史。
+预算配置、信任边界及观测事件见 [上下文工程](docs/context-engineering.md)。
 
 四层，职责不同：
 

@@ -180,7 +180,8 @@ def _build_middleware(enable_search: bool, route: str):
     return [
         ToolCallLimitMiddleware(tool_name="search_web", run_limit=SEARCH_LIMIT, exit_behavior="continue"),
         # 工具循环里旧的工具结果会一直堆在上下文里：超阈值就清掉最老的几轮，保留最近 3 个。
-        ContextEditingMiddleware(edits=[ClearToolUsesEdit(trigger=60000, keep=3)]),
+        ContextEditingMiddleware(edits=[ClearToolUsesEdit(
+            trigger=settings.context_tool_trigger_tokens, keep=3)]),
         # fetch 不再单独限次：提示词已说明「搜索结果自带正文」，抓取只在用户给链接时发生，
         # 再叠一层硬上限只会让正当的补抓被截断。
         *base,

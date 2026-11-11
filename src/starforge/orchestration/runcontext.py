@@ -15,3 +15,6 @@ class TeamContext:
     # 请求归属：专家图里的日志与追踪靠它挂回本轮。
     request_id: str = ""
     thread_id: str = ""
+    profiles: list[dict] | None = None
+    summary: str = ""
+    conversation: tuple[str, ...] = ()

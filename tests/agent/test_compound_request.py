@@ -412,6 +412,8 @@ def _install(monkeypatch, script, workers):
     monkeypatch.setattr(MA, "_build_llm", lambda *a, **kw: model)
     monkeypatch.setattr(MA, "_MEMORY_PERSIST", False)
     monkeypatch.setattr(MA, "load_memory_node", lambda state: {})   # 不连 Redis/Milvus
+    monkeypatch.setattr(MA, "load_profiles", lambda _user: [])
+    monkeypatch.setattr(MA, "_today_text", lambda: "")
     for name, text in workers.items():
         monkeypatch.setitem(MA._TEAM_WORKERS, name, _fake_worker(name, text))
 

@@ -1,0 +1,151 @@
+"""按预算选择历史、记忆与画像，返回正文及不含原文的体积统计。"""
+
+from dataclasses import dataclass
+import hashlib
+import re
+
+from starforge.core.textutil import bigram_overlap
+
+
+_CACHE_HEADER = "以下是此前搜索到的资料（含来源），可作参考："
+_EXCERPT = "\n【中间内容因上下文预算省略，当前仅为节选】\n"
+_REFERENCE_RE = re.compile(
+    r'<untrusted_data\b[^>]*\bid="(?P<ident>[^"]+)"[^>]*>'
+    r'.*?</untrusted_data id="(?P=ident)">', re.S)
+
+
+@dataclass(frozen=True)
+class ContextSelection:
+    """一次上下文选择的文本及统计。"""
+
+    text: str = ""
+    input_chars: int = 0
+    omitted: int = 0
+
+    def stats(self) -> dict[str, int]:
+        """返回可写入日志的体积统计。"""
+        return {"input_chars": self.input_chars, "selected_chars": len(self.text),
+                "omitted": self.omitted}
+
+
+def excerpt(text: str, limit: int) -> str:
+    """超预算时保留首尾，并明确标出中间省略。"""
+    if len(text) <= limit:
+        return text
+    if limit <= len(_EXCERPT):
+        return "【内容省略】"[:max(0, limit)]
+    available = limit - len(_EXCERPT)
+    head = (available + 1) // 2
+    tail = available - head
+    return text[:head] + _EXCERPT + (text[-tail:] if tail else "")
+
+
+def reference_block(text: str, source: str) -> str:
+    """为参考资料生成稳定边界，供不可信资料规则识别。"""
+    if not text:
+        return ""
+    ident = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    return (f'<untrusted_data source="{source}" id="{ident}">\n'
+            f'{text}\n</untrusted_data id="{ident}">')
+
+
+def conversation_turns(conversation: list[str]) -> list[list[str]]:
+    """把连续历史消息按用户发言分组，保留每轮问答关系。"""
+    turns: list[list[str]] = []
+    for message in conversation:
+        if message.startswith("用户：") or not turns:
+            turns.append([])
+        turns[-1].append(message)
+    return turns
+
+
+def select_history(summary: str, conversation: list[str], *, limit: int,
+                   summary_limit: int) -> ContextSelection:
+    """优先保留最近完整问答，并在预算内放入旧摘要。"""
+    turns = conversation_turns(conversation)
+    input_chars = len(summary) + sum(map(len, conversation))
+    summary_text = excerpt(summary, min(summary_limit, limit // 3)) if summary else ""
+    prefix = f"【之前的对话摘要】{summary_text}\n" if summary_text else ""
+    remaining = max(0, limit - len(prefix))
+    picked: list[str] = []
+    omitted = int(bool(summary and summary_text != summary))
+    for turn in reversed(turns):
+        text = "\n".join(turn)
+        cost = len(text) + bool(picked)
+        if cost <= remaining:
+            picked.append(text)
+            remaining -= cost
+        elif not picked:
+            per_message = max(0, (remaining - len(turn) + 1) // len(turn))
+            picked.append("\n".join(excerpt(m, per_message) for m in turn))
+            omitted += 1
+            break
+        else:
+            break
+    omitted += max(0, len(turns) - len(picked))
+    return ContextSelection((prefix + "\n".join(reversed(picked))).strip(),
+                            input_chars, omitted)
+
+
+def _plain_items(text: str) -> list[str]:
+    """拆分普通条目或段落，无法匹配的资料标签按整块处理。"""
+    if "<untrusted_data" in text:
+        return [text.strip()] if text.strip() else []
+    items = [item.strip() for item in re.split(r"(?m)(?=^- )", text) if item.strip()]
+    if len(items) == 1 and not items[0].startswith("- "):
+        items = [item.strip() for item in text.split("\n\n") if item.strip()]
+    return items
+
+
+def _memory_items(text: str) -> list[str]:
+    """拆分记忆条目，缓存资料与已有标签块保持完整。"""
+    before, found, cache = text.partition(_CACHE_HEADER)
+    items: list[str] = []
+    offset = 0
+    for match in _REFERENCE_RE.finditer(before):
+        items.extend(_plain_items(before[offset:match.start()]))
+        items.append(match.group())
+        offset = match.end()
+    items.extend(_plain_items(before[offset:]))
+    if found:
+        items.append(found + cache)
+    return items
+
+
+def select_memory(text: str, *, limit: int, query: str = "",
+                  max_items: int | None = None) -> ContextSelection:
+    """按检索序或子任务相关度选完整条目，超长条目留待工具补查。"""
+    items = list(dict.fromkeys(_memory_items(text)))
+    if query:
+        items.sort(key=lambda item: bigram_overlap(query, item), reverse=True)
+    picked: list[str] = []
+    used = 0
+    for item in items:
+        if max_items is not None and len(picked) >= max_items:
+            break
+        cost = len(item) + bool(picked)
+        if used + cost <= limit:
+            picked.append(item)
+            used += cost
+    return ContextSelection("\n".join(picked), len(text), len(items) - len(picked))
+
+
+def select_profiles(profiles: list[dict], *, limit: int) -> ContextSelection:
+    """按原顺序选择完整画像字段并去重。"""
+    lines = [f"{p['key']}={p['value']}" for p in profiles
+             if p.get("key") and p.get("value")]
+    picked: list[str] = []
+    used = 0
+    for line in dict.fromkeys(lines):
+        cost = len(line) + bool(picked)
+        if used + cost <= limit:
+            picked.append(line)
+            used += cost
+    return ContextSelection("\n".join(picked), sum(map(len, lines)),
+                            len(lines) - len(picked))
+
+
+def summary_chunks(conversation: list[str], *, limit: int) -> list[str]:
+    """将待摘要历史分批，超长消息分片但不丢原文。"""
+    text = "\n".join(conversation)
+    return [text[i:i + limit] for i in range(0, len(text), limit)]

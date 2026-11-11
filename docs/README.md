@@ -32,6 +32,7 @@
 - `agent-eval.md` / `agent-eval-v2.md` —— 测评业务断言与题集说明
 - `code-comment-policy.md` —— 源代码注释边界
 - `memory-system.md` —— 记忆系统设计
+- `context-engineering.md` —— 上下文预算、历史压缩与专家交接
 
 ## 2026-09-15 的目录重构
 

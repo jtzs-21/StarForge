@@ -14,6 +14,7 @@ from langchain.agents.middleware import (
 from langchain_deepseek import ChatDeepSeek
 
 from starforge.config import settings
+from starforge.orchestration.chatbot_model import ChatbotDeepSeek
 from starforge.middleware.logger import make_model_log, tool_monitor, usage_log
 from starforge.middleware.safety import safety_middleware
 from starforge.sources.memory import DURABLE_ONLY_RULE
@@ -91,7 +92,7 @@ def _build_llm(thinking: bool = True) -> ChatDeepSeek:
     if hit is not None and hit[0] is loop:
         return hit[1]
     extra = {} if thinking else {"extra_body": {"thinking": {"type": "disabled"}}}
-    model = ChatDeepSeek(
+    model = ChatbotDeepSeek(
         model=settings.deepseek_model,
         api_key=settings.deepseek_api_key,
         temperature=0.3,

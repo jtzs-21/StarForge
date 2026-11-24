@@ -39,6 +39,7 @@ from typing_extensions import NotRequired
 
 from starforge.orchestration import jev_router
 from starforge.orchestration.runcontext import TeamContext
+from starforge.orchestration.chatbot_model import session_title, with_session_title
 from starforge.orchestration.context import (
     ContextSelection, conversation_turns, excerpt, reference_block,
     select_history, select_memory, select_profiles, summary_chunks,
@@ -123,6 +124,8 @@ class AgentState(BaseModel):
     declared_parts: int = 0
     route_hint: Annotated[dict, UntrackedValue(dict)] = Field(default_factory=dict)
     safety_verdict: str = ""
+    session_title: str = ""
+    session_title_source: str = ""
 
 
 class TeamState(LibraryAgentState):
@@ -273,6 +276,7 @@ class WorkerState(LibraryAgentState):
     summary: NotRequired[str]
     conversation: NotRequired[list[str]]
     profiles: NotRequired[list[dict]]
+    generate_title: NotRequired[bool]
 
 
 def _own_messages(messages: list) -> list:
@@ -418,7 +422,11 @@ class _TeamContext(AgentMiddleware):
         # 星官体系、没有具体答案）。业界（Claude memory tool / mem0 / Letta）都把记忆
         # 当上下文、保留全部工具，从不"因为记忆命中就摘搜索"。记忆够用就直接答，
         # 不够/需查证就联网 —— 由提示词引导，不由工具集硬禁。
-        return request.override(messages=messages, tools=request.tools)
+        updates = {"messages": messages, "tools": request.tools}
+        if state.get("generate_title") and self._prefix_fn is not _prefix_refuse:
+            model = getattr(request, "model", None)
+            updates["model"] = with_session_title(model, True, has_tools=bool(request.tools))
+        return request.override(**updates)
 
     def wrap_model_call(self, request, handler):
         return handler(self._rewrite(request))
@@ -1271,6 +1279,7 @@ async def _run_expert(worker: str, task: str, context: str = "",
             "user_id": ctx.user_id,
             "memory_text": context,
             "memory_high": from_memory,
+            "generate_title": ctx.generate_title and worker != "safety_guard",
             **({"profiles": ctx.profiles} if ctx.profiles is not None else {}),
             **({"summary": ctx.summary, "conversation": list(ctx.conversation)}
                if worker == "chatbot" else {}),
@@ -1287,6 +1296,10 @@ async def _run_expert(worker: str, task: str, context: str = "",
         name = getattr(m, "name", "") or ""
         if name:
             ctx.used_tools.add(name)
+    final_message = out["messages"][-1]
+    title = session_title(final_message)
+    if ctx.generate_title and title and not getattr(final_message, "tool_calls", None):
+        ctx.titles.append(title)
     return (out["messages"][-1].content or "").strip()
 
 
@@ -1567,7 +1580,8 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
                       thread_id=state.thread_id,
                       profiles=profiles,
                       summary=state.summary,
-                      conversation=tuple(state.conversation))
+                      conversation=tuple(state.conversation),
+                      generate_title=not state.conversation and not state.summary)
     result = await _team_graph.ainvoke(
         {
             "messages": [{"role": "user", "content": state.request}],
@@ -1599,6 +1613,8 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
         "declared_parts": _declared_parts_of(records),
         "used_tools": sorted(ctx.used_tools),
         "answer": _supervisor_final(messages),
+        "session_title": ctx.titles[0] if len(records) == 1 and ctx.titles else state.session_title,
+        "session_title_source": state.request if len(records) == 1 and ctx.titles else state.session_title_source,
     }
 
 
@@ -1644,20 +1660,23 @@ def _merge_sources(parts: list[str]) -> list[str]:
 async def compose_node(state: AgentState) -> dict:
     """把团队跑出来的结果整理成**一份**给用户看的答案。"""
     parts = list(state.subtask_answers)
+    titles: list[str] = []
     if len(parts) <= 1:
         answer = (parts[0] if parts else "").strip() or state.answer.strip()
     else:
-        answer = await _synthesize(state, parts)
+        answer = await _synthesize(state, parts, titles)
     if not answer:
         logger.warning("[compose] 最终答案为空，使用兜底文案")
         answer = "抱歉，这一轮没有生成出有效回答。请再试一次，或把问题说得更具体一些。"
     return {
         "answer": answer,
         "conversation": [f"用户：{state.request}", f"助手：{answer}"],
+        "session_title": titles[0] if titles else state.session_title,
+        "session_title_source": state.request if titles else state.session_title_source,
     }
 
 
-async def _synthesize(state: AgentState, parts: list[str]) -> str:
+async def _synthesize(state: AgentState, parts: list[str], titles: list[str] | None = None) -> str:
     """多部分答案的合成（唯一一次额外的 LLM 调用）。"""
     blocks = []
     for i, text in enumerate(parts):
@@ -1672,10 +1691,15 @@ async def _synthesize(state: AgentState, parts: list[str]) -> str:
     # **必须流式**：这是复合题唯一一次正文产出，用 ainvoke 的话前端只能等
     # 整段生成完、一次性蹦出来（用户看到的正是"最终答案非流式"）。
     chunks: list[str] = []
-    async for piece in _build_llm(thinking=False).astream(prompt):
+    model = with_session_title(_build_llm(thinking=False),
+                               not state.conversation and not state.summary)
+    async for piece in model.astream(prompt):
         text = getattr(piece, "content", "") or ""
         if text:
             chunks.append(text)
+        title = session_title(piece)
+        if title and titles is not None:
+            titles[:] = [title]
     answer = "".join(chunks).strip()
     if not answer:
         logger.warning("[compose] 合成输出为空，退回各部分的直接拼接")
@@ -2249,7 +2273,10 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     # 与流出去的 delta 可能有出入（多部分合成/总指挥直答），以前端拿到的最终版为准。
     final_answer = format_review(str(_final.get("answer") or ""),
                                  _final.get("review_comment", ""), bool(_final.get("review_pass")))
-    yield {"done": True, "answer": final_answer, "request_id": request_id}
+    final_event = {"done": True, "answer": final_answer, "request_id": request_id}
+    if _final.get("session_title") and _final.get("session_title_source"):
+        final_event.update(title=_final["session_title"], title_source=_final["session_title_source"])
+    yield final_event
 
     logger.info("[stream][request=%s][thread=%s] 本轮结束：服务端首字 %s / 整轮 %.2fs",
                 request_id, display_thread(thread_id),

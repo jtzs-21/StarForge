@@ -86,6 +86,14 @@ async def _collect(events, final=None, request="问题"):
         out.append(ev)
     return out
 
+
+def test_final_frame_preserves_the_original_question_for_automatic_title():
+    events = asyncio.run(_collect([], final={"answer": "正文", "session_title": "木星的卫星",
+                                            "session_title_source": "介绍木星的卫星"}))
+    assert events[-1]["done"] is True
+    assert events[-1]["title"] == "木星的卫星"
+    assert events[-1]["title_source"] == "介绍木星的卫星"
+
 def _text(events):
     return "".join(ev["delta"] for ev in events if ev.get("delta"))
 

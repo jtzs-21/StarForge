@@ -54,6 +54,8 @@ class AskEvent(BaseModel):
     error: str | None = Field(None, description="本轮错误；前端收到即停止")
     answer: str | None = Field(None, description="最终回答（随 done 帧发出）")
     request_id: str | None = Field(None, description="本轮请求 id")
+    title: str | None = Field(None, description="首次回答生成的会话标题")
+    title_source: str | None = Field(None, description="生成该标题的原始问题")
     done: bool | None = Field(None, description="本轮正常结束的标记")
     tool_time: float | None = Field(None, description="工具耗时（毫秒）")
     tool_result: ToolResultEvent | None = Field(None, description="工具执行结果")

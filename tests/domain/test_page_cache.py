@@ -144,6 +144,33 @@ def test_fetch_reuses_the_body_the_search_already_brought_back(monkeypatch):
     assert "搜索带回来的正文" in out, out[:80]
 
 
+def test_repeated_cloud_fetch_reuses_the_successful_body(redis, monkeypatch):
+    """同一链接重复读取，云端成功结果也应复用，且正文及安全包装一致。"""
+    import httpx
+
+    calls = []
+    url = "https://cloud-cache.example/article"
+    monkeypatch.setattr(W, "_local_dead_hosts", {})
+    monkeypatch.setattr(W, "_cloud_is_dead", lambda: False)
+
+    def local_failure(url):
+        raise httpx.ConnectError("synthetic local failure")
+
+    def cloud(url):
+        calls.append(url)
+        return "同一篇网页的完整正文"
+
+    monkeypatch.setattr(W, "fetch_text", local_failure)
+    monkeypatch.setattr(W, "fetch_via_cloud", cloud)
+    first = W.fetch_web_page.func(url)
+    second = W.fetch_web_page.func(url)
+    for result in (first, second):
+        assert "同一篇网页的完整正文" in result and result.startswith("<untrusted_data")
+    assert calls == [url], f"重复读取触发了 {len(calls)} 次云抓取"
+    assert C.page_get(url)["source"] == "fetch"
+    assert C.page_get(url)["text"] == "同一篇网页的完整正文"
+
+
 def test_search_excerpt_never_overwrites_fetched_body(redis):
     url = "https://a.example/full"
     C.page_set(url, "完整正文", "fetch")

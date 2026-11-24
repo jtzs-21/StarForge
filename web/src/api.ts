@@ -32,7 +32,7 @@ export function parseFrame(block: string): StreamFrame | null {
     throw new Error('服务器返回了无效的流式事件')
   }
   const obj = frame as Record<string, unknown>
-  for (const key of ['status', 'delta', 'thinking', 'notice', 'reset', 'error', 'answer', 'request_id']) {
+  for (const key of ['status', 'delta', 'thinking', 'notice', 'reset', 'error', 'answer', 'request_id', 'title', 'title_source']) {
     if (key in obj && typeof obj[key] !== 'string') throw new Error('流式事件字段类型错误：' + key)
   }
   if ('done' in obj && (obj.done !== true || typeof obj.answer !== 'string')) {

@@ -59,6 +59,9 @@ export interface Session {
    * 名字就成了指向不存在内容的陈旧副本。
    */
   title?: string
+  /** 自动标题只在首条问题仍与生成时一致时使用；手动名称优先。 */
+  autoTitle?: string
+  autoTitleSource?: string
 }
 
 /**
@@ -128,6 +131,8 @@ export interface StreamFrame {
   done?: boolean
   answer?: string
   request_id?: string
+  title?: string
+  title_source?: string
   status?: string
   tool_start?: { id?: string; name: string; label: string; status: string }
   delta?: string

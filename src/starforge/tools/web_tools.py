@@ -160,7 +160,9 @@ def fetch_web_page(url: str) -> str:
                 _mark_local_dead(host)
     if not _cloud_is_dead():
         try:
-            return wrap_untrusted(fetch_via_cloud(url), "page", url=url)
+            page_text = fetch_via_cloud(url)
+            page_set(url, page_text, "fetch")
+            return wrap_untrusted(page_text, "page", url=url)
         except Exception as cloud_exc:
             if is_quota_error(cloud_exc):
                 _mark_cloud_dead()

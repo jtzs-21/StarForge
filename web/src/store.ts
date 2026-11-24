@@ -238,6 +238,11 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
           await typeOut(target)
         }
         s.messages[idx].content = target                 // 兜底：最终一定一致
+        const first = s.messages.find(m => m.role === 'user')?.content
+        if (f.title?.trim() && f.title.length <= 80 && f.title_source === first) {
+          s.autoTitle = f.title.trim()
+          s.autoTitleSource = first
+        }
         state.hasContent = true
         completed = true
         continue
@@ -407,7 +412,7 @@ export function renameSession(id: string, title: string): void {
 }
 
 /**
- * 会话标题：优先用用户自定义的名字，回退到首条提问的截断。
+ * 会话标题：手动名称优先，其次使用与首条问题匹配的自动标题，最后截取提问。
  *
  * 回退值**不写回** `title` 字段 —— 它必须是每次现算的派生值。
  * 写回去的话，一旦首条消息被编辑重发或删除，名字就成了指向不存在内容的陈旧副本。
@@ -415,6 +420,7 @@ export function renameSession(id: string, title: string): void {
 export function sessionTitle(s: Session): string {
   if (s.title) return s.title
   const first = s.messages.find(m => m.role === 'user')?.content ?? '（空会话）'
+  if (s.autoTitle && s.autoTitleSource === first) return s.autoTitle
   return first.length > 26 ? first.slice(0, 26) + '…' : first
 }
 

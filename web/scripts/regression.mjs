@@ -112,6 +112,35 @@ function makeStore(overrides = {}) {
   })
 }
 
+test('automatic title persists, respects manual names and becomes stale after editing the question', async () => {
+  const question = '我最近开始对天文感兴趣，请介绍木星的卫星'
+  const store = makeStore({ async *askStream() {
+    yield { done: true, answer: '回答', title: '木星的卫星', title_source: question }
+  } })
+  await store.ask(question)
+  const session = store.curSession()
+  assert.equal(store.sessionTitle(session), '木星的卫星')
+  const saved = JSON.parse(localStorage.getItem('starforge_sessions'))[0]
+  assert.equal(saved.autoTitle, '木星的卫星')
+  assert.equal(saved.autoTitleSource, question)
+  store.renameSession(session.id, '我的观星笔记')
+  assert.equal(store.sessionTitle(session), '我的观星笔记')
+  store.renameSession(session.id, '')
+  assert.equal(store.sessionTitle(session), '木星的卫星')
+  session.messages[0].content = '改成询问火星'
+  assert.equal(store.sessionTitle(session), '改成询问火星')
+})
+
+test('stale automatic titles and malformed title frames are ignored or rejected', async () => {
+  const store = makeStore({ async *askStream() {
+    yield { done: true, answer: '回答', title: '旧问题标题', title_source: '旧问题' }
+  } })
+  await store.ask('新的问题')
+  assert.equal(store.sessionTitle(store.curSession()), '新的问题')
+  assert.throws(() => api.parseFrame('data: {"title":123}'))
+  assert.throws(() => api.parseFrame('data: {"title_source":[]}'))
+})
+
 test('new question after failure sends only successful history pairs', async () => {
   const calls = []
   const store = makeStore({ async *askStream(text, id, signal, history) {

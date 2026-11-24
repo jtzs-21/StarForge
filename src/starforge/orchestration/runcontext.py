@@ -18,3 +18,5 @@ class TeamContext:
     profiles: list[dict] | None = None
     summary: str = ""
     conversation: tuple[str, ...] = ()
+    generate_title: bool = False
+    titles: list[str] = field(default_factory=list)

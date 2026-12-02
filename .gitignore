@@ -9,10 +9,9 @@ wheels/
 # Virtual environments
 .venv
 
-# 本地配置和依赖锁
+# 本地配置
 .env
 /.env.example
-/uv.lock
 /compose.redis.yaml
 
 # 运行时数据：记忆库、日志、评测产物，全部集中在 data/ 下，一律不入库。

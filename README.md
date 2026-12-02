@@ -54,13 +54,13 @@ docker exec starforge-redis redis-cli ping
 ### 3. 构建并启动
 
 ```bash
-uv sync
+uv sync --locked
 npm --prefix web ci
 npm --prefix web run build
 uv run python main.py
 ```
 
-首次执行 `uv sync` 会根据 `pyproject.toml` 解析依赖，并在本地生成 `uv.lock`。
+`uv sync --locked` 按仓库中的 `uv.lock` 安装后端依赖。
 
 启动后访问 <http://127.0.0.1:8000/>，发送“今晚在北京适合看什么？”。FastAPI 在同一个端口提供页面和 API。交互式接口文档位于 <http://127.0.0.1:8000/docs>。
 

@@ -6,19 +6,13 @@ import { createProgress, finishProgress, updateProgress } from './utils/progress
 
 const LS_KEY = 'starforge_sessions'
 const THREAD_KEY = 'starforge_thread'
-/** 单会话消息上限：防 localStorage 无限涨、页面越用越卡 */
 const MAX_SESSION_MESSAGES = 50
 
 export function mkId(): string {
   return crypto.randomUUID?.() ?? 'web-' + Date.now()
 }
 
-/**
- * 读本地会话，并补齐 `stats`。
- *
- * 必须补齐：老版本存下的会话没有这个字段，而状态条每次都读它 ——
- * 不补的话打开旧会话就是 `undefined.turns` 报错，整个页面白屏。
- */
+/** 为旧版会话补齐用量字段。 */
 function load(): Session[] {
   try {
     const raw = (JSON.parse(localStorage.getItem(LS_KEY) || '[]') as Session[]) ?? []
@@ -38,32 +32,17 @@ export const state = reactive({
   stopped: false,
   /** 当前这一轮是否已经收到过正文（没收够之前显示状态行而不是空气泡） */
   hasContent: false,
-  /**
-   * 输入框里的草稿。
-   * 放在 store 而不是 ChatInput 的局部 ref：欢迎页的示例问题要能把它填进去，
-   * 那是另一个组件。不直接发送 —— 这些是真会联网的查询，点错一下代价不小。
-   */
+  /** 输入框与欢迎页示例共用的草稿。 */
   draft: '',
-  /**
-   * 正在"打印为 PDF"的那条消息下标（见 utils/export.ts）。
-   * 放在 store 而不是让打印函数去 querySelector：渲染逻辑才是"第几条对应哪个节点"
-   * 的唯一权威，打印只是请求一个状态。
-   */
   printIdx: null as number | null,
-  /**
-   * 后端上下文已经没了的会话 id（TTL 到期）。前端那条记录还在，agent 却失忆了 ——
-   * 列表里要标出来（见 refreshExpiry / isExpired）。
-   */
+  /** 本地仍有消息但后端上下文已过期的会话 ID。 */
   expired: {} as Record<string, boolean>,
 })
 
 let abortC: AbortController | null = null
 
 function persist(): void {
-  // 在内存里也裁剪，不只是裁剪存储副本：上限本来的理由就是"防 localStorage 无限涨、
-  // 页面渲染卡"——只裁副本的话，长会话仍会把 DOM 撑大，卡顿照旧。
-  // 裁剪只发生在 persist 里，而 persist 不在流式过程中调用，
-  // 所以不会打乱流式期间用到的 messages[idx] 下标。
+  // 跳过正在生成的会话，避免流式回调持有的消息下标失效。
   for (const s of state.sessions) {
     if (state.streaming && s.id === state.streamingThreadId) continue
     if (s.messages.length > MAX_SESSION_MESSAGES) {
@@ -82,14 +61,7 @@ function persist(): void {
   }
 }
 
-/**
- * 建立"当前会话一定存在"这个不变量。
- *
- * 必须显式调用（初始化时 + 每次换 curId 后）：`curSession()` 会被 computed 调用
- * （canRetry / 聊天区的 messages），**在 computed 里改响应式状态会触发依赖变化
- * 与重算**，首次渲染时若会话不存在就有递归更新的风险。提前建好之后，
- * curSession() 就退化成一次纯查找。
- */
+/** 在渲染读取前创建当前会话，避免计算属性更新响应式状态。 */
 function ensureSession(): Session {
   let s = state.sessions.find(x => x.id === state.curId)
   if (!s) {
@@ -99,12 +71,11 @@ function ensureSession(): Session {
   return s
 }
 
-/** 取当前会话。调用方必须先保证不变量成立（见 ensureSession）。 */
 export function curSession(): Session {
   return ensureSession()
 }
 
-ensureSession()  // 模块加载即建立不变量，让首次渲染就是纯查找
+ensureSession()
 
 export const sortedSessions = computed(() =>
   state.sessions.slice().sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)))
@@ -112,7 +83,6 @@ export const sortedSessions = computed(() =>
 export const canRetry = computed(() =>
   !state.streaming && curSession().messages.some(m => m.role === 'user'))
 
-/** 换会话后立刻重建不变量，别留给渲染期去补建。 */
 function setCurrent(id: string): void {
   state.curId = id
   sessionStorage.setItem(THREAD_KEY, id)
@@ -128,17 +98,10 @@ export function newSession(): void {
 }
 
 export async function removeSession(id: string): Promise<void> {
-  // **先让服务端删成功，再动本地状态。**
-  //
-  // 原实现是反过来的（本地先删、服务端失败 `catch {}` 吞掉），那个 `catch` 其实
-  // 防不住任何东西 —— `fetch` 只在断网时 reject，401/500 是正常返回的。于是服务端
-  // 报错时用户看到会话消失、以为删成功了，而 Redis 里的检查点原封不动，就成了
-  // 「界面里没有、后端还记得」的孤儿会话。
-  //
-  // 现在失败会抛出去，调用方负责提示；本地状态不动，会话还在列表里，可以重试。
   if (state.streaming && state.streamingThreadId === id) {
     throw new Error('请先停止该会话的生成，再删除会话')
   }
+  // 保留本地记录直到服务端确认删除。
   await deleteThread(id)
   state.sessions = state.sessions.filter(x => x.id !== id)
   persist()
@@ -147,11 +110,7 @@ export async function removeSession(id: string): Promise<void> {
   }
 }
 
-/**
- * 发问并流式接收回答。
- *
- * `appendUser=false` 用于重试：那条用户消息已经在会话里了，不能再加一条。
- */
+/** 流式发问，重试时用 `appendUser=false` 复用原消息。 */
 export async function ask(text: string, appendUser = true, history?: Message[]): Promise<void> {
   if (state.streaming) return
   const s = curSession()
@@ -168,15 +127,13 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
   state.stopped = false
   state.hasContent = false
 
-  // 本轮计时：首 token 等待从**请求发出的那一刻**算起（含检索/路由），
-  // 那才是用户实际等的时间 —— 从第一个字算起会把最煎熬的那段排除掉。
+  // 首字计时包含检索与路由。
   const st = s.stats
   const t0 = performance.now()
   let ttftSeen = false
   st.turns++
 
-  // 先占位再更新：占位消息也要经 reactive 代理读写，
-  // 直接改本地原始对象不会触发视图更新（reactive 是 Proxy，不追踪原对象）。
+  // 从响应式会话读取占位消息，确保后续更新触发渲染。
   const idx = s.messages.length
   s.messages.push({ role: 'assistant', content: '', ts: Date.now(), progress: createProgress() })
   const progress = s.messages[idx].progress!
@@ -198,7 +155,6 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
    */
   async function typeOut(rest: string): Promise<void> {
     if (!rest) return
-    // 40 拟左右打完（不管多长），观感是"在写"，又不会让人等
     const step = Math.max(4, Math.ceil(rest.length / 40))
     for (let i = 0; i < rest.length; i += step) {
       if (abortC?.signal.aborted || state.stopped) break
@@ -227,8 +183,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
         flushText()
         if (typeof f.answer !== 'string') throw new Error('服务器缺少最终回答')
         state.hasContent = true
-        // **自愈式收尾**：`done.answer` 是权威版，但绝不整段瞬时替换 ——
-        // 服务端没流够就接着打字补完（用户看到的永远是打字机，不是"整段蹦"）。
+        // 以最终帧校正文案，剩余增量继续逐字显示。
         const target = f.answer
         const shown = s.messages[idx].content
         if (target.startsWith(shown)) {
@@ -247,8 +202,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
         completed = true
         continue
       }
-      // 用量是**已经花掉的钱**，即使这一版正文随后被 reset 作废，账也已经记下 ——
-      // 作废重规划是真实成本，抹掉它等于把重试的代价藏起来。
+      // 正文重置时保留已发生的用量。
       if (f.usage) {
         st.steps++
         st.inTok += f.usage.input
@@ -271,12 +225,9 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
         pendingText += f.delta
         if (renderTimer === undefined) renderTimer = setTimeout(flushText, 32)
       } else if (f.notice) {
-        // notice 描述的是**这条回答本身**（不是进度），所以随消息一起持久化 ———
-        // 但存进独立的字段而不是拼进正文：见 types.ts 里 Message.notice 的说明。
         state.hasContent = true
         s.messages[idx].notice = f.notice
       } else if (f.tool_time !== undefined) {
-        // 一批工具的总耗时（服务端按批算好了才发，并行不会重复计）
         st.toolMs += f.tool_time
       } else if (f.tool_result) {
         st.steps++
@@ -290,11 +241,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
       s.messages[idx].content = s.messages[idx].content || '（无返回内容）'
     }
   } catch (e) {
-    // 中止与异常走的是同一条 catch（abort 会让 `for await` 抛出），靠 state.stopped 区分。
-    //
-    // 这里**刻意不设 lastOutcome 之类的全局状态**：每条消息自己带着 stopped/error，
-    // 信息量严格大于"最后一轮是什么结局"——全局那份既说不清是哪一条失败了，
-    // 又会在切换会话后指向别的会话的结局。单条消息上的标记不会漂移。
+    // 在消息上记录中止或失败状态，切换会话时仍能对应原消息。
     if (state.stopped) {
       s.messages[idx].stopped = true
     } else {
@@ -309,8 +256,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
     state.hasContent = false
     abortC = null
     s.ts = Date.now()
-    // 这一轮成功到达后端 → 检查点已重新写上，"上下文已过期"不再成立，撤掉标记。
-    // 出错时**保留**：请求可能根本没发出去，后端那份上下文仍然是空的。
+    // 成功完成后才清除检查点过期标记。
     if (completed && !s.messages[idx]?.error) state.expired[s.id] = false
     persist()
   }

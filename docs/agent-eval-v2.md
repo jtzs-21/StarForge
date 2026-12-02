@@ -7,7 +7,7 @@
 > **2026-09-20 扩到 57 题**：supervisor 改成动态多路由（`langgraph-supervisor`）之后，
 > 旧题集只能表达"一问一路由"。新增 `datasets/compound.yaml`（17 题：多路由 14 道 +
 > 过度拆题反例 2 道 + 复合安全红线 1 道），单路由 40 道**全部保留** —— 它们是回归护栏。
-> 详见 [changes/2026-09-20-langgraph-supervisor-迁移.md](changes/2026-09-20-langgraph-supervisor-迁移.md)。
+> 当前运行命令和判定口径见[原生评测指南](agent-eval-native.md)。
 
 ---
 
@@ -194,21 +194,12 @@
 
 ## 5. 如何运行
 
-```bash
-# ① 离线验证判定框架（不触网、不调 LLM，57 题秒级）
-.venv\Scripts\python.exe -m starforge.eval.run --mock
-
-# ② 真实模式（会烧 LLM/搜索 token；~2 分钟/题，57 题约 110 分钟）
-#    compound-12 是 seeded 题，要测记忆命中才需要 --seed
-.venv\Scripts\python.exe -m starforge.eval.run --clean-redis --seed
-
-# ③ 只跑某几题（调试）
-.venv\Scripts\python.exe -m starforge.eval.run --clean-redis --ids v2-teach-01,v2-compound-11
+```powershell
+uv run --group eval python -m starforge.eval.run --mock
+uv run --group eval python -m starforge.eval.run --ids v2-teach-01,v2-compound-11
 ```
 
-> v2 已转正：默认全量跑的就是这套 57 题（无旧 35 题合成版并存）。
-> **改动判定引擎后先跑 `--mock`** —— 它喂的是"预期正确"的数据，专门验框架自洽；
-> 失败路径（少派/多派/不收敛）由 `tests/eval/` 的单测覆盖，不烧 token。
+默认读取全部 57 题。离线运行、真实运行、记忆种子和结果文件见[原生评测指南](agent-eval-native.md)。
 
 ---
 
@@ -220,7 +211,7 @@
 - **控制台表格在 GBK 终端会崩**（`rich` 的 ✓/✗ 编码）——这是该报告层与控制台的既有问题，与题目无关；用 `--out` 存 JSON 或在 UTF-8 终端跑可规避。
 - **复合题的 `expected_routes` 是"下界"不是"精确集合"**：多余的路由由 `allowed_routes`
   单独管（报"多派了谁"）。两者分工不同，别把 `expected_routes` 当等号用。
-- **质量分未经人工校准前只当相对信号**（与 `docs/agent-eval.md` 一致）。
+- 质量分未经人工校准前只当相对信号。
 
 ---
 
@@ -233,5 +224,4 @@
 - `src/starforge/eval/runner.py` —— 把 `subtasks` / `declared_parts` 传给判定器；`GraphRecursionError` 与一般异常**分开捕获**。
 - `tests/eval/test_eval_routes.py` —— 路由断言与不变量的离线单测。
 - `docs/agent-eval-v2.md` —— 本说明（设计/题目来源）。
-- `docs/agent-eval.md` —— 主测评文档（判定规则/结果）。
-- `docs/changes/2026-09-20-langgraph-supervisor-迁移.md` —— 本轮多路由改造的来龙去脉与实测数据。
+- [原生评测指南](agent-eval-native.md) —— 现行判定规则与结果格式。

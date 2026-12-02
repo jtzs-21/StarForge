@@ -21,7 +21,7 @@ class ThreadsExistRequest(BaseModel):
 class ToolResultEvent(BaseModel):
     """一帧 `tool_result`：某个工具跑完了。"""
 
-    # extra=allow 是保命的：前端类型没写全的字段（以后加的）必须原样透传，不能被模型吃掉。
+    # 保留事件生产方添加的扩展字段。
     model_config = ConfigDict(extra="allow")
 
     name: str = Field(..., description="工具名")
@@ -43,7 +43,6 @@ class UsageEvent(BaseModel):
 class AskEvent(BaseModel):
     """流式回答的一条事件，即 SSE 里 `data:` 后那行 JSON。"""
 
-    # 同上：多出来的字段照发，别为了"契约干净"把前端要用的东西过滤掉。
     model_config = ConfigDict(extra="allow")
 
     status: str | None = Field(None, description="过程状态提示")

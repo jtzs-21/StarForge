@@ -113,8 +113,7 @@ class AgentState(BaseModel):
     old_memory: Annotated[str, UntrackedValue] = ""
     old_topic: Annotated[str, UntrackedValue] = ""
     memory_high: bool = False
-    # 本轮开始时的知识删除版本；后台沉淀据此判断"主题是不是已经被用户删了"。
-    # -1 = 本轮没拿到版本，不做校验。
+    # 后台沉淀用此版本识别中途删除；-1 表示未取得版本。
     memory_revision: int = -1
     conversation: Annotated[list[str], operator.add] = Field(default_factory=list)
     # 本轮专家实际调用过的工具名（沉淀判据用：联网过才存记忆）
@@ -247,8 +246,6 @@ def _profile_context(state) -> str:
 
 
 
-# 每轮的身份（记忆版开关、记忆切片、本轮用户、专家用过的工具）随 `context=` 传进团队图，
-# 工具从注入的 `ToolRuntime` 读、中间件从 `runtime.context` 读 —— 不用模块级 contextvars。
 
 # "联网"就是这两个工具；observe_sky / nasa_* 是本地或自家 API，不算。
 _WEB_TOOL_NAMES = frozenset({"search_web", "fetch_web_page"})
@@ -418,10 +415,7 @@ class _TeamContext(AgentMiddleware):
         messages = [SystemMessage(content=UNTRUSTED_NOTE), *self._prefix_fn(state, memory)]
         if self._own_messages:
             messages.extend(_own_messages(list(request.messages)))
-        # **不摘工具**：记忆命中 ≠ 覆盖了答案（实测「周增十六是哪颗星」库里只有
-        # 星官体系、没有具体答案）。业界（Claude memory tool / mem0 / Letta）都把记忆
-        # 当上下文、保留全部工具，从不"因为记忆命中就摘搜索"。记忆够用就直接答，
-        # 不够/需查证就联网 —— 由提示词引导，不由工具集硬禁。
+        # 记忆命中后仍保留工具，供专家查证或补充资料。
         updates = {"messages": messages, "tools": request.tools}
         if state.get("generate_title") and self._prefix_fn is not _prefix_refuse:
             model = getattr(request, "model", None)
@@ -457,11 +451,7 @@ class _SupervisorContext(AgentMiddleware):
         if any(isinstance(m, ToolMessage) for m in messages):
             if not memory:
                 return request
-            # 往返之后不能再**插入**新消息（会破坏 AI tool_call → Tool 的相邻约束）。
-            # 但记忆必须每一轮都在：串行复合题的第二部分也得能按标签切片，
-            # 否则总指挥手上没有料，只能让专家自己补搜或空着。
-            # 做法：并进第一条系统消息，其他消息的位置一律不动；历史不再重复注入
-            # （上一轮已经看过，重复只会让它重复说话）。
+            # 在系统消息内补充记忆，保留工具调用与结果的相邻顺序。
             blocks = _blocks(with_history=False)
             if not blocks:
                 return request
@@ -476,7 +466,6 @@ class _SupervisorContext(AgentMiddleware):
         note = ("\n\n".join(_blocks(with_history=True))
                 + "\n\n（以上只用于理解指代、以及决定要不要写进专家工具的 `context`；"
                   "本轮任务仍是最后一条用户消息。）")
-        # 放在原有系统提示之后、用户消息之前，保持用户消息在最后。
         index = 0
         while index < len(messages) and isinstance(messages[index], SystemMessage):
             index += 1
@@ -733,9 +722,7 @@ def format_review(answer: str, comment: str, passed: bool = False) -> str:
 
 async def memory_postprocess_node(state: AgentState) -> dict:
     """记忆后处理：LLM 判断是新增、更新还是跳过。"""
-    # 产品规则：**命中记忆 且 没有联网**才不沉淀；只要联网查过就存。
-    # 判据看**运行时事实**（专家实际调没调 search_web/fetch_web_page），
-    # 不看"记忆够不够覆盖" —— 那是相似度信号，不是覆盖度。
+    # 用实际联网轨迹判断记忆命中后是否有新增资料。
     if state.memory_high and not _used_web_tools(state.used_tools):
         logger.info("[memory] 记忆命中且未联网（%s），跳过沉淀", state.next)
         return {"save_type": "skip", "profiles": []}
@@ -849,8 +836,6 @@ def _used_web_tools(used_tools) -> bool:
 def _memory_creator_worker(state: dict) -> None:
     if is_evaluating() or not _MEMORY_PERSIST:
         return
-    # 产品规则：**命中记忆 且 没有联网**才不沉淀。只要联网查过就存 ——
-    # 判据看运行时事实（专家实际调过哪些工具），不看"记忆够不够覆盖"。
     if state.get("memory_high") and not _used_web_tools(state.get("used_tools")):
         return
     try:
@@ -858,8 +843,7 @@ def _memory_creator_worker(state: dict) -> None:
         expected = _write_generation_of(state)
         parts = _parts_of(state)
         if parts:
-            # 复合题：**每个话题分别沉淀、各定各的主题**（mem0 的 first-topic
-            # dominance 对策 —— 整篇塞一个桶会把第二个话题当第一个的附属）。
+            # 分开抽取，避免 Mem0 把多个子任务归入第一个主题。
             for part_task, part_answer in parts:
                 topic = derive_topic(part_answer, part_task)
                 with write_guard(expected):
@@ -895,8 +879,7 @@ def _memory_updater_worker(state: dict) -> None:
     if state.get("memory_high") and not _used_web_tools(state.get("used_tools")):
         return                      # 命中记忆且没联网 → 不沉淀（产品规则）
     if _parts_of(state):
-        # 复合题的"旧记忆"是整题的，拆开后各部分没有对应旧条目 —— 退化成
-        # 逐部分新建（各定各的主题），不要把整篇旧记忆塞给每个部分。
+        # 整题旧记忆无法对应单个子任务，因此分部分新建。
         _memory_creator_worker(state)
         return
     try:
@@ -991,10 +974,7 @@ async def summarize_node(state: AgentState) -> dict:
 
 
 
-# ── 复合请求的 Query 拆分（记忆检索用）────────────────────────────────────
-# 复合请求用**整句**去检索，向量上只会偏向其中一部分（问到"天文图和小行星"时可能
-# 只召回天文图的记忆），或者召回一堆杂项。这里做一次**确定性**拆分：不调模型、
-# 不花钱、零抖动的固定开销 —— 拆出来的每个子查询各自检索，并发跑。
+# 分别召回复合请求的子主题，避免整句查询偏向单一主题。
 
 # 强分隔：句读与多字连接词（问号也算 —— "是什么？是谁发现的"本来就是两问）
 _SPLIT_STRONG = re.compile(
@@ -1015,7 +995,6 @@ def _split_queries(request: str) -> list[str]:
         out: list[str] = []
         for part in parts:
             part = part.strip(" \t　，,。？?！!、；;")
-            # 去掉句首的语气/连接词，让子查询更干净（"先查一下…" → "查一下…"）
             part = re.sub(r"^(那么|那|然后|接着|再|另外|还有|以及|顺便|同时)+", "", part)
             part = part.strip()
             if len(part) >= _MIN_PART and part not in out:
@@ -1024,7 +1003,6 @@ def _split_queries(request: str) -> list[str]:
 
     parts = _clean(_SPLIT_STRONG.split(text))
     if len(parts) < 2:
-        # 强分隔切不动，再试一次弱分隔：只有两侧都够长才采纳
         weak = [p.strip() for p in _SPLIT_WEAK.split(text)]
         if len(weak) >= 2 and all(len(p) >= _MIN_PART for p in weak):
             parts = _clean(weak)
@@ -1099,11 +1077,9 @@ def load_memory_node(state: AgentState) -> dict:
                                        cached.get("query"), request)
         old_memory = cached.get("old_memory", "")
         old_topic = cached.get("old_topic", "")
-        # 缓存只存了正文，没存条数：按行数还原，别写死 1（日志和评测都会跟着说谎）
+        # 从缓存正文还原记忆条数。
         memory_hits = sum(1 for ln in memory_text.splitlines() if ln.startswith("- "))
         memory_hits = max(1, memory_hits)
-        # 相似度也用缓存的真实值：以前写死 0.8，等于"只要命中缓存就永远是高分"，
-        # 记忆版（不联网）会被一个勉强相似的缓存条目误触发。
         high_score = float(cached.get("sim") or 0.0)
     else:
         _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
@@ -1123,8 +1099,7 @@ def load_memory_node(state: AgentState) -> dict:
                     continue
                 seen.add(key)
                 rows.append((query, hit))
-        # 排序用**融合序**（RRF），不是余弦：混合召回的价值就在"两路都靠前"，
-        # 按余弦重排等于把 BM25 的贡献又抹掉了。
+        # 保留融合排名中的 BM25 贡献。
         rows.sort(key=lambda r: (r[1].get("rank_score") or 0,
                                  r[1].get("score") or 0), reverse=True)
 
@@ -1269,7 +1244,6 @@ async def _run_expert(worker: str, task: str, context: str = "",
     context = selected.text
     logger.info("[team] 交给 %s：task %d 字 / context %d 字",
                 worker, len(task or ""), len(context))
-    # 记忆版只在**真的拿到记忆**时才开：否则一个没有工具的专家对着空 context 硬答。
     from_memory = bool(ctx.memory_mode) and bool((context or "").strip())
     try:
         out = await agent.ainvoke({
@@ -1283,15 +1257,12 @@ async def _run_expert(worker: str, task: str, context: str = "",
             **({"profiles": ctx.profiles} if ctx.profiles is not None else {}),
             **({"summary": ctx.summary, "conversation": list(ctx.conversation)}
                if worker == "chatbot" else {}),
-            # 带下去，专家图里的日志/追踪才有请求归属；缺了这两个字段，
-            # 专家的 usage 事件会记成 thread=`-`，无法归到本轮。
             "request_id": ctx.request_id,
             "thread_id": ctx.thread_id,
         }, context=ctx)
     except Exception as exc:
         logger.warning("[team] %s 失败：%s", worker, exc)
         return _PART_FAILED
-    # 记下这位专家实际用过的工具 —— 沉淀判据看"有没有联网"，不看记忆命中度
     for m in out.get("messages") or []:
         name = getattr(m, "name", "") or ""
         if name:
@@ -1547,7 +1518,6 @@ def _build_team_graph():
     """构建总指挥 —— 一个**已编译**的 `create_agent` 图。"""
     return create_agent(
         model=_build_llm(thinking=False),
-        # 工具**只有专家**：不再有 declare_parts 这类旁路工具
         tools=[_worker_tool(n, _TEAM_EXPERTS[n]) for n in _TEAM_WORKERS],
         system_prompt=_SUPERVISOR_PROMPT,
         state_schema=TeamState,
@@ -1688,8 +1658,7 @@ async def _synthesize(state: AgentState, parts: list[str], titles: list[str] | N
         + f"\n\n用户原始请求：{state.request}\n\n各部分专家产出：\n"
         + "\n\n".join(blocks)
     )
-    # **必须流式**：这是复合题唯一一次正文产出，用 ainvoke 的话前端只能等
-    # 整段生成完、一次性蹦出来（用户看到的正是"最终答案非流式"）。
+    # 合成时流式输出复合请求的最终正文。
     chunks: list[str] = []
     model = with_session_title(_build_llm(thinking=False),
                                not state.conversation and not state.summary)
@@ -1877,14 +1846,12 @@ def _build_graph() -> StateGraph:
     _team_graph = _build_team_graph()
 
     graph = StateGraph(AgentState)
-    # 节点 span 保留、payload 不传：`memory_text`/`subtask_answers` 动辄上万字符，
-    # 全量进 trace 既拖慢又没必要 —— 我们要的是"哪一步慢、哪一步失败"。
+    # 追踪保留节点时序，省略正文载荷。
     policy = tracing_policy()
     graph.add_node("begin_turn", begin_turn_node, trace_policy=policy)
     graph.add_node("summarize", summarize_node, trace_policy=policy)
     graph.add_node("safety_gate", safety_gate_node, trace_policy=policy)
     graph.add_node("refuse", refuse_node, trace_policy=policy)
-    # 团队是整个请求的绝大部分耗时：超时按"单轮总预算"卡，闲置超时防止卡死不出字。
     graph.add_node("team", team_node, timeout=_TEAM_NODE_TIMEOUT, trace_policy=policy)
     graph.add_node("compose", compose_node, error_handler=_compose_fallback,
                    trace_policy=policy)
@@ -1949,7 +1916,6 @@ def _reasoning_of(msg) -> str:
     blocks = getattr(msg, "content_blocks", None) or []
     return "".join(b.get("reasoning") or "" for b in blocks if b.get("type") == "reasoning")
 
-# 一眼能认出"这是正文开头"的结构标记，见到就立刻放行。
 _BODY_MARKS = ("#", ">", "-", "*", "|", "**", "【", "「", "1.", "2.")
 
 
@@ -2076,9 +2042,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 async for fr in _chunked(rest):
                     yield fr
     yield {"status": "正在分析你的问题…"}
-    # 前置判据：请求本身就能拆成多段 → 提示一句，但**不预先压制正文**。
-    # 压制只看**实际派活**：预判压制会让"拆句≥2 但总指挥只派 1 位专家"的题
-    # 整轮无 delta，最后靠收尾一次性补发 —— 用户看到的就是"非流式输出"。
     if len(_split_queries(request)) > 1:
         _parts_announced = True
         yield {"status": "这个请求包含多个部分，正在依次处理…"}
@@ -2151,13 +2114,8 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             owner = _owner_of(path, meta)
             node = meta.get("langgraph_node", "")
 
-            # 这一帧里出现了哪些交接调用。**必须连 `tool_call_chunks` 一起看**：
-            # 流式下工具调用是分片到达的，`AIMessageChunk.tool_calls` 要等参数收全才填，
-            # 只读它等于永远看不到派活 —— 之前 reset 判据从来没触发过，中间稿就是这样漏的。
             _dispatch = _worker_call_names(msg)
             if _dispatch and not _dispatch_counted:
-                # 一次派发只计一轮（同一条消息的后续分片不再计），
-                # 等这位专家返回（ToolMessage）之后才允许计下一轮。
                 _dispatch_counted = True
                 _dispatch_rounds += 1
                 if len(_dispatch) > 1:
@@ -2165,8 +2123,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     if not _parts_announced:
                         _parts_announced = True
                         yield {"status": f"正在同时处理 {_subtask_n} 个部分…"}
-                # 第二次派活 = 这题是复合，前面流出去的正文只是**中间稿**。
-                # 发 reset 让前端清空重来，之后专家正文一律压住。
                 if _dispatch_rounds >= 2 and not _reset_done:
                     _reset_done = True
                     _subtask_n = max(_subtask_n, 2)
@@ -2178,12 +2134,8 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 _handoff_done += 1
                 _dispatch_counted = False          # 这一轮派活结束了，下一轮可以再计
                 if _subtask_n > 1:
-                    # 不报"第 3/2 部分"这种假分母：`_subtask_n` 是**猜测**（拆句数或
-                    # 一轮派几个），实际派几位由总指挥临场定，经常对不上。
                     yield {"status": f"第 {_handoff_done} 部分已返回，"
                                      "正在判断还差什么…"}
-            # 压制只认 `_subtask_n`：并行与串行两条路在 namespace 上**长得一样**
-            # （都是 `('team:x', 'tools:y')`），按路形状分不出来，也不需要分。
             _suppress = _subtask_n > 1
 
             if path:
@@ -2191,7 +2143,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 if "memory_creator" in path_str or "memory_updater" in path_str:
                     continue
                 if getattr(msg, "type", "") == "tool":
-                    # 不作判据：交接回执也是 tool，短答案会被当成铺垫丢掉。
                     continue
                 if owner == "supervisor":
                     continue
@@ -2199,13 +2150,11 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                     continue
                 _reasoning = _reasoning_of(msg)
                 if _reasoning:
-                    # 模型又回去想了：刚攒的那半句不是正文。
                     if _drop_lead(path_str):
                         logger.info("[stream][path=%s] 丢掉工具循环里的首段过程话", path_str)
                     yield {"thinking": _reasoning}
                 c = _text_of(msg)
                 if not c:
-                    # 空块（工具调用分片、纯用量块）也算"这句话说完了"。
                     _drop_lead(path_str)
                     continue
                 if _suppress:
@@ -2218,7 +2167,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                 held = _lead_buf.pop(path_str, None)
                 if held is not None:
                     c = held + c
-                # 太短又不像开头就先攥着；真正的报告一上来就是标题，立刻放行。
                 if len(c) < _LEAD_HOLD_CHARS and not _looks_like_body(c):
                     _lead_buf[path_str] = c
                     continue
@@ -2237,7 +2185,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
                         yield _fr
         except Exception:
             continue
-    # 模型只说了几个字就收工：补发，否则这几位专家对用户等于没说话。
     async for _fr in _flush_leads():
         yield _fr
     for _k in list(_t_tool_span):
@@ -2250,27 +2197,18 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         logger.warning("读取评审结果失败（评语将不展示）: %s", exc)
         _final = {}
 
-    # 有些答案不是在 worker 的消息流里产生的（总指挥直接回答、多部分合成、空回答兜底）。
-    # 这些路径没有 delta 可转发，必须在收尾时把最终答案补发一次，否则前端只会显示空白。
-    # **分块**发：一帧塞几千字会让前端一次性重排 markdown，观感就是"整段蹦出来"。
     if _ttft_ms is None:
         _answer = str(_final.get("answer") or "").strip()
         if _answer:
             _mark_ttft()
             for _i in range(0, len(_answer), 240):
                 yield {"delta": _answer[_i:_i + 240]}
-                # 让出事件循环：否则这些帧会在同一个 tick 里全发出去，
-                # SSE 粘成一包，前端看着就是"整段蹦出来"。
                 await asyncio.sleep(0)
 
     _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
     if _tail:
         async for _fr in _chunked(_tail):
             yield _fr
-
-    # 显式完成帧：前端据此判定「回答完整」。缺这一帧时连接正常关闭也会被当成
-    # 「连接提前结束」，明明答完了却弹重试。answer 带的是**最终版本**（含评审后缀），
-    # 与流出去的 delta 可能有出入（多部分合成/总指挥直答），以前端拿到的最终版为准。
     final_answer = format_review(str(_final.get("answer") or ""),
                                  _final.get("review_comment", ""), bool(_final.get("review_pass")))
     final_event = {"done": True, "answer": final_answer, "request_id": request_id}

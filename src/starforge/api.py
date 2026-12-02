@@ -89,13 +89,11 @@ async def lifespan(app: FastAPI):
     from starforge.middleware.logger import configure_tracing
     configure_tracing()
     from starforge.sources.memory import COLLECTION
-    # 进程级单例放 app.state：别再靠模块级全局 + 懒加载（并发首请求会各建一份）。
+    # 所有请求共享同一个建图任务。
     app.state.ask_gate = asyncio.Semaphore(settings.max_concurrent_asks)
     app.state.graph_task = asyncio.create_task(_warm_graph())
     _warm_task = asyncio.create_task(asyncio.to_thread(_warm_apod))
-    # embedding 的冷启动是秒级的（实测 2.0s → 热连接 0.14s），而每个问题都要先向量化
     _embed_warm = asyncio.create_task(asyncio.to_thread(_warm_embed))
-    # JEV 的冷 DNS/冷 TLS 必须挪出首个问题：它的超时只有 4s，而冷解析是秒级的
     _jev_warm = asyncio.create_task(_warm_jev())
     logger.info("[启动] StarForge API 就绪，记忆集合 %s", COLLECTION)
     try:
@@ -131,13 +129,11 @@ async def lifespan(app: FastAPI):
             close_client()
         except Exception:
             logger.warning("NASA 客户端关闭失败", exc_info=True)
-        # LLM 的连接池也是进程级共用的，退出时一并关掉。
         try:
             from starforge.orchestration.agents import aclose_llm_clients
             await aclose_llm_clients()
         except Exception:
             logger.warning("LLM 客户端关闭失败", exc_info=True)
-        # checkpoint 的 Redis 连接池同理：不关就留到进程被回收。
         try:
             from starforge.orchestration.multiagent import close_checkpointer
             await close_checkpointer()
@@ -224,7 +220,6 @@ def index():
             "<p>请在 <code>web/</code> 目录执行：<code>npm install && npm run build</code></p>",
             status_code=503,
         )
-    # 不注入 API_TOKEN：首页是公开的，把密钥写进 HTML 等于泄露。前端在 401 时
-    # 弹窗让用户填，存 sessionStorage（见 web/src/api.ts 的 authHeaders）。
+    # 首页公开，API 密钥由用户在前端填入。
     html = page.read_text(encoding="utf-8").replace("__API_TOKEN__", "")
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})

@@ -52,8 +52,7 @@ def search_web(query: str) -> str:
             return tool_failure("搜索容量", RuntimeError("相同搜索仍在处理中"), "请稍后重试。")
         try:
             providers = []
-            # DeepSeek 搜索一次就带回正文（实测 0.7s / 5 条），其余家只给标题摘要，
-            # 还要本地再抓一遍，所以把它放在最前。
+            # 优先使用能直接返回正文的 DeepSeek 搜索。
             for builder, key in ((DeepSeekSearchProvider, settings.deepseek_api_key),
                                  (FirecrawlProvider, settings.firecrawl_api_key),
                                  (TavilyProvider, settings.tavily_api_key),
@@ -64,16 +63,13 @@ def search_web(query: str) -> str:
                     except Exception:
                         logger.warning("搜索提供商初始化失败：%s", builder.__name__)
             results = FallbackProvider(providers).search(query)
-            # 标注「已含正文」：搜索服务（DeepSeek）直接带回正文，模型若不知情会
-            # 再对每条结果调一次 fetch_web_page，白花 5~8 秒（实测 5 次抓取全白费）。
+            # 标记已带正文的结果，避免专家重复抓取。
             text = "\n".join(
                 f"- {r.title}: {r.url}\n（以下为正文节选，通常足够作答；"
                 f"仅当确实缺少关键细节时才用 fetch_web_page）\n{r.content[:2500]}"
                 for r in results
             )[:18000]
             semantic_set(query, text, ttl=3600)
-            # 搜索已经带回正文，按 **URL** 再存一份：这样后续 fetch_web_page(同一网址)
-            # 或别的专家再查这条链接时不必重新抓一遍（以前只有按查询词的整串缓存）。
             page_set_many((r.url, r.content, "search") for r in results
                           if r.content and len(r.content) >= _PAGE_CACHE_MIN)
             return wrap_untrusted(text, "search")
@@ -139,9 +135,6 @@ def fetch_web_page(url: str) -> str:
     """抓取单个网页或 PDF 的正文。仅在用户直接给出网址时调用；搜索结果已自带正文，无需再抓。"""
     cached = page_get(url)
     if cached and cached.get("text"):
-        # **搜索已带回的正文也直接用**（source="search"）：DeepSeek 搜索一次就带正文，
-        # 这条链接的内容我们已经有了 —— 再真抓一遍是白花 5~8 秒。
-        # 只有缓存里完全没有这条 URL 时才真抓（用户直接给网址的场景）。
         return wrap_untrusted(cached["text"], "page", url=url)
     host = _host_key(url)
     local_error: Exception | None = None
@@ -173,7 +166,6 @@ def fetch_web_page(url: str) -> str:
     else:
         cloud_error = None
     if cached and cached.get("text"):
-        # 抓不到就退回搜索带回来的那一段 —— 那是真内容，比让模型"改用摘要"强
         logger.info("[fetch] %s 抓取失败，退回搜索节选（%d 字）", url[:80],
                     cached.get("chars") or 0)
         return wrap_untrusted(cached["text"], "page", url=url)

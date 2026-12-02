@@ -62,8 +62,7 @@ async def ask(req: AskRequest, request: Request):
     """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
     graph = await _get_multiagent(request)
     request_id = uuid.uuid4().hex
-    # 入口绑定一次归属：之后整条链路上的日志（文本与 JSONL）自动带 request_id /
-    # thread_id，不再靠每个调用点手写 —— 手写漏一次，那一段事件就成了无主孤儿。
+    # 为下游日志绑定本轮请求和会话 ID。
     token = bind_log_context(request_id, req.thread_id)
     try:
         async with asyncio.timeout(settings.answer_deadline_seconds), _gate(request), ask_slot(request.app):

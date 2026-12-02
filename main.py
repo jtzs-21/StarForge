@@ -1,5 +1,3 @@
-# 本模块的文档字符串用 raw 字符串（前缀 r）写：路径里的 \S 否则会被 Python
-# 当成非法转义序列并报警告。
 r"""StarForge 启动入口：python main.py
 
     .venv\Scripts\python.exe main.py

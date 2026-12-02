@@ -1,7 +1,9 @@
-"""请求级执行策略：测评不改变同进程其他请求的缓存/沉淀开关。"""
+"""问答的执行限制与请求级评测策略。"""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+
+MAX_SUBTASKS = 10
 
 _evaluating = ContextVar("starforge_evaluating", default=False)
 

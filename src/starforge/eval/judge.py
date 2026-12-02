@@ -3,6 +3,7 @@
 import re
 from dataclasses import dataclass, field
 
+from starforge.core.execution_policy import MAX_SUBTASKS
 from starforge.eval.dataset import EvalCase
 from starforge.core.textutil import harvest_sources
 from starforge.eval.trajectory import trajectory_checks
@@ -132,11 +133,6 @@ def clean_actual(actual: list, *, include_failed: bool = False) -> frozenset[str
     return frozenset(names - SHARED_TOOLS)
 
 
-def _max_subtasks() -> int:
-    from starforge.orchestration.multiagent import MAX_SUBTASKS
-    return MAX_SUBTASKS
-
-
 def evaluate_route(
     actual_route: str,
     case: EvalCase,
@@ -181,7 +177,7 @@ def evaluate_route(
                                       f"派了 {len(routes)} 次：{routes}"))
         reasons.append(f"单意图被拆成 {len(routes)} 次交接（{routes}），多出的专家会引入不该有的工具")
 
-    limit = _max_subtasks()
+    limit = MAX_SUBTASKS
     if len(routes) > limit:
         checks.append(TrajectoryCheck(f"handoffs_max:{limit}", False,
                                       f"实际交接 {len(routes)} 次：{routes}"))

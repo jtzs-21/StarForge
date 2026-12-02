@@ -30,7 +30,7 @@
 
 ## 默认预算
 
-配置项均见 `.env.example`。除最后一项外，单位为 Unicode 字符数，便于中文场景稳定计算，
+配置项可写入项目根目录的 `.env`。应用默认值见 [`config.py`](../src/starforge/config.py)。除最后一项外，单位为 Unicode 字符数，
 **不等同于模型 token 数**。
 
 | 环境变量 | 默认值 | 作用 |

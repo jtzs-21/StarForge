@@ -86,7 +86,7 @@ class Settings(BaseSettings):
         """Web 启动前的配置自检：核心必填缺失直接报错；可选能力缺失返回 warning 文案。"""
         if not self.deepseek_api_key:
             raise RuntimeError(
-                "缺少 DEEPSEEK_API_KEY：请在 .env 配置 DeepSeek 密钥后启动（.env.example 有模板）。"
+                "缺少 DEEPSEEK_API_KEY：请按 README 的快速开始说明，在 .env 配置 DeepSeek 密钥后启动。"
             )
         warnings = []
         if not (self.tavily_api_key or self.firecrawl_api_key or self.bocha_api_key):

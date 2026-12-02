@@ -33,7 +33,11 @@ def build_metadata(cases, **options):
     dataset_hash = hashlib.sha256(json.dumps([case_dict(c) for c in cases],
                                  ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     digest = hashlib.sha256()
-    for path in sorted((root / "src").rglob("*.py")) + [root / "pyproject.toml", root / "uv.lock"]:
+    source_files = sorted((root / "src").rglob("*.py")) + [root / "pyproject.toml"]
+    lockfile = root / "uv.lock"
+    if lockfile.is_file():
+        source_files.append(lockfile)
+    for path in source_files:
         digest.update(path.relative_to(root).as_posix().encode())
         digest.update(path.read_bytes())
     criteria = hashlib.sha256()

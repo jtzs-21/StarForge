@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated
 
 from starforge.config import settings
-from starforge.core.execution_policy import is_evaluating
+from starforge.core.execution_policy import MAX_SUBTASKS, is_evaluating
 
 logger = logging.getLogger(__name__)
 
@@ -172,10 +172,6 @@ def derive_topic(answer: str, request: str = "") -> str:
 
     m = re.search(r"^#\s+(.+)$", answer or "", re.M)
     return (m.group(1).strip() if m else "") or (request or "")[:15] or "未命名"
-
-
-MAX_SUBTASKS = 10
-
 
 def _is_loop(state: AgentState) -> bool:
     """本轮是否走了「多个部分」的路径。单一判据，全图都读它。"""

@@ -28,41 +28,28 @@ StarForge 面向喜欢观星、阅读科普或追踪航天消息的中文读者�
 | --- | --- |
 | Python 3.14 或更高版本、uv | 安装并运行 FastAPI 后端。 |
 | Node.js 22.20+（22 系列）或 24.12+（24 系列）、npm | 安装和构建 Vue 前端。 |
-| Docker Compose，或已运行的兼容 Redis | 问答需要 Redis 保存会话检查点。项目提供两实例配置。 |
+| Docker，或已运行的兼容 Redis | 问答需要 Redis 保存会话检查点。 |
 | DeepSeek API 密钥 | 启动问答服务并调用主模型。 |
-
-在项目根目录运行对应的命令。
-
-**Windows PowerShell**
-
-```powershell
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-```
-
-**macOS、Linux 或 WSL 的 Bash**
-
-```bash
-test -f .env || cp .env.example .env
-```
 
 ### 2. 配置模型和 Redis
 
-在 `.env` 中填写真实的模型密钥。使用自带 Compose 配置时，填写两个 Redis 地址。
+在项目根目录创建 `.env`（已有则直接编辑），填入模型密钥和 Redis 地址。
 
 ```dotenv
 DEEPSEEK_API_KEY=填入你的密钥
 DEEPSEEK_BASE_URL=https://api.deepseek.com
 DEEPSEEK_MODEL=deepseek-flash
-REDIS_CACHE_URL=redis://localhost:6380
-REDIS_CHECKPOINT_URL=redis://localhost:6381
+REDIS_URL=redis://localhost:6379
 ```
+
+如果本机还没有 Redis，可用 Docker 启动一个共享实例。容器只监听本机端口，使用持久卷和 AOF 保存会话。
 
 ```bash
-docker compose -f compose.redis.yaml up -d
-docker compose -f compose.redis.yaml ps
+docker run -d --name starforge-redis -p 127.0.0.1:6379:6379 -v starforge-redis-data:/data redis:8.10.1 redis-server --appendonly yes --maxmemory-policy noeviction
+docker exec starforge-redis redis-cli ping
 ```
 
-Compose 将缓存和会话分开。缓存实例允许淘汰旧键，会话实例开启 AOF 并使用持久卷。已有 Redis 时，可清空两个独立地址并设置 `REDIS_URL`，应用会共用该实例。会话实例需要 Redis JSON 和 Search 功能，向量缓存也需要 Search。切换已有部署的会话地址前，先迁移旧检查点。[Redis 部署与恢复](docs/changes/2026-11-10-Redis缓存与恢复改造.md)
+已有兼容 Redis 时，直接填写 `REDIS_URL`。会话实例需要 Redis JSON 和 Search，向量缓存也需要 Search。需要分开部署时，用 `REDIS_CACHE_URL` 和 `REDIS_CHECKPOINT_URL` 分别指定地址，这两项优先于 `REDIS_URL`。切换已有部署的会话地址前，先迁移旧检查点。[Redis 部署与恢复](docs/changes/2026-11-10-Redis缓存与恢复改造.md)
 
 ### 3. 构建并启动
 
@@ -72,6 +59,8 @@ npm --prefix web ci
 npm --prefix web run build
 uv run python main.py
 ```
+
+首次执行 `uv sync` 会根据 `pyproject.toml` 解析依赖，并在本地生成 `uv.lock`。
 
 启动后访问 <http://127.0.0.1:8000/>，发送“今晚在北京适合看什么？”。FastAPI 在同一个端口提供页面和 API。交互式接口文档位于 <http://127.0.0.1:8000/docs>。
 
@@ -94,7 +83,7 @@ uv run python main.py
 
 最小配置可以运行基本问答。长期知识功能需要 Milvus 和 embedding 配置。联网搜索会依次尝试已配置的 DeepSeek、Firecrawl、Tavily 和博查。模型端点和搜索端点分别调用。
 
-配置模板见 [`.env.example`](.env.example)，应用字段见 [`config.py`](src/starforge/config.py)。
+基础配置示例见[快速开始](#2-配置模型和-redis)，应用字段与默认值见 [`config.py`](src/starforge/config.py)。
 
 ## 架构与数据流
 

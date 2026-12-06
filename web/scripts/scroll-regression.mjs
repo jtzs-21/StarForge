@@ -54,9 +54,13 @@ async function holdSendGate(page) {
   })
 }
 
-test('ChatArea follows local sends in a real browser with a synthetic API', async t => {
+test('P3 frontend behavior in a real browser with a synthetic API', async t => {
   assert.ok(browserPath, 'Set CHROME_BIN to a local Chrome or Edge executable')
   const requests = new EventEmitter()
+  const emptyExpiry = (_authorization, _ids, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"exists":{}}')
+  }
+  let replyToExpiry = emptyExpiry
   let sendCount = 0
   const server = await createServer({
     root: fileURLToPath(new URL('../', import.meta.url)), configFile: false,
@@ -66,7 +70,9 @@ test('ChatArea follows local sends in a real browser with a synthetic API', asyn
       configureServer(vite) {
         vite.middlewares.use('/api', async (req, res) => {
           if (req.method === 'POST' && req.url === '/ask/threads/exists') {
-            res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"exists":{}}')
+            let body = ''
+            for await (const chunk of req) body += chunk
+            replyToExpiry(req.headers.authorization, JSON.parse(body).thread_ids, res)
           } else if (req.method === 'POST' && req.url === '/ask/stream') {
             let body = ''
             for await (const chunk of req) body += chunk
@@ -85,8 +91,10 @@ test('ChatArea follows local sends in a real browser with a synthetic API', asyn
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`
   const browser = await puppeteer.launch({ executablePath: browserPath, headless: true })
 
-  async function openPage() {
-    const page = await browser.newPage()
+  async function openPage(t, longHistory = true) {
+    const context = longHistory ? browser.defaultBrowserContext() : await browser.createBrowserContext()
+    const page = await context.newPage()
+    t.after(() => longHistory ? page.close() : context.close())
     await page.setDefaultTimeout(5000)
     await page.setViewport({ width: 1200, height: 800 })
     await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }])
@@ -94,15 +102,17 @@ test('ChatArea follows local sends in a real browser with a synthetic API', asyn
     page.on('request', request => {
       void (new URL(request.url()).origin === origin ? request.continue() : request.abort())
     })
-    await page.evaluateOnNewDocument(() => {
-      localStorage.setItem('starforge_sessions', JSON.stringify(['History A', 'History B'].map(title => ({
-        id: title, title, messages: Array.from({ length: 24 }, (_, i) => [
+    await page.evaluateOnNewDocument(long => {
+      const titles = long ? ['History A', 'History B']
+        : Array.from({ length: 101 }, (_, i) => `Session ${String(i).padStart(3, '0')}`)
+      localStorage.setItem('starforge_sessions', JSON.stringify(titles.map(title => ({
+        id: title, title, messages: Array.from({ length: long ? 24 : 1 }, (_, i) => [
           { role: 'user', content: `${title} question ${i}` },
           { role: 'assistant', content: (`${title} reply ${i}. `).repeat(35) },
         ]).flat(),
       }))))
-      sessionStorage.setItem('starforge_thread', 'History A')
-    })
+      sessionStorage.setItem('starforge_thread', titles[0])
+    }, longHistory)
     await page.goto(origin, { waitUntil: 'domcontentloaded' })
     await page.waitForSelector('.msg.user')
     return page
@@ -114,9 +124,11 @@ test('ChatArea follows local sends in a real browser with a synthetic API', asyn
 
   try {
     await t.test('blocked sends preserve reading and draft, a sent question follows, and later chunks respect reading', async t => {
-      const page = await openPage()
-      t.after(() => page.close())
-      assert.ok((await readScroll(page)).gap <= 8)
+      const page = await openPage(t)
+      await page.waitForFunction(() => {
+        const el = document.querySelector('.chat-messages')
+        return el.scrollHeight - el.clientHeight - el.scrollTop <= 8
+      })
       await readHistory(page)
 
       const blocked = 'x'.repeat(32001)
@@ -166,8 +178,7 @@ test('ChatArea follows local sends in a real browser with a synthetic API', asyn
     })
 
     await t.test('a send that passes its storage gate after a session switch leaves the other view in place', async t => {
-      const page = await openPage()
-      t.after(() => page.close())
+      const page = await openPage(t)
       await holdSendGate(page)
 
       const question = 'Send from History A'
@@ -192,6 +203,48 @@ test('ChatArea follows local sends in a real browser with a synthetic API', asyn
       await page.$$eval('.item', items => items.find(item => item.textContent.includes('History A')).click())
       await page.waitForFunction(answer => document.querySelector('.chat-messages').textContent.includes(answer), {}, reply)
       assert.ok((await readScroll(page)).gap <= 8)
+    })
+
+    await t.test('a delayed 401 from the old expiry batch does not reopen the token form', async t => {
+      const oldBatch = once(requests, 'old expiry batch', { signal: AbortSignal.timeout(5000) })
+      const validBatches = []
+      replyToExpiry = (authorization, ids, res) => {
+        if (authorization === 'Bearer synthetic-valid') {
+          validBatches.push(ids.length)
+          res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+            exists: Object.fromEntries(ids.map(id => [id, id !== 'Session 100'])),
+          }))
+        } else if (ids.length === 1) {
+          requests.emit('old expiry batch', res)
+        } else {
+          emptyExpiry(authorization, ids, res)
+        }
+      }
+      const page = await openPage(t, false)
+      const [delayed] = await oldBatch
+      await page.click('.token-settings')
+      await page.type('#api-token', 'synthetic-valid')
+      await page.click('.token-form button[type="submit"]')
+      await page.waitForFunction(() => [...document.querySelectorAll('.item.expired')]
+        .some(item => item.textContent.includes('Session 100')))
+      assert.deepEqual(validBatches, [100, 1])
+      assert.equal(await page.evaluate(() => !!document.querySelector('.token-form')), false)
+      delayed.writeHead(401).end()
+      await page.waitForNetworkIdle()
+      assert.equal(await page.evaluate(() => !!document.querySelector('.token-form')), false,
+        'the old 401 must not reopen the token form')
+    })
+
+    await t.test('a current expiry 401 opens the token form and stops further batches', async t => {
+      const batches = []
+      replyToExpiry = (_authorization, ids, res) => {
+        batches.push(ids.length)
+        res.writeHead(401).end()
+      }
+      const page = await openPage(t, false)
+      await page.waitForSelector('.token-form')
+      await page.waitForNetworkIdle()
+      assert.deepEqual(batches, [100])
     })
   } finally {
     await browser.close()

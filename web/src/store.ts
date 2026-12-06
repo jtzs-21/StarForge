@@ -1,5 +1,5 @@
 import { computed, reactive, toRaw } from 'vue'
-import { AskRejected, askStream, deleteThread, THREADS_EXIST_BATCH_SIZE, threadsExist } from './api'
+import { AskRejected, askStream, authHeaders, deleteThread, notifyAuthRequired, THREADS_EXIST_BATCH_SIZE, threadsExist } from './api'
 import { emptyStats } from './types'
 import type { Message, Session, StreamFrame } from './types'
 import { createProgress, finishProgress, updateProgress } from './utils/progress'
@@ -57,7 +57,7 @@ interface AskAttempt {
 
 let activeAsk: AskAttempt | null = null
 const latestSaves = new Map<string, symbol>()
-const latestExpiryChecks = new Map<string, symbol>()
+let activeExpiryCheck: { invalidatedIds: Set<string> } | undefined
 interface ReplayState {
   pending?: number
   confirmed?: StartedAttempt
@@ -247,7 +247,7 @@ export function newSession(): void {
 
 function discardSession(id: string): void {
   latestSaves.delete(id)
-  latestExpiryChecks.delete(id)
+  activeExpiryCheck?.invalidatedIds.add(id)
   replayStates.delete(id)
   confirmedAttempts.delete(id)
   sessionStorage.removeItem(pendingReplayKey(id))
@@ -477,7 +477,7 @@ async function runAsk(
           s.autoTitle = f.title.trim()
           s.autoTitleSource = first
         }
-        latestExpiryChecks.delete(s.id)
+        activeExpiryCheck?.invalidatedIds.add(s.id)
         state.expired[s.id] = false
         finishProgress(progress, 'complete')
         const finalAnswer: Message = { ...answer, content: target, disposition: 'confirmed' }
@@ -716,18 +716,29 @@ export function isExpired(s: Session): boolean {
 export async function refreshExpiry(): Promise<void> {
   if (state.storageStatus !== 'ready') return
   const ids = state.sessions.map(s => s.id)
-  const check = Symbol()
-  for (const id of ids) latestExpiryChecks.set(id, check)
+  const auth = authHeaders()
+  const check = { invalidatedIds: new Set<string>() }
+  activeExpiryCheck = check
+  const isCurrent = () => activeExpiryCheck === check && auth.Authorization === authHeaders().Authorization
 
-  for (let i = 0; i < ids.length; i += THREADS_EXIST_BATCH_SIZE) {
-    const batch = ids.slice(i, i + THREADS_EXIST_BATCH_SIZE).filter(id => latestExpiryChecks.get(id) === check)
-    if (!batch.length) continue
-    const exists: Record<string, boolean> = await threadsExist(batch).catch(() => ({}))
-    for (const id of batch) {
-      // 新查询、成功答复或删除都可能在等待这一批时使结果失效。
-      if (latestExpiryChecks.get(id) !== check) continue
-      latestExpiryChecks.delete(id)
-      if (Object.hasOwn(exists, id) && typeof exists[id] === 'boolean') state.expired[id] = !exists[id]
+  try {
+    for (let i = 0; i < ids.length; i += THREADS_EXIST_BATCH_SIZE) {
+      if (!isCurrent()) return
+      const batch = ids.slice(i, i + THREADS_EXIST_BATCH_SIZE).filter(id => !check.invalidatedIds.has(id))
+      if (!batch.length) continue
+      const exists: Record<string, boolean> | null = await threadsExist(batch, auth).catch(() => ({}))
+      if (!isCurrent()) return
+      if (exists === null) {
+        notifyAuthRequired()
+        return
+      }
+      for (const id of batch) {
+        // 成功答复或删除可能在等待这一批时使单个会话的结果失效。
+        if (check.invalidatedIds.has(id)) continue
+        if (Object.hasOwn(exists, id) && typeof exists[id] === 'boolean') state.expired[id] = !exists[id]
+      }
     }
+  } finally {
+    if (activeExpiryCheck === check) activeExpiryCheck = undefined
   }
 }

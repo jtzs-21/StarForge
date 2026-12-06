@@ -9,9 +9,13 @@ export function authHeaders(extra: Record<string, string> = {}): Record<string, 
   return token ? { ...extra, Authorization: 'Bearer ' + token } : { ...extra }
 }
 
+export function notifyAuthRequired(): void {
+  window.dispatchEvent(new Event('starforge-auth-required'))
+}
+
 async function checked(resp: Response): Promise<Response> {
   if (resp.status === 401) {
-    window.dispatchEvent(new Event('starforge-auth-required'))
+    notifyAuthRequired()
     throw new AskRejected('请先设置访问令牌，再重试')
   }
   if (!resp.ok) {
@@ -143,13 +147,15 @@ export async function* askStream(
 
 export const THREADS_EXIST_BATCH_SIZE = 100
 
-export async function threadsExist(ids: string[]): Promise<Record<string, boolean>> {
+/** Return null on 401 so the refresh can check whether the request still owns the auth prompt. */
+export async function threadsExist(ids: string[], auth: Record<string, string>): Promise<Record<string, boolean> | null> {
   if (!ids.length) return {}
-  const resp = await checked(await fetch('/api/ask/threads/exists', {
-    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+  const resp = await fetch('/api/ask/threads/exists', {
+    method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ thread_ids: ids }),
-  }))
-  const data = await resp.json() as { exists: Record<string, boolean> }
+  })
+  if (resp.status === 401) return null
+  const data = await (await checked(resp)).json() as { exists: Record<string, boolean> }
   return data.exists ?? {}
 }
 

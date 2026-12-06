@@ -142,6 +142,11 @@ async def lifespan(app: FastAPI):
         except Exception:
             logger.warning("checkpoint 连接关闭失败", exc_info=True)
         try:
+            from starforge.orchestration.multiagent import close_profile_updates
+            await close_profile_updates()
+        except Exception:
+            logger.warning("画像后台任务关闭失败", exc_info=True)
+        try:
             from starforge.core.coordination import close_coordination
             from starforge.core.redis_runtime import close_cache
             await close_coordination(app)

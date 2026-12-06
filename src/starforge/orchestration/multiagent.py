@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field
 from typing_extensions import NotRequired
 
 from starforge.orchestration import jev_router
-from starforge.orchestration.checkpoint import TurnCheckpointer, staged_turn
+from starforge.orchestration.checkpoint import TurnCheckpointer, defer_turn_effect, staged_turn
 from starforge.orchestration.redis_checkpoint import delete_checkpoints, is_deleted_head, prune_checkpoints, read_head
 from starforge.orchestration.runcontext import TeamContext
 from starforge.orchestration.chatbot_model import session_title, with_session_title
@@ -69,6 +69,7 @@ from starforge.orchestration.agents import (
 from starforge.core.cache import qa_get, qa_set, semantic_cache_enabled, semantic_get_stats
 from starforge.core.coordination import ThreadBusy, drain_thread_writes, finish_thread_write, thread_slot
 from starforge.core.errors import CheckpointOutcomeUnknown, CheckpointUnavailable
+from starforge.core.executor import BoundedExecutor, BusyExecutor
 from starforge.core.redis_runtime import connection_args
 from starforge.middleware.logger import (
     bound_context,
@@ -916,18 +917,46 @@ def _memory_updater_worker(state: dict) -> None:
         logger.warning("记忆更新失败（后台）: %s", exc)
 
 
+_profile_executor: BoundedExecutor | None = None
+_profile_executor_lock = threading.Lock()
+
+
 def profile_updater_node(state: AgentState) -> dict:
-    """用户画像（L3）：每轮末尾落库。"""
+    """暂存画像字段，由已确认提交的会话安排后台写入。"""
     if is_evaluating() or not _MEMORY_PERSIST:
         return {}
     fields = [(p["key"], p["value"]) for p in state.profiles
               if isinstance(p, dict) and p.get("key") and p.get("value")]
-    try:
-        save_profiles(fields, user_id=state.user_id)
-    except Exception:
-        logger.warning("%s 用户画像写入失败（%d 个字段），保留本轮回答",
-                       timing_prefix(*state_ids(state)), len(fields), exc_info=True)
+    if fields:
+        defer_turn_effect(partial(_schedule_profile_update, fields, state.user_id, state_ids(state)))
     return {}
+
+
+def _schedule_profile_update(fields: list[tuple[str, str]], user_id: str, ids: tuple[str, str]) -> None:
+    global _profile_executor
+    with _profile_executor_lock:
+        if _profile_executor is None:
+            _profile_executor = BoundedExecutor(1, pending=16, name="starforge-profile")
+        try:
+            _profile_executor.submit(_persist_profile, fields, user_id, ids)
+        except BusyExecutor:
+            logger.warning("%s 用户画像后台队列已满，跳过本轮更新", timing_prefix(*ids))
+
+
+def _persist_profile(fields: list[tuple[str, str]], user_id: str, ids: tuple[str, str]) -> None:
+    try:
+        save_profiles(fields, user_id=user_id)
+    except Exception:
+        logger.warning("%s 用户画像写入失败（%d 个字段）",
+                       timing_prefix(*ids), len(fields), exc_info=True)
+
+
+async def close_profile_updates() -> None:
+    global _profile_executor
+    with _profile_executor_lock:
+        executor, _profile_executor = _profile_executor, None
+    if executor is not None:
+        await asyncio.to_thread(executor.shutdown, cancel_futures=True)
 
 
 def route_after_memory_postprocess(state: AgentState) -> str:

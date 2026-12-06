@@ -202,11 +202,18 @@ def _memory_transaction():
     """预留共享 SQLite 的唯一写事务，覆盖版本检查、Milvus 操作及来源提交。"""
     conn = sqlite3.connect(str(DB_PATH))
     try:
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            _revision_table(conn)
-            _topic_table(conn)
-            yield conn
+        conn.execute("BEGIN IMMEDIATE")
+        _revision_table(conn)
+        _topic_table(conn)
+        yield conn
+        try:
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or not conn.in_transaction:
+                raise
+            # Busy readers can delay commit in rollback-journal mode. Retry the
+            # same transaction while it still excludes any competing writer.
+            conn.commit()
     finally:
         conn.close()
 
@@ -279,6 +286,7 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
         except Exception:
             if attempted and not committed:
                 _recover_generation(COLLECTION + ":cache")
+                logger.warning("记忆写入后的 SQLite 事务未完成，Milvus 数据可能已变更（主题「%s」）", topic)
             logger.exception("记忆保存未完成（主题「%s」）", topic)
             raise
         finally:
@@ -499,6 +507,7 @@ def delete_research(topic: str) -> int:
         except Exception:
             if attempted and not committed:
                 _recover_generation(COLLECTION)
+                logger.warning("记忆删除后的 SQLite 事务未完成，Milvus 数据可能已变更。需重试删除或核对两端（主题「%s」）", topic)
             logger.exception("记忆删除未完成（请重试，主题「%s」）", topic)
             raise
         finally:

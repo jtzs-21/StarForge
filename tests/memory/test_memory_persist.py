@@ -87,18 +87,11 @@ def test_memory_save_reports_zero_without_raising(monkeypatch):
 
 def test_profile_updater_skips_when_off(monkeypatch):
     """关闭时 profile_updater_node 不写画像。"""
-    calls = {"n": 0}
-
-    def fake_save(fields, user_id):
-        calls["n"] += 1
-
-    monkeypatch.setattr(ma, "save_profiles", fake_save)
-    ma._MEMORY_PERSIST = False
-    try:
-        ma.profile_updater_node({"profiles": [{"key": "家乡", "value": "武汉"}]})
-        assert calls["n"] == 0, "关闭状态不写画像"
-    finally:
-        ma._MEMORY_PERSIST = True
+    pending = []
+    monkeypatch.setattr(ma, "defer_turn_effect", pending.append)
+    monkeypatch.setattr(ma, "_MEMORY_PERSIST", False)
+    ma.profile_updater_node(ma.AgentState(profiles=[{"key": "家乡", "value": "武汉"}]))
+    assert pending == []
 
 
 # ============================================================

@@ -2,6 +2,8 @@
 
 import multiprocessing as mp
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -38,42 +40,23 @@ def test_optional_profile_update_is_atomic_and_nonfatal(db, caplog):
     with sqlite3.connect(db) as conn:
         conn.execute("""CREATE TRIGGER reject_field BEFORE INSERT ON user_profile
                         WHEN NEW.key = 'rejected' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END""")
-    out = MA.profile_updater_node(MA.AgentState(user_id='test', profiles=[
-        {'key': 'existing', 'value': 'new'}, {'key': 'rejected', 'value': 'value'},
-    ]))
-    assert out == {}
+    MA._persist_profile([('existing', 'new'), ('rejected', 'value')], 'test', ('request', 'thread'))
     assert M.load_profiles('test') == [{'key': 'existing', 'value': 'old'}]
     assert 'synthetic failure' in caplog.text
 
 
-def _probe_sqlite_writer(path, pipe):
-    try:
-        with sqlite3.connect(path, timeout=0) as conn:
-            conn.execute('BEGIN IMMEDIATE')
-        pipe.send(True)
-    except sqlite3.OperationalError as exc:
-        pipe.send(str(exc))
-    finally:
-        pipe.close()
-
-
 def test_memory_mutation_holds_shared_sqlite_writer(db, monkeypatch):
     """The external mutation runs under a cross-process SQLite reservation."""
-    ctx = mp.get_context('spawn')
-    receiver, sender = ctx.Pipe(duplex=False)
-
     def synthetic_write(*args, **kwargs):
-        process = ctx.Process(target=_probe_sqlite_writer, args=(db, sender))
-        process.start()
-        try:
-            assert receiver.poll(10)
-            result = receiver.recv()
-            assert isinstance(result, str) and 'locked' in result
-        finally:
-            process.join(10)
-            if process.is_alive():
-                process.terminate()
-                process.join()
+        probe = subprocess.run([sys.executable, '-c', """
+import sqlite3, sys
+try:
+    with sqlite3.connect(sys.argv[1], timeout=0) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+except sqlite3.OperationalError as exc:
+    print(exc)
+""", str(db)], check=True, timeout=10, capture_output=True, text=True)
+        assert 'locked' in probe.stdout
         return 1
 
     monkeypatch.setattr(M, '_save_research', synthetic_write)
@@ -123,31 +106,109 @@ def test_unavailable_turn_revision_skips_optional_background_write(db, monkeypat
     MA._memory_creator_worker({'answer': 'synthetic', 'topic': 'synthetic', 'memory_revision': -1})
 
 
-def test_sqlite_commit_failure_after_remote_delete_is_reported_and_fenced(db, monkeypatch):
+def _save_before_delete_compensation(db, marker, sender):
+    M.DB_PATH = db
+
+    def save(*args):
+        marker.write_text('old memory')
+        return 1
+
+    M._save_research = save
+    M.invalidate_qa_for_topic = lambda topic: None
+    try:
+        sender.send(M.save_research('synthetic', 'old memory', expected_generation=0,
+                                    sources=['https://example.invalid/late']))
+    finally:
+        sender.close()
+
+
+def test_sqlite_commit_failure_requires_delete_retry_after_interleaved_write(db, monkeypatch):
     M.save_topic_sources('synthetic', ['https://example.invalid/source'])
+    marker = db.with_suffix('.synthetic-vector-state')
+    marker.write_text('initial memory')
+    observed_deletes = []
     real_connect = sqlite3.connect
     fail_commit = True
 
     class FailingCommit(sqlite3.Connection):
-        def __exit__(self, exc_type, exc_value, traceback):
+        def commit(self):
             nonlocal fail_commit
-            if exc_type is None and fail_commit:
+            if fail_commit:
                 fail_commit = False
-                self.rollback()
                 raise sqlite3.OperationalError('synthetic commit failure')
-            return super().__exit__(exc_type, exc_value, traceback)
+            return super().commit()
 
     class Client:
         def has_collection(self, name):
             return True
 
+    def delete(*args):
+        observed_deletes.append(marker.read_text())
+        marker.unlink()
+        return 1
+
+    compensate = M._recover_generation
+
+    def interleave_then_compensate(scope):
+        assert not marker.exists()
+        ctx = mp.get_context('spawn')
+        receiver, sender = ctx.Pipe(duplex=False)
+        with receiver, sender:
+            worker = ctx.Process(target=_save_before_delete_compensation, args=(db, marker, sender))
+            worker.start()
+            try:
+                assert receiver.poll(20)
+                assert receiver.recv() == 1
+            finally:
+                worker.join(5)
+                if worker.is_alive():
+                    worker.terminate()
+                    worker.join()
+        compensate(scope)
+
     monkeypatch.setattr(M.sqlite3, 'connect', lambda *a, **kw: real_connect(*a, **kw, factory=FailingCommit))
     monkeypatch.setattr(M.store, 'get_client', Client)
-    monkeypatch.setattr(M.store, 'delete_by_expr', lambda *a: 1)
+    monkeypatch.setattr(M.store, 'delete_by_expr', delete)
+    monkeypatch.setattr(M, '_recover_generation', interleave_then_compensate)
     with pytest.raises(sqlite3.OperationalError, match='synthetic commit failure'):
         M.delete_research('synthetic')
     assert M.memory_generation() == 1
-    assert M.load_topic_sources('synthetic')[0] == ['https://example.invalid/source']
+    assert marker.read_text() == 'old memory'
+    assert M.load_topic_sources('synthetic')[0] == ['https://example.invalid/source', 'https://example.invalid/late']
     assert M.delete_research('synthetic') == 1
     assert M.memory_generation() == 2
+    assert observed_deletes == ['initial memory', 'old memory']
+    assert not marker.exists()
+    assert M.load_topic_sources('synthetic')[0] == []
+
+
+def test_busy_commit_retries_without_releasing_writer_or_repeating_delete(db, monkeypatch):
+    M.save_topic_sources('synthetic', ['https://example.invalid/source'])
+    real_connect = sqlite3.connect
+    commits = 0
+
+    class BusyCommit(sqlite3.Connection):
+        def commit(self):
+            nonlocal commits
+            commits += 1
+            if commits == 1:
+                exc = sqlite3.OperationalError('synthetic SQLITE_BUSY')
+                exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise exc
+            with real_connect(db, timeout=0) as competing:
+                with pytest.raises(sqlite3.OperationalError, match='locked'):
+                    competing.execute('BEGIN IMMEDIATE')
+            return super().commit()
+
+    class Client:
+        def has_collection(self, name):
+            return True
+
+    deletes = []
+    monkeypatch.setattr(M.sqlite3, 'connect', lambda *a, **kw: real_connect(*a, **kw, factory=BusyCommit))
+    monkeypatch.setattr(M.store, 'get_client', Client)
+    monkeypatch.setattr(M.store, 'delete_by_expr', lambda *a: deletes.append(a) or 1)
+    assert M.delete_research('synthetic') == 1
+    assert len(deletes) == 1
+    assert M.memory_generation() == 1
     assert M.load_topic_sources('synthetic')[0] == []

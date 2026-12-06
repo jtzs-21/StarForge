@@ -67,8 +67,14 @@ def _prefix() -> str:
     return f"{settings.redis_cache_namespace}:{_fingerprint()}:"
 
 
-def _record_key(kind: str, scope: str, query: str) -> str:
-    return f"{_prefix()}{kind}:{_key_hash(scope)}:{_key_hash(query)}"
+def _scope_tag(scope: str, deletion_revision: int | None = None) -> str:
+    scope_hash = _key_hash(scope)
+    # 强一致检索生成的 QA 与旧格式隔离，复用现有 scope TAG 索引。
+    return scope_hash if deletion_revision is None else f"{scope_hash}_strong_{deletion_revision}"
+
+
+def _record_key(kind: str, scope: str, query: str, *, deletion_revision: int | None = None) -> str:
+    return f"{_prefix()}{kind}:{_scope_tag(scope, deletion_revision)}:{_key_hash(query)}"
 
 
 def cache_get(key: str):
@@ -202,7 +208,8 @@ def _vector(query: str) -> bytes:
     return emb.tobytes()
 
 
-def _write(kind: str, scope: str, query: str, payload: dict, ttl: int) -> None:
+def _write(kind: str, scope: str, query: str, payload: dict, ttl: int, *,
+           deletion_revision: int | None = None) -> None:
     if not semantic_cache_enabled() or ttl <= 0:
         return
     with observe(kind, "set") as event:
@@ -215,7 +222,7 @@ def _write(kind: str, scope: str, query: str, payload: dict, ttl: int) -> None:
             topics = {t for t in payload.get("topics", []) if isinstance(t, str)}
             if payload.get("old_topic"):
                 topics.add(payload["old_topic"])
-            fields = {"kind": kind, "scope": _key_hash(scope), "body": raw,
+            fields = {"kind": kind, "scope": _scope_tag(scope, deletion_revision), "body": raw,
                       "topics": ",".join(sorted(_key_hash(t) for t in topics))}
             try:
                 fields.update(emb=_vector(query), has_vector="1")
@@ -224,7 +231,8 @@ def _write(kind: str, scope: str, query: str, payload: dict, ttl: int) -> None:
                 fields["has_vector"] = "0"
                 event["embed_fail"] = True
             args = [item for pair in fields.items() for item in pair]
-            r.eval(_WRITE_RECORD, 1, _record_key(kind, scope, query), int(ttl), *args)
+            key = _record_key(kind, scope, query, deletion_revision=deletion_revision)
+            r.eval(_WRITE_RECORD, 1, key, int(ttl), *args)
             event.update(outcome="write", bytes=len(raw.encode("utf-8")))
         except Exception as exc:
             event["outcome"] = "error"
@@ -240,7 +248,8 @@ def _payload(raw, kind: str) -> dict | None:
         return None
 
 
-def _lookup(kind: str, scope: str, query: str, threshold: float):
+def _lookup(kind: str, scope: str, query: str, threshold: float, *,
+            deletion_revision: int | None = None):
     stats = {"candidates": 0, "best": None, "threshold": threshold,
              "hit": False, "embed_fail": False, "mode": "miss"}
     if not semantic_cache_enabled():
@@ -252,7 +261,8 @@ def _lookup(kind: str, scope: str, query: str, threshold: float):
             stats["mode"] = event["outcome"] = "unavailable"
             return None, stats
         try:
-            raw = r.hget(_record_key(kind, scope, query), "body")
+            key = _record_key(kind, scope, query, deletion_revision=deletion_revision)
+            raw = r.hget(key, "body")
             data = _payload(raw, kind)
             if data is not None:
                 stats.update(candidates=1, best=1.0, hit=True,
@@ -265,7 +275,7 @@ def _lookup(kind: str, scope: str, query: str, threshold: float):
                 return None, stats
             from redisvl.query import CountQuery, VectorQuery
             from redisvl.query.filter import Tag
-            filters = ((Tag("kind") == kind) & (Tag("scope") == _key_hash(scope))
+            filters = ((Tag("kind") == kind) & (Tag("scope") == _scope_tag(scope, deletion_revision))
                        & (Tag("has_vector") == "1"))
             stats["candidates"] = int(idx.query(CountQuery(filters)))
             if not stats["candidates"]:
@@ -302,15 +312,22 @@ def _lookup(kind: str, scope: str, query: str, threshold: float):
 
 
 @traceable("cache.qa", run_type="retriever")
-def qa_get(user_id: str, query: str, threshold: float = 0.7) -> dict | None:
-    data, stats = _lookup("qa", user_id, query, threshold)
+def qa_get(user_id: str, query: str, threshold: float = 0.7, *,
+           deletion_revision: int | None) -> dict | None:
+    if deletion_revision is None:
+        return None
+    data, stats = _lookup("qa", user_id, query, threshold, deletion_revision=deletion_revision)
     return {**data, "sim": stats["best"]} if data is not None else None
 
 
 def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "",
-           old_topic: str = "", topics: list | None = None) -> None:
+           old_topic: str = "", topics: list | None = None, *,
+           deletion_revision: int | None) -> None:
+    if deletion_revision is None:
+        return
     _write("qa", user_id, query, {"memory_text": memory_text, "old_memory": old_memory,
-           "old_topic": old_topic, "topics": topics or []}, QA_TTL)
+           "old_topic": old_topic, "topics": topics or []}, QA_TTL,
+           deletion_revision=deletion_revision)
 
 
 @traceable("cache.semantic", run_type="retriever")

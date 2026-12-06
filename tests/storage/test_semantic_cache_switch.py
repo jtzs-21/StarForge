@@ -6,8 +6,8 @@ import starforge.core.cache as C
 @pytest.mark.parametrize("kind", ["qa", "semantic"])
 def test_switch_stops_reads_and_writes(redis_cache, kind):
     r, _ = redis_cache
-    write = lambda q: C.qa_set("u", q, "正文") if kind == "qa" else C.semantic_set(q, "正文", 60)
-    read = lambda q: C.qa_get("u", q) if kind == "qa" else C.semantic_get(q)
+    write = lambda q: C.qa_set("u", q, "正文", deletion_revision=0) if kind == "qa" else C.semantic_set(q, "正文", 60)
+    read = lambda q: C.qa_get("u", q, deletion_revision=0) if kind == "qa" else C.semantic_get(q)
     write("已缓存")
     assert read("已缓存") is not None
     C.set_semantic_cache(False)
@@ -22,14 +22,14 @@ def test_switch_stops_reads_and_writes(redis_cache, kind):
 def test_exact_hit_does_not_embed_or_query_index(redis_cache, monkeypatch, kind):
     r, idx = redis_cache
     if kind == "qa":
-        C.qa_set("u", "相同问题", "正文")
+        C.qa_set("u", "相同问题", "正文", deletion_revision=0)
     else:
         C.semantic_set("相同问题", "正文", 60)
     def unexpected(*args):
         pytest.fail("exact hit performed semantic work")
     monkeypatch.setattr(C, "_embed", unexpected)
     monkeypatch.setattr(C, "_get_index", unexpected)
-    out = C.qa_get("u", "相同问题") if kind == "qa" else C.semantic_get("相同问题")
+    out = C.qa_get("u", "相同问题", deletion_revision=0) if kind == "qa" else C.semantic_get("相同问题")
     assert out is not None and not idx.queries
     assert not any(call[0] == "scan" for call in r.calls)
 
@@ -47,16 +47,16 @@ def test_connection_error_is_a_miss(redis_cache, monkeypatch):
     def fail(*args):
         raise ConnectionError("redis unavailable")
     monkeypatch.setattr(r, "hget", fail)
-    assert C.qa_get("u", "问题") is None
+    assert C.qa_get("u", "问题", deletion_revision=0) is None
     result, stats = C.semantic_get_stats("问题")
     assert result is None and stats["mode"] == "error"
 
 
 def test_index_failure_keeps_exact_cache_usable(redis_cache, monkeypatch):
     monkeypatch.setattr(C, "_get_index", lambda: None)
-    C.qa_set("u", "问题", "正文")
-    assert C.qa_get("u", "问题")["memory_text"] == "正文"
-    assert C.qa_get("u", "别的问题") is None
+    C.qa_set("u", "问题", "正文", deletion_revision=0)
+    assert C.qa_get("u", "问题", deletion_revision=0)["memory_text"] == "正文"
+    assert C.qa_get("u", "别的问题", deletion_revision=0) is None
 
 
 def test_bad_nearest_candidate_does_not_hide_a_valid_one(redis_cache, monkeypatch):

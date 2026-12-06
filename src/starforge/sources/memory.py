@@ -165,6 +165,15 @@ def memory_generation() -> int:
     return _generations()[0]
 
 
+def try_memory_generation() -> int | None:
+    """读取失败时返回 None，区分正常的初始删除版本 0。"""
+    try:
+        return memory_generation()
+    except Exception:
+        logger.warning("记忆删除版本不可用，跳过 QA 缓存", exc_info=True)
+        return None
+
+
 def memory_cache_generation() -> int:
     """知识写入版本，进检索缓存键。"""
     return _generations()[1]
@@ -337,7 +346,8 @@ def search_research(
         # 读不到版本就不知道缓存里那批结果属于哪一代，宁可不给记忆也不给过期的
         logger.warning("记忆版本不可用，本轮跳过长期记忆", exc_info=True)
         return []
-    key = (f"mem:{COLLECTION}:{deleted_gen}:{cache_gen}:{user_id}:"
+    # 旧键可能在当前删除版本下缓存了 Bounded 读返回的旧条目。
+    key = (f"mem:strong:{COLLECTION}:{deleted_gen}:{cache_gen}:{user_id}:"
            f"{query}:{limit}:{include_old}:{min_score}")
     cached = cache_get(key)
     if cached is not None:

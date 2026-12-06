@@ -46,7 +46,7 @@ def test_empty_text_is_cacheable(fake_client):
 def test_empty_cache_does_not_embed(redis_cache, monkeypatch):
     calls = []
     monkeypatch.setattr(C, "_embed", lambda q: calls.append(q))
-    assert C.qa_get("u1", "你好") is None
+    assert C.qa_get("u1", "你好", deletion_revision=0) is None
     assert C.semantic_get("你好") is None
     assert calls == []
 

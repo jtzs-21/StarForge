@@ -1089,10 +1089,8 @@ def load_memory_node(state: AgentState) -> dict:
                                        cached.get("query"), request)
         old_memory = cached.get("old_memory", "")
         old_topic = cached.get("old_topic", "")
-        # 从缓存正文还原记忆条数。
-        memory_hits = sum(1 for ln in memory_text.splitlines() if ln.startswith("- "))
-        memory_hits = max(1, memory_hits)
-        high_score = float(cached.get("sim") or 0.0)
+        memory_hits = cached.get("memory_hits", 0)
+        high_score = cached.get("memory_score", 0.0)
     else:
         _asks_old = any(w in request for w in ("去年", "以前", "之前", "很久", "上次", "历史"))
         queries = _split_queries(request)
@@ -1133,18 +1131,21 @@ def load_memory_node(state: AgentState) -> dict:
                 l3["threshold"], "true" if l3["hit"] else "false",
                 (l3.get("nearest") or "?")[:40],
                 " embed_fail=true" if l3["embed_fail"] else "")
-    if search_hit:
-        memory_text = (memory_text + "\n\n" if memory_text else "") + (
-            "以下是此前搜索到的资料（含来源），可作参考：\n"
-            + wrap_untrusted(search_hit, "search_cache")
-        )
     if (deletion_revision is not None and not cached and memory_hits
             and try_memory_generation() == deletion_revision):
         topics = list({hit["entity"].get("topic", "") for _q, hit in rows
                        if hit["entity"].get("topic")})
         # 校验之后仍可能有删除，写入必须使用开始检索前观察到的版本。
         qa_set(state.user_id, request, memory_text, old_memory, old_topic, topics,
-               deletion_revision=deletion_revision)
+               deletion_revision=deletion_revision, memory_score=high_score,
+               memory_hits=memory_hits)
+
+    # 搜索资料按独立 TTL 查读，只拼入本轮上下文。
+    if search_hit:
+        memory_text = (memory_text + "\n\n" if memory_text else "") + (
+            "以下是此前搜索到的资料（含来源），可作参考：\n"
+            + wrap_untrusted(search_hit, "search_cache")
+        )
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
 

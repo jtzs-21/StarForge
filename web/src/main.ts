@@ -1,5 +1,6 @@
 import { createApp } from 'vue'
 import App from './App.vue'
+import { sessionsReady } from './store'
 import './styles/main.css'
 
-createApp(App).mount('#app')
+void sessionsReady.then(() => createApp(App).mount('#app'))

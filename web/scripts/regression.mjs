@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import test from 'node:test'
 import ts from 'typescript'
 import { computed, reactive } from 'vue'
+import { IDBFactory } from 'fake-indexeddb'
 
 function load(path, imports = {}, bindings = {}) {
   const source = fs.readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
@@ -46,6 +47,21 @@ function storage() {
     setItem: (k, v) => values.set(k, String(v)),
     removeItem: k => values.delete(k),
   }
+}
+
+function storageWithQuota(limit) {
+  const local = storage()
+  const setItem = local.setItem
+  local.setItem = (key, value) => {
+    let bytes = Buffer.byteLength(key + value)
+    for (let i = 0; i < local.length; i++) {
+      const existing = local.key(i)
+      if (existing !== key) bytes += Buffer.byteLength(existing + local.getItem(existing))
+    }
+    if (bytes > limit) throw new DOMException('quota exceeded', 'QuotaExceededError')
+    setItem(key, value)
+  }
+  return local
 }
 globalThis.sessionStorage = storage()
 globalThis.localStorage = storage()
@@ -107,40 +123,48 @@ test('memory service errors are not displayed as an empty library', async () => 
   finally { globalThis.fetch = original }
 })
 
-function makeStore(overrides = {}, { local = storage(), tab = storage(), ...bindings } = {}) {
+const databases = new WeakMap()
+function databaseFor(local) {
+  if (!databases.has(local)) databases.set(local, new IDBFactory())
+  return databases.get(local)
+}
+
+async function makeStore(overrides = {}, { local = storage(), tab = storage(), indexedDB = databaseFor(local), ...bindings } = {}) {
   const types = load('types.ts')
-  return load('store.ts', {
+  const store = load('store.ts', {
     vue: { reactive, computed },
     './types': types,
     './utils/progress': load('utils/progress.ts'),
-    './utils/session-storage': load('utils/session-storage.ts', { '../types': types }, { localStorage: local }),
+    './utils/session-storage': load('utils/session-storage.ts', { '../types': types }, { localStorage: local, indexedDB }),
     './api': { deleteThread: async () => {}, threadsExist: async () => ({}), ...overrides },
   }, { sessionStorage: tab, ...bindings })
+  await store.sessionsReady
+  return store
 }
 
 test('automatic title persists, respects manual names and becomes stale after editing the question', async () => {
   const question = '我最近开始对天文感兴趣，请介绍木星的卫星'
   const local = storage()
   const tab = storage()
-  const store = makeStore({ async *askStream() {
+  const store = await makeStore({ async *askStream() {
     yield { done: true, answer: '回答', title: '木星的卫星', title_source: question }
   } }, { local, tab })
   await store.ask(question)
   const session = store.curSession()
   assert.equal(store.sessionTitle(session), '木星的卫星')
-  const saved = makeStore({}, { local, tab }).curSession()
+  const saved = (await makeStore({}, { local, tab })).curSession()
   assert.equal(saved.autoTitle, '木星的卫星')
   assert.equal(saved.autoTitleSource, question)
-  store.renameSession(session.id, '我的观星笔记')
+  await store.renameSession(session.id, '我的观星笔记')
   assert.equal(store.sessionTitle(session), '我的观星笔记')
-  store.renameSession(session.id, '')
+  await store.renameSession(session.id, '')
   assert.equal(store.sessionTitle(session), '木星的卫星')
   session.messages[0].content = '改成询问火星'
   assert.equal(store.sessionTitle(session), '改成询问火星')
 })
 
 test('stale automatic titles and malformed title frames are ignored or rejected', async () => {
-  const store = makeStore({ async *askStream() {
+  const store = await makeStore({ async *askStream() {
     yield { done: true, answer: '回答', title: '旧问题标题', title_source: '旧问题' }
   } })
   await store.ask('新的问题')
@@ -151,7 +175,7 @@ test('stale automatic titles and malformed title frames are ignored or rejected'
 
 test('new question after failure sends only successful history pairs', async () => {
   const calls = []
-  const store = makeStore({ async *askStream(text, id, signal, history) {
+  const store = await makeStore({ async *askStream(text, id, signal, history) {
     calls.push(history)
     yield { done: true, answer: '完成' }
   } })
@@ -169,7 +193,7 @@ test('active session cannot be deleted before stopping generation', async () => 
   let resume
   const blocked = new Promise(resolve => { resume = resolve })
   let deletes = 0
-  const store = makeStore({
+  const store = await makeStore({
     deleteThread: async () => { deletes++ },
     async *askStream() {
       yield { delta: '正在回答' }
@@ -194,7 +218,7 @@ test('regeneration sends the history prefix and uses canonical done text', async
     vue: { reactive: x => x, computed: fn => ({ get value() { return fn() } }) },
     './types': types,
     './utils/progress': load('utils/progress.ts'),
-    './utils/session-storage': load('utils/session-storage.ts', { '../types': types }),
+    './utils/session-storage': load('utils/session-storage.ts', { '../types': types }, { indexedDB: new IDBFactory() }),
     './api': {
       async *askStream(text, id, signal, history) {
         calls.push({ text, id, history })
@@ -204,6 +228,7 @@ test('regeneration sends the history prefix and uses canonical done text', async
       deleteThread: async () => {}, threadsExist: async () => ({}),
     },
   })
+  await store.sessionsReady
   const session = store.curSession()
   session.messages = [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧答案' },
     { role: 'user', content: '新问题' }, { role: 'assistant', content: '被替换' }]
@@ -282,7 +307,7 @@ test('progress survives completion in its own message but never enters localStor
   const histories = []
   const local = storage()
   const tab = storage()
-  const store = makeStore({
+  const store = await makeStore({
     async *askStream(_text, _id, _signal, history) {
       histories.push(history)
       yield startTool('a')
@@ -295,7 +320,7 @@ test('progress survives completion in its own message but never enters localStor
   const message = store.curSession().messages.at(-1)
   assert.equal(message.progress.outcome, 'complete')
   assert.equal(message.progress.thinking, '本次思考')
-  const saved = JSON.stringify(makeStore({}, { local, tab }).curSession())
+  const saved = JSON.stringify((await makeStore({}, { local, tab })).curSession())
   assert.equal(saved.includes('本次思考'), false)
   assert.equal(saved.includes('progress'), false)
   assert.equal(message.content, '最终答案')
@@ -313,7 +338,7 @@ test('tool start protocol validates IDs and required fields', () => {
 test('switching sessions during generation keeps progress attached to the original answer', async () => {
   let resume
   const blocked = new Promise(resolve => { resume = resolve })
-  const store = makeStore({
+  const store = await makeStore({
     async *askStream() {
       yield startTool('a')
       await blocked
@@ -338,18 +363,18 @@ test('cross-tab distinct conversations survive concurrent saves and an edit', as
   const firstTab = storage()
   const secondTab = storage()
   const stream = answer => ({ async *askStream() { yield { done: true, answer } } })
-  const first = makeStore(stream('第一份回答'), { local, tab: firstTab })
-  const second = makeStore(stream('第二份回答'), { local, tab: secondTab })
+  const first = await makeStore(stream('第一份回答'), { local, tab: firstTab })
+  const second = await makeStore(stream('第二份回答'), { local, tab: secondTab })
   first.newSession()
   second.newSession()
   const firstId = first.state.curId
   const secondId = second.state.curId
   await Promise.all([first.ask('第一题'), second.ask('第二题')])
-  first.renameSession(firstId, '独立会话')
+  await first.renameSession(firstId, '独立会话')
   await second.editAndResend(0, '改写第二题')
 
-  const reloadedFirst = makeStore({}, { local, tab: firstTab })
-  const reloadedSecond = makeStore({}, { local, tab: secondTab })
+  const reloadedFirst = await makeStore({}, { local, tab: firstTab })
+  const reloadedSecond = await makeStore({}, { local, tab: secondTab })
   assert.equal(reloadedFirst.state.curId, firstId)
   assert.equal(reloadedSecond.state.curId, secondId)
   assert.equal(reloadedFirst.sessionTitle(reloadedFirst.curSession()), '独立会话')
@@ -358,15 +383,15 @@ test('cross-tab distinct conversations survive concurrent saves and an edit', as
   assert.deepEqual(new Set(reloadedFirst.state.sessions.map(s => s.id)), new Set([firstId, secondId]))
 })
 
-test('cross-tab session IDs stay distinct without randomUUID on the same millisecond', () => {
+test('cross-tab session IDs stay distinct without randomUUID on the same millisecond', async () => {
   const local = storage()
   const globals = { Date: { now: () => 1234 }, crypto: { getRandomValues: crypto.getRandomValues.bind(crypto) } }
-  const first = makeStore({}, { local, ...globals })
-  const second = makeStore({}, { local, ...globals })
+  const first = await makeStore({}, { local, ...globals })
+  const second = await makeStore({}, { local, ...globals })
   assert.notEqual(first.state.curId, second.state.curId)
 })
 
-test('cross-tab legacy migration keeps existing titles, messages and usage across saves', () => {
+test('cross-tab legacy migration keeps existing titles, messages and usage across saves', async () => {
   const local = storage()
   const original = {
     id: 'legacy', ts: 1234, title: '手动名', autoTitle: '自动名', autoTitleSource: '旧问题',
@@ -378,13 +403,13 @@ test('cross-tab legacy migration keeps existing titles, messages and usage acros
   local.setItem('starforge_sessions', JSON.stringify([original]))
   const firstTab = storage()
   firstTab.setItem('starforge_thread', original.id)
-  const first = makeStore({}, { local, tab: firstTab })
-  const second = makeStore({}, { local })
+  const first = await makeStore({}, { local, tab: firstTab })
+  const second = await makeStore({}, { local })
   assert.equal(first.sessionTitle(first.curSession()), '手动名')
-  second.renameSession(second.state.curId, '另一会话')
-  first.renameSession(original.id, '')
+  await second.renameSession(second.state.curId, '另一会话')
+  await first.renameSession(original.id, '')
 
-  const reload = makeStore({}, { local, tab: firstTab })
+  const reload = await makeStore({}, { local, tab: firstTab })
   assert.equal(reload.state.curId, original.id)
   assert.equal(reload.sessionTitle(reload.curSession()), '自动名')
   assert.deepEqual(reload.curSession().messages, original.messages)
@@ -394,47 +419,41 @@ test('cross-tab legacy migration keeps existing titles, messages and usage acros
   assert.equal(reload.state.sessions.find(s => s.id === second.state.curId)?.title, '另一会话')
 })
 
-test('cross-tab legacy migration cannot overwrite a newer save made during the copy', () => {
+test('cross-tab legacy snapshot updates only supersede unmodified records', async () => {
   const local = storage()
-  const tab = storage()
-  tab.setItem('starforge_thread', 'legacy')
-  local.setItem('starforge_sessions', JSON.stringify([{ id: 'legacy', title: '原名', messages: [] }]))
-  const setItem = local.setItem
-  let interleave = true
-  local.setItem = (key, value) => {
-    if (interleave) {
-      interleave = false
-      makeStore({}, { local, tab: storage() }).renameSession('legacy', '新名字')
-    }
-    setItem(key, value)
-  }
-  makeStore({}, { local, tab })
+  const old = [
+    { id: 'legacy-a', title: '原名 A', messages: [] }, { id: 'legacy-b', title: '原名 B', messages: [] },
+  ]
+  local.setItem('starforge_sessions', JSON.stringify(old))
+  const updated = await makeStore({}, { local })
+  await updated.renameSession('legacy-a', '新版 A')
+  local.setItem('starforge_sessions', JSON.stringify(old.map(session => ({ ...session, title: '旧版修改' }))))
 
-  assert.equal(makeStore({}, { local, tab }).curSession().title, '新名字')
+  const reloaded = await makeStore({}, { local })
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-a')?.title, '新版 A')
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-b')?.title, '旧版修改')
 })
 
-test('cross-tab legacy migration keeps the snapshot when a copy fails', () => {
+test('cross-tab local deletion failure leaves the legacy record visible and can be retried', async () => {
   const local = storage()
-  const original = JSON.stringify([
-    { id: 'legacy-a', title: '旧名 A', messages: [] },
-    { id: 'legacy-b', title: '旧名 B', messages: [] },
-  ])
-  const setItem = local.setItem
-  local.setItem('starforge_sessions', original)
-  let copied = 0
-  local.setItem = (key, value) => {
-    if (++copied === 2) throw new DOMException('quota exceeded', 'QuotaExceededError')
-    setItem(key, value)
+  local.setItem('starforge_sessions', JSON.stringify([{ id: 'legacy-a', title: '旧名 A', messages: [] }]))
+  let blocked = true
+  const indexedDB = {
+    open(...args) {
+      if (blocked) throw new DOMException('quota exceeded', 'QuotaExceededError')
+      return databaseFor(local).open(...args)
+    },
   }
-  const first = makeStore({}, { local })
-  assert.equal(local.getItem('starforge_sessions'), original)
-  assert.equal(first.state.sessions.find(s => s.id === 'legacy-b')?.title, '旧名 B')
-  first.renameSession('legacy-b', '新名 B')
+  const first = await makeStore({}, { local, indexedDB })
+  await assert.rejects(first.removeSession('legacy-a'), /无法保存本地删除记录/)
+  assert.equal(first.state.sessions.find(s => s.id === 'legacy-a')?.title, '旧名 A')
+  const beforeRetry = await makeStore({}, { local })
+  assert.equal(beforeRetry.state.sessions.some(s => s.id === 'legacy-a'), true)
 
-  const reloaded = makeStore({}, { local })
-  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-a')?.title, '旧名 A')
-  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-b')?.title, '新名 B')
-  assert.equal(local.getItem('starforge_sessions'), null)
+  blocked = false
+  await first.removeSession('legacy-a')
+  const reloaded = await makeStore({}, { local })
+  assert.equal(reloaded.state.sessions.some(s => s.id === 'legacy-a'), false)
 })
 
 test('cross-tab deletion survives a stale stream save and reload of its active tab', async () => {
@@ -447,12 +466,16 @@ test('cross-tab deletion survives a stale stream save and reload of its active t
   tab.setItem('starforge_thread', 'deleted')
   let finish
   const blocked = new Promise(resolve => { finish = resolve })
-  const stale = makeStore({ async *askStream() {
+  let started
+  const streaming = new Promise(resolve => { started = resolve })
+  const stale = await makeStore({ async *askStream() {
+    started()
     await blocked
     yield { done: true, answer: '延迟返回' }
   } }, { local, tab })
-  const other = makeStore({}, { local })
+  const other = await makeStore({}, { local })
   const running = stale.ask('追问旧会话')
+  await streaming
   try {
     await other.removeSession('deleted')
   } finally {
@@ -460,7 +483,7 @@ test('cross-tab deletion survives a stale stream save and reload of its active t
     await running
   }
 
-  const reload = makeStore({}, { local, tab })
+  const reload = await makeStore({}, { local, tab })
   assert.equal(reload.state.sessions.some(s => s.id === 'deleted'), false)
   assert.equal(reload.state.curId, 'keep')
   assert.equal(reload.curSession().messages[0].content, '保留该会话')
@@ -468,43 +491,98 @@ test('cross-tab deletion survives a stale stream save and reload of its active t
 
 test('cross-tab stale actions cannot recreate a deleted conversation', async () => {
   const local = storage()
-  const first = makeStore({ async *askStream() { yield { done: true, answer: '' } } }, { local })
+  const first = await makeStore({ async *askStream() { yield { done: true, answer: '' } } }, { local })
   await first.ask('待删除')
   const id = first.state.curId
   const staleTab = storage()
   staleTab.setItem('starforge_thread', id)
   let requests = 0
-  const stale = makeStore({ async *askStream() {
+  const stale = await makeStore({ async *askStream() {
     requests++
     yield { done: true, answer: '' }
   } }, { local, tab: staleTab })
 
   await first.removeSession(id)
   await stale.ask('不应发送')
-  stale.renameSession(id, '不应恢复')
+  await stale.renameSession(id, '不应恢复')
 
   assert.equal(requests, 0)
-  assert.equal(makeStore({}, { local, tab: staleTab }).state.sessions.some(s => s.id === id), false)
+  assert.equal((await makeStore({}, { local, tab: staleTab })).state.sessions.some(s => s.id === id), false)
 })
 
-test('cross-tab deletion can reclaim storage for its marker when the quota is full', async () => {
-  const local = storage()
+test('cross-tab modern records can be saved and deleted with no Web Storage space', async () => {
+  const local = storageWithQuota(0)
   const stream = { async *askStream() { yield { done: true, answer: '' } } }
-  const first = makeStore(stream, { local })
+  const first = await makeStore(stream, { local })
   await first.ask('占用剩余配额的会话')
   const id = first.state.curId
-  const stale = makeStore({}, { local })
-  const maxEntries = local.length
-  const setItem = local.setItem
-  local.setItem = (key, value) => {
-    if (local.length >= maxEntries && local.getItem(key) === null) {
-      throw new DOMException('quota exceeded', 'QuotaExceededError')
-    }
-    setItem(key, value)
-  }
+  const stale = await makeStore({}, { local })
+  assert.equal(stale.state.sessions.some(s => s.id === id), true)
 
   await first.removeSession(id)
-  stale.renameSession(id, '不应恢复')
+  await stale.renameSession(id, '不应恢复')
 
-  assert.equal(makeStore({}, { local }).state.sessions.some(s => s.id === id), false)
+  assert.equal((await makeStore({}, { local })).state.sessions.some(s => s.id === id), false)
+})
+
+test('cross-tab full legacy snapshot deletion survives old and new stale writes', async () => {
+  const limit = 5 * 1024 * 1024
+  const local = storageWithQuota(limit)
+  const key = 'starforge_sessions'
+  const initial = JSON.stringify([{ id: 'legacy-a', title: 'OLD', messages: [{ role: 'user', content: '待删除' }] }, {
+    id: 'legacy-b', messages: [{ role: 'user', content: '' }],
+  }])
+  const snapshot = initial.replace('"content":""',
+    '"content":"' + 'x'.repeat(limit - Buffer.byteLength(key + initial)) + '"')
+  local.setItem(key, snapshot)
+  const owner = await makeStore({}, { local })
+  const stale = await makeStore({}, { local })
+
+  await owner.removeSession('legacy-a')
+  assert.equal(owner.state.sessions.some(s => s.id === 'legacy-a'), false)
+  local.setItem(key, snapshot.replace('"OLD"', '"BAD"'))
+  await stale.renameSession('legacy-a', 'STALE')
+
+  const reload = await makeStore({}, { local })
+  assert.equal(reload.state.sessions.some(s => s.id === 'legacy-a'), false)
+  assert.equal(reload.state.sessions.some(s => s.id === 'legacy-b'), true)
+})
+
+test('cross-tab title update of a 3 MiB legacy conversation still fits after upgrade', async () => {
+  const local = storageWithQuota(5 * 1024 * 1024)
+  local.setItem('starforge_sessions', JSON.stringify([
+    { id: 'legacy-a', title: 'OLD', messages: [] }, {
+      id: 'legacy-b', title: 'KEEP', messages: [{ role: 'user', content: 'x'.repeat(3 * 1024 * 1024) }],
+    },
+  ]))
+  const first = await makeStore({}, { local })
+  await first.renameSession('legacy-b', 'SAME')
+
+  const reloaded = await makeStore({}, { local })
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-b')?.title, 'SAME')
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-b')?.messages[0].content.length, 3 * 1024 * 1024)
+})
+
+test('cross-tab upgrade retains a distinct ID saved by an already-open legacy page', async () => {
+  const local = storage()
+  const key = 'starforge_sessions'
+  const first = { id: 'legacy-a', messages: [] }
+  const distinct = { id: 'legacy-new', title: '旧页面所建', messages: [] }
+  local.setItem(key, JSON.stringify([first]))
+  const getItem = local.getItem
+  let interleave = true
+  local.getItem = requestedKey => {
+    const value = getItem(requestedKey)
+    if (requestedKey === key && interleave) {
+      interleave = false
+      local.setItem(key, JSON.stringify([first, distinct]))
+    }
+    return value
+  }
+  const upgraded = await makeStore({}, { local })
+  await upgraded.renameSession('legacy-a', '新版修改')
+
+  const reloaded = await makeStore({}, { local })
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-new')?.title, '旧页面所建')
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-a')?.title, '新版修改')
 })

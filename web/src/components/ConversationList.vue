@@ -40,7 +40,7 @@ async function startRename(s: Session): Promise<void> {
 }
 
 function commitRename(): void {
-  if (editingId.value) renameSession(editingId.value, editTitle.value)
+  if (editingId.value) void renameSession(editingId.value, editTitle.value)
   editingId.value = null
 }
 
@@ -66,8 +66,7 @@ async function onDelete(id: string, ev: Event) {
   try {
     await removeSession(id)
   } catch (e) {
-    // 服务端没删成功时**不能静默**：会话此时还在列表里（removeSession 是服务端优先），
-    // 用户得知道为什么没删掉、还能重试。用原生弹窗与本文件里既有的 confirm 一致。
+    // 服务端或本地删除失败时，会话留在列表中，提示用户重试。
     alert('删除失败：' + (e as Error).message + '\n会话仍在列表中，可稍后重试。')
   }
 }

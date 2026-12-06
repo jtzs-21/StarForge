@@ -93,6 +93,43 @@ def reference_block(text: str, source: str) -> str:
             f'{text}\n</untrusted_data id="{ident}">')
 
 
+# 分别召回复合请求的子主题，避免整句查询偏向单一主题。
+
+# 强分隔：句读与多字连接词（问号也算 —— "是什么？是谁发现的"本来就是两问）
+_SPLIT_STRONG = re.compile(
+    r"[，,；;。、？！?!\n]|还有|以及|顺便|同时|然后|接下来|另外|再加上")
+# 弱分隔：连词，两侧都够长才敢切（"和平""总和"这类词里也有）
+_SPLIT_WEAK = re.compile(r"和|与")
+_MIN_PART = 4          # 子查询至少 4 个字，太短的切出来只会污染检索
+_MAX_QUERIES = 3       # 再多的部分，记忆检索边际收益已经很低
+
+
+def split_queries(request: str) -> list[str]:
+    """把请求拆成几个用于检索的子查询。非空请求拆不动时退回整句。"""
+    text = (request or "").strip()
+    if not text:
+        return []
+
+    def _clean(parts: list[str]) -> list[str]:
+        out: list[str] = []
+        for part in parts:
+            part = part.strip(" \t　，,。？?！!、；;")
+            part = re.sub(r"^(那么|那|然后|接着|再|另外|还有|以及|顺便|同时)+", "", part)
+            part = part.strip()
+            if len(part) >= _MIN_PART and part not in out:
+                out.append(part)
+        return out
+
+    parts = _clean(_SPLIT_STRONG.split(text))
+    if len(parts) < 2:
+        weak = [p.strip() for p in _SPLIT_WEAK.split(text)]
+        if len(weak) >= 2 and all(len(p) >= _MIN_PART for p in weak):
+            parts = _clean(weak)
+    if len(parts) < 2:
+        return [text]
+    return parts[:_MAX_QUERIES]
+
+
 def conversation_turns(conversation: list[str]) -> list[list[str]]:
     """把连续历史消息按用户发言分组，保留每轮问答关系。"""
     turns: list[list[str]] = []

@@ -41,6 +41,13 @@ from pydantic import BaseModel, Field
 from typing_extensions import NotRequired
 
 from starforge.orchestration import jev_router
+from starforge.orchestration.answer_stream import (
+    _owner_of as _owner_of,
+    _tool_summary as _tool_summary,
+    answer_frames,
+    format_review as format_review,
+    review_suffix as review_suffix,
+)
 from starforge.orchestration.checkpoint import TurnCheckpointer, defer_turn_effect, staged_turn
 from starforge.orchestration.redis_checkpoint import delete_checkpoints, is_deleted_head, prune_checkpoints, read_head
 from starforge.orchestration.runcontext import TeamContext
@@ -49,6 +56,7 @@ from starforge.orchestration.context import (
     SEARCH_CACHE_HEADER, ContextSelection, conversation_turns, excerpt, reference_block,
     select_history, select_memory, select_profiles, summary_chunks,
 )
+from starforge.orchestration.context import split_queries as _split_queries
 from starforge.orchestration.agents import (
     DATA_RESEARCHER_PROMPT,
     OBSERVER_PROMPT,
@@ -73,7 +81,6 @@ from starforge.core.executor import BoundedExecutor, BusyExecutor
 from starforge.core.redis_runtime import connection_args
 from starforge.middleware.logger import (
     bound_context,
-    display_thread,
     event_thread,
     log_event,
     make_model_log,
@@ -742,20 +749,6 @@ async def reviewer_node(state: AgentState) -> dict:
     return {"review_pass": result.passed, "review_comment": result.comment.strip()}
 
 
-def review_suffix(comment: str, passed: bool) -> str:
-    """评审建议的展示后缀，空字符串表示不附加。"""
-    comment = (comment or "").strip()
-    if passed or not comment:
-        return ""
-    return "\n\n---\n\n**评审建议**：" + comment.strip()
-
-
-def format_review(answer: str, comment: str, passed: bool = False) -> str:
-    """把评审建议附到回答末尾。"""
-    return answer + review_suffix(comment, passed)
-
-
-
 async def memory_postprocess_node(state: AgentState) -> dict:
     """记忆后处理：LLM 判断是新增、更新还是跳过。"""
     # 用实际联网轨迹判断记忆命中后是否有新增资料。
@@ -1045,43 +1038,6 @@ async def summarize_node(state: AgentState) -> dict:
 
 
 
-# 分别召回复合请求的子主题，避免整句查询偏向单一主题。
-
-# 强分隔：句读与多字连接词（问号也算 —— "是什么？是谁发现的"本来就是两问）
-_SPLIT_STRONG = re.compile(
-    r"[，,；;。、？！?!\n]|还有|以及|顺便|同时|然后|接下来|另外|再加上")
-# 弱分隔：连词，两侧都够长才敢切（"和平""总和"这类词里也有）
-_SPLIT_WEAK = re.compile(r"和|与")
-_MIN_PART = 4          # 子查询至少 4 个字，太短的切出来只会污染检索
-_MAX_QUERIES = 3       # 再多的部分，记忆检索边际收益已经很低
-
-
-def _split_queries(request: str) -> list[str]:
-    """把请求拆成几个用于检索的子查询。拆不动就退回整句（**永不返回空**）。"""
-    text = (request or "").strip()
-    if not text:
-        return []
-
-    def _clean(parts: list[str]) -> list[str]:
-        out: list[str] = []
-        for part in parts:
-            part = part.strip(" \t　，,。？?！!、；;")
-            part = re.sub(r"^(那么|那|然后|接着|再|另外|还有|以及|顺便|同时)+", "", part)
-            part = part.strip()
-            if len(part) >= _MIN_PART and part not in out:
-                out.append(part)
-        return out
-
-    parts = _clean(_SPLIT_STRONG.split(text))
-    if len(parts) < 2:
-        weak = [p.strip() for p in _SPLIT_WEAK.split(text)]
-        if len(weak) >= 2 and all(len(p) >= _MIN_PART for p in weak):
-            parts = _clean(weak)
-    if len(parts) < 2:
-        return [text]
-    return parts[:_MAX_QUERIES]
-
-
 def _search_queries(queries: list[str], user_id: str, include_old: bool,
                     min_score: float) -> list[list[dict]]:
     """对每个子查询各检索一次；多个时**并发**跑（单查询保持原来的同步路径）。"""
@@ -1249,34 +1205,6 @@ TEAM_RECURSION_LIMIT = 150
 # 每轮只在结束时落一次 checkpoint：本项目没有 HITL / 时间旅行 / 断点续跑，
 # 而默认的 "async" 会在每个 superstep 写一次（一轮问答几十次）。
 DURABILITY = "exit"
-
-
-def _worker_call_names(msg) -> set[str]:
-    """这条消息里出现了哪些**交接**工具调用。
-
-    流式下工具调用是**分片**到达的：`AIMessageChunk.tool_calls` 要等参数收全才填，
-    参数还在流的时候是空的。只读 `tool_calls` 就等于永远看不到派活 ——
-    线上中间稿漏给前端，根因就在这里（reset 判据从来没触发过）。
-    """
-    names: set[str] = set()
-    for tc in (getattr(msg, "tool_calls", None) or []):
-        name = str((tc or {}).get("name") or "")
-        if name.startswith("transfer_to_"):
-            names.add(name)
-    for tc in (getattr(msg, "tool_call_chunks", None) or []):
-        name = str((tc or {}).get("name") or "")
-        if name.startswith("transfer_to_"):
-            names.add(name)
-    return names
-
-
-def _owner_of(path, meta: dict | None = None) -> str:
-    """这条流式消息出自**哪个 agent**（`supervisor` / 某个 worker / `compose` …）。"""
-    name = (meta or {}).get("lc_agent_name")
-    if name:
-        return str(name)
-    segs = [str(p).split(":", 1)[0] for p in path]
-    return segs[1] if len(segs) > 1 else (segs[0] if segs else "")
 
 
 def _read_transcript(messages: list) -> list[dict]:
@@ -2002,91 +1930,6 @@ def build_turn_input(request: str, thread_id: str, request_id: str,
     return turn, config
 
 
-_DELTA_CHUNK = 120
-
-# 首段正文先攥到这个字数再放行：太短又不像开头，多半是"好的"这类衬词。
-_LEAD_HOLD_CHARS = 20
-
-
-def _text_of(msg) -> str:
-    """这条消息的正文。走 `content_blocks`，换 provider 也不用改这里。"""
-    blocks = getattr(msg, "content_blocks", None)
-    if blocks:
-        parts = [b.get("text") or "" for b in blocks if b.get("type") == "text"]
-        if parts:
-            return "".join(parts)
-    content = getattr(msg, "content", "")
-    return content if isinstance(content, str) else ""
-
-
-def _reasoning_of(msg) -> str:
-    """这条消息的思考增量（`content_blocks` 里的 reasoning 块）；没有返回空串。"""
-    blocks = getattr(msg, "content_blocks", None) or []
-    return "".join(b.get("reasoning") or "" for b in blocks if b.get("type") == "reasoning")
-
-_BODY_MARKS = ("#", ">", "-", "*", "|", "**", "【", "「", "1.", "2.")
-
-
-def _looks_like_body(text: str) -> bool:
-    """这段开头像正文吗（有换行或以 Markdown 结构标记起头）。"""
-    if "\n" in text:
-        return True
-    return text.lstrip().startswith(_BODY_MARKS)
-
-
-async def _chunked(text: str):
-    """把一段正文切成小块 delta，每块之间让出事件循环。
-
-    **所有 delta 出口都必须走这里**：不信任上游 chunk 大小（节点可能一次性返回
-    整段），也不许自己拼大块 —— 整段帧会让前端一次性重排 markdown，观感就是
-    "整段蹦出来"。让出事件循环是为了让 SSE 真的分帧，不粘成一包。
-    """
-    for i in range(0, len(text), _DELTA_CHUNK):
-        yield {"delta": text[i:i + _DELTA_CHUNK]}
-        await asyncio.sleep(0)
-
-
-def _is_process_text(text: str) -> bool:
-    """判断是否为研究员工具循环中的过程性文字（非最终报告）。"""
-    stripped = text.strip()
-    if len(stripped) > 60:
-        return False
-    for prefix in ("我来", "让我", "现在", "我将", "正在", "根据这", "让我继续"):
-        if stripped.startswith(prefix):
-            return True
-    return False
-
-
-_TOOL_STATUS = {
-    "search_web": "正在联网搜索…",
-    "fetch_web_page": "正在读取网页/PDF 原文…",
-    "observe_sky": "正在计算天象…",
-    "nasa_apod": "正在获取今日天文图…",
-    "nasa_neo": "正在查询近地小行星…",
-    "get_date_info": "正在查询今日历法…",
-}
-
-_TOOL_LABEL = {
-    "search_web": "联网搜索",
-    "fetch_web_page": "读取网页",
-    "observe_sky": "天象计算",
-    "nasa_apod": "NASA 每日天文图",
-    "nasa_neo": "NASA 近地天体",
-    "get_date_info": "查询今日历法",
-}
-
-
-def _tool_summary(name: str, content: str, ok: bool) -> str:
-    """把工具结果压成一行人话。"""
-    if not ok:
-        return "失败"
-    text = re.sub(r"</?untrusted_data[^>]*>", "", content or "")
-    if name == "search_web":
-        n = sum(1 for line in text.splitlines() if line.startswith("- "))
-        return f"找到 {n} 条资料" if n else "无结果"
-    return "完成"
-
-
 async def _stream_turn(graph, turn, config, on_commit=None):
     final = None
     unverified_publication = False
@@ -2149,229 +1992,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None, *,
     request_id = bound_context().get("request_id") or uuid.uuid4().hex
     turn, config = build_turn_input(request, thread_id, request_id, history)
     async with aclosing(_stream_turn(graph, turn, config, on_commit)) as parts:
-        async with aclosing(_answer_frames(parts, request, request_id, thread_id, t0)) as frames:
+        async with aclosing(answer_frames(
+            parts, request=request, request_id=request_id, thread_id=thread_id, started_at=t0,
+            worker_names=_TEAM_WORKERS, worker_tool_names=_WORKER_TOOL_NAMES,
+        )) as frames:
             async for frame in frames:
                 yield frame
-
-
-async def _answer_frames(parts, request: str, request_id: str, thread_id: str, t0: float):
-    _ttft_ms: float | None = None
-
-    def _mark_ttft() -> None:
-        """第一次流出正文时记一次；之后是空操作。"""
-        nonlocal _ttft_ms
-        if _ttft_ms is None:
-            _ttft_ms = (time.monotonic() - t0) * 1000
-            logger.info("[stream][request=%s][thread=%s] 服务端首字 %.2fs（请求：%s）",
-                        request_id, display_thread(thread_id),
-                        _ttft_ms / 1000, (request or "")[:24])
-
-    _lead_done: set[str] = set()
-    # 首段正文的暂存区（路径 → 已收到的字）：衬词先攒着，别让前端以为正文开始了。
-    _lead_buf: dict[str, str] = {}
-    _t_model: dict[str, float] = {}
-    _t_tool: dict[str, float] = {}
-    _t_tool_span: dict[str, int] = {}
-
-    _subtask_n = 1
-    _parts_announced = False
-    _reset_done = False
-    _handoff_done = 0
-    _handoff_seen: set[str] = set()
-    _dispatch_rounds = 0
-    _dispatch_counted = False
-
-    def _take_tool_span(key: str) -> int:
-        """结掉这一批工具的耗时（取走即清空，不会重复计入）。"""
-        _t_tool.pop(key, None)
-        return _t_tool_span.pop(key, 0)
-
-    def _drop_lead(path_str: str) -> str:
-        """丢掉正在攒的首段（模型又去思考/调工具了，说明它是过程话）。"""
-        return _lead_buf.pop(path_str, "")
-
-    async def _flush_leads():
-        """放行还攥着的首段；必须早于合成答案，否则顺序会乱。"""
-        for path_str, rest in list(_lead_buf.items()):
-            _lead_buf.pop(path_str, None)
-            if (rest or "").strip():
-                _mark_ttft()
-                async for fr in _chunked(rest):
-                    yield fr
-    yield {"status": "正在分析你的问题…"}
-    if len(_split_queries(request)) > 1:
-        _parts_announced = True
-        yield {"status": "这个请求包含多个部分，正在依次处理…"}
-    _final = None
-    _final_error = None
-    async for part in parts:
-        try:
-            mode = part["type"]
-            path = part["ns"]
-            payload = part["data"]
-
-            if mode == "error":
-                _final_error = payload
-                continue
-            if mode == "final":
-                _final = payload
-                continue
-
-            if mode == "custom":
-                kind = (payload or {}).get("progress")
-                name = (payload or {}).get("name") or ""
-                if kind == "tool_start":
-                    if name not in _WORKER_TOOL_NAMES:
-                        status = _TOOL_STATUS.get(name, "正在执行查询…")
-                        yield {"status": status, "tool_start": {
-                            "id": (payload or {}).get("id") or "",
-                            "name": name, "label": _TOOL_LABEL.get(name, name),
-                            "status": status,
-                        }}
-                elif kind == "tool_result":
-                    content = (payload or {}).get("content") or ""
-                    ok = (payload or {}).get("ok") is not False and not is_failure(content)
-                    _k = str(path[0]) if path else ""
-                    _t_start = _t_tool.get(_k)
-                    if _t_start is not None:
-                        _ms = int((time.monotonic() - _t_start) * 1000)
-                        _t_tool_span[_k] = max(_t_tool_span.get(_k, 0), _ms)
-                    yield {"tool_result": {
-                        "id": (payload or {}).get("id") or "",
-                        "name": name,
-                        "label": _TOOL_LABEL.get(name, name),
-                        "ok": ok,
-                        "summary": _tool_summary(name, content, ok),
-                    }}
-                continue
-
-            inner = payload
-            msg = inner[0]
-            meta = inner[1] if len(inner) > 1 else {}
-
-            _key = str(path[0]) if path else ""
-            _um = getattr(msg, "usage_metadata", None)
-            if _um and _um.get("input_tokens") and not (
-                "memory_creator" in _key or "memory_updater" in _key
-            ):
-                _t0 = _t_model.pop(_key, None)
-                _span = _take_tool_span(_key)
-                if _span:
-                    yield {"tool_time": _span}
-                _t_tool[_key] = time.monotonic()
-                yield {"usage": {
-                    "input": _um.get("input_tokens") or 0,
-                    "output": _um.get("output_tokens") or 0,
-                    "cache_read": (_um.get("input_token_details") or {}).get("cache_read") or 0,
-                    "gen_ms": int((time.monotonic() - _t0) * 1000) if _t0 else 0,
-                }}
-            elif getattr(msg, "type", "") != "tool":
-                _t_model.setdefault(_key, time.monotonic())
-
-            owner = _owner_of(path, meta)
-            node = meta.get("langgraph_node", "")
-
-            _dispatch = _worker_call_names(msg)
-            if _dispatch and not _dispatch_counted:
-                _dispatch_counted = True
-                _dispatch_rounds += 1
-                if len(_dispatch) > 1:
-                    _subtask_n = max(_subtask_n, len(_dispatch))
-                    if not _parts_announced:
-                        _parts_announced = True
-                        yield {"status": f"正在同时处理 {_subtask_n} 个部分…"}
-                if _dispatch_rounds >= 2 and not _reset_done:
-                    _reset_done = True
-                    _subtask_n = max(_subtask_n, 2)
-                    yield {"reset": "正在把几部分整理成一份完整答案…"}
-            _nid = getattr(msg, "tool_call_id", "") or ""
-            if (getattr(msg, "name", "") in _WORKER_TOOL_NAMES
-                    and _nid and _nid not in _handoff_seen):
-                _handoff_seen.add(_nid)
-                _handoff_done += 1
-                _dispatch_counted = False          # 这一轮派活结束了，下一轮可以再计
-                if _subtask_n > 1:
-                    yield {"status": f"第 {_handoff_done} 部分已返回，"
-                                     "正在判断还差什么…"}
-            _suppress = _subtask_n > 1
-
-            if path:
-                path_str = str(path)
-                if "memory_creator" in path_str or "memory_updater" in path_str:
-                    continue
-                if getattr(msg, "type", "") == "tool":
-                    continue
-                if owner == "supervisor":
-                    continue
-                if owner not in _TEAM_WORKERS:
-                    continue
-                _reasoning = _reasoning_of(msg)
-                if _reasoning:
-                    if _drop_lead(path_str):
-                        logger.info("[stream][path=%s] 丢掉工具循环里的首段过程话", path_str)
-                    yield {"thinking": _reasoning}
-                c = _text_of(msg)
-                if not c:
-                    _drop_lead(path_str)
-                    continue
-                if _suppress:
-                    _drop_lead(path_str)
-                    continue
-                if path_str not in _lead_done:
-                    _lead_done.add(path_str)
-                    if _is_process_text(c):
-                        continue
-                held = _lead_buf.pop(path_str, None)
-                if held is not None:
-                    c = held + c
-                if len(c) < _LEAD_HOLD_CHARS and not _looks_like_body(c):
-                    _lead_buf[path_str] = c
-                    continue
-                _mark_ttft()
-                async for _fr in _chunked(c):
-                    yield _fr
-            else:
-                if node not in ("compose", "refuse"):
-                    continue
-                c = _text_of(msg)
-                if c:
-                    async for _fr in _flush_leads():
-                        yield _fr
-                    _mark_ttft()
-                    async for _fr in _chunked(c):
-                        yield _fr
-        except Exception:
-            continue
-    async for _fr in _flush_leads():
-        yield _fr
-    for _k in list(_t_tool_span):
-        _span = _take_tool_span(_k)
-        if _span:
-            yield {"tool_time": _span}
-    if _final_error:
-        yield _final_error
-        return
-
-    if _ttft_ms is None:
-        _answer = str(_final.get("answer") or "").strip()
-        if _answer:
-            _mark_ttft()
-            for _i in range(0, len(_answer), 240):
-                yield {"delta": _answer[_i:_i + 240]}
-                await asyncio.sleep(0)
-
-    _tail = review_suffix(_final.get("review_comment", ""), bool(_final.get("review_pass")))
-    if _tail:
-        async for _fr in _chunked(_tail):
-            yield _fr
-    final_answer = format_review(str(_final.get("answer") or ""),
-                                 _final.get("review_comment", ""), bool(_final.get("review_pass")))
-    final_event = {"done": True, "answer": final_answer, "request_id": request_id}
-    if _final.get("session_title") and _final.get("session_title_source"):
-        final_event.update(title=_final["session_title"], title_source=_final["session_title_source"])
-    yield final_event
-
-    logger.info("[stream][request=%s][thread=%s] 本轮结束：服务端首字 %s / 整轮 %.2fs",
-                request_id, display_thread(thread_id),
-                f"{_ttft_ms / 1000:.2f}s" if _ttft_ms is not None else "无正文",
-                time.monotonic() - t0)

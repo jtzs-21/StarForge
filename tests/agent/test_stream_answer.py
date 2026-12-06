@@ -103,6 +103,32 @@ def _text(events):
     return "".join(ev["delta"] for ev in events if ev.get("delta"))
 
 
+def test_projection_flushes_held_text_before_terminal_error():
+    from starforge.orchestration.answer_stream import answer_frames
+
+    error = {"error": "会话存储暂不可用，请稍后重试", "outcome": "unknown", "request_id": "r"}
+
+    async def parts():
+        yield _sub("短正文")
+        yield _part((), "messages", None)  # 一条无法投影的事件不应打断其余帧。
+        yield _progress("search_web", content="- 合成资料")
+        yield _part((), "error", error)
+
+    async def collect():
+        return [frame async for frame in answer_frames(
+            parts(), request="问题", request_id="r", thread_id="t", started_at=0,
+            worker_names={"researcher"}, worker_tool_names={"transfer_to_researcher"},
+        )]
+
+    assert asyncio.run(collect()) == [
+        {"status": "正在分析你的问题…"},
+        {"tool_result": {"id": "", "name": "search_web", "label": "联网搜索",
+                         "ok": True, "summary": "找到 1 条资料"}},
+        {"delta": "短正文"},
+        error,
+    ]
+
+
 def test_astream_asks_for_the_typed_v2_parts_and_exit_durability():
     """必须显式要 v2 一致形状 + 结束时才落 checkpoint（默认每个 superstep 都写）。"""
     from starforge.orchestration.multiagent import DURABILITY

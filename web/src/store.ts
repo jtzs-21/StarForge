@@ -4,8 +4,10 @@ import { emptyStats } from './types'
 import type { Message, Session, StreamFrame } from './types'
 import { createProgress, finishProgress, updateProgress } from './utils/progress'
 import {
-  deleteStoredSession, isSessionDeleted, loadSessions, onSessionStorageUpgrade, saveSession, startUnlessDeleted,
+  clearUncommittedAttempt, deleteStoredSession, isSessionDeleted, loadSessions, onSessionStorageUpgrade,
+  saveSession, startUnlessDeleted,
 } from './utils/session-storage'
+import type { RecoveryAttempt } from './utils/session-storage'
 
 const THREAD_KEY = 'starforge_thread'
 const MAX_SESSION_MESSAGES = 50
@@ -48,7 +50,7 @@ export const state = reactive({
 
 interface AskAttempt {
   controller: AbortController
-  request: number | undefined
+  request?: RecoveryAttempt
   terminal: { answer: string } | null
   finishPresentation: boolean
 }
@@ -57,11 +59,11 @@ let activeAsk: AskAttempt | null = null
 const latestSaves = new Map<string, symbol>()
 interface ReplayState {
   pending?: number
-  confirmed?: number
+  confirmed?: RecoveryAttempt
   savedThrough: number
 }
 const replayStates = new Map<string, ReplayState>()
-let nextRequest = 0
+let confirmedAttempts = new Map<string, number>()
 const messageKeys = new WeakMap<Message, number>()
 let nextMessageKey = 0
 
@@ -122,7 +124,7 @@ function needsReplay(id: string): boolean {
   const replay = replayStates.get(id)
   if (!replay) return sessionStorage.getItem(pendingReplayKey(id)) !== null
   // An acknowledged server turn still needs a marker for reload until IndexedDB saves it.
-  return replay.pending !== undefined && replay.pending > (replay.confirmed ?? -1)
+  return replay.pending !== undefined && replay.pending > (replay.confirmed?.order ?? -1)
 }
 
 async function persist(s: Session): Promise<void> {
@@ -130,12 +132,13 @@ async function persist(s: Session): Promise<void> {
   latestSaves.set(s.id, save)
   const replay = replayStates.get(s.id)
   const confirmed = replay?.confirmed
-  const result = await saveSession(s)
+  const result = await saveSession(s, confirmedAttempts.get(s.id) ?? 0, confirmed)
   if (result === 'outdated') markStorageOutdated()
   const saved = result === 'committed' || result === 'verified-late'
   if (saved && replay && confirmed !== undefined && replayStates.get(s.id) === replay) {
     // This snapshot can only confirm requests through its own success frame.
-    replay.savedThrough = Math.max(replay.savedThrough, confirmed)
+    replay.savedThrough = Math.max(replay.savedThrough, confirmed.order)
+    confirmedAttempts.set(s.id, Math.max(confirmedAttempts.get(s.id) ?? 0, confirmed.order))
     clearSavedReplay(s.id, replay)
   }
   if (latestSaves.get(s.id) !== save) return
@@ -145,6 +148,9 @@ async function persist(s: Session): Promise<void> {
     state.storageNotice = '此会话已在另一标签页删除。'
   } else if (saved) {
     delete state.unsaved[s.id]
+  } else if (result === 'superseded') {
+    delete state.unsaved[s.id]
+    state.storageNotice = '此会话已在另一标签页更新，请保留未保存的内容后刷新页面。'
   } else {
     state.unsaved[s.id] = result === 'unconfirmed' ? 'unconfirmed' : true
   }
@@ -195,9 +201,10 @@ export function reloadSessions(): Promise<void> {
   if (!loadingSessions) {
     state.storageStatus = 'loading'
     state.storageNotice = ''
-    loadingSessions = loadSessions().then(({ sessions, deletedIds }) => {
+    loadingSessions = loadSessions().then(({ sessions, deletedIds, confirmedAttempts: confirmed }) => {
       if (state.storageStatus === 'outdated') return
       state.sessions = sessions
+      confirmedAttempts = confirmed
       for (const id of deletedIds) sessionStorage.removeItem(pendingReplayKey(id))
       setCurrent(deletedIds.has(state.curId) ? sessions[0]?.id ?? mkId() : state.curId)
       state.storageStatus = 'ready'
@@ -233,6 +240,7 @@ export function newSession(): void {
 function discardSession(id: string): void {
   latestSaves.delete(id)
   replayStates.delete(id)
+  confirmedAttempts.delete(id)
   sessionStorage.removeItem(pendingReplayKey(id))
   state.sessions = state.sessions.filter(x => x.id !== id)
   delete state.expired[id]
@@ -347,24 +355,26 @@ async function runAsk(
   state.streaming = true
   state.streamingThreadId = s.id
   const attempt: AskAttempt = {
-    controller: new AbortController(), request: undefined, terminal: null, finishPresentation: false,
+    controller: new AbortController(), terminal: null, finishPresentation: false,
   }
   activeAsk = attempt
 
-  const history = options.history !== undefined || needsReplay(s.id) || hasUnresolvedTurn(s.messages)
-    ? replayHistory(options.history ?? messages.slice(0, -1)) : undefined
   let replay: ReplayState | undefined
   let previousPending: number | undefined
   let frames: AsyncGenerator<StreamFrame> | null | undefined
   try {
-    frames = await startUnlessDeleted(s.id, () => {
-      if (state.storageStatus !== 'ready' || attempt.controller.signal.aborted || options.canStart?.() === false) {
-        return undefined
-      }
+    const canStart = () => state.storageStatus === 'ready' && !attempt.controller.signal.aborted
+      && options.canStart?.() !== false
+    frames = await startUnlessDeleted(s.id, canStart, (request, pendingThrough, confirmed) => {
+      const known = replayStates.get(s.id)?.confirmed?.order ?? confirmedAttempts.get(s.id) ?? 0
+      const history = options.history !== undefined || needsReplay(s.id) || hasUnresolvedTurn(s.messages)
+        || Math.max(pendingThrough, confirmed) > known
+        ? replayHistory(options.history ?? messages.slice(0, -1)) : undefined
       const stream = askStream(text, s.id, attempt.controller.signal, history)
       replay = startReplay(s.id)
       previousPending = replay.pending
-      replay.pending = attempt.request = ++nextRequest
+      replay.pending = request.order
+      attempt.request = request
       const first = stream.next()
       return startedFrames(stream, first)
     })
@@ -518,9 +528,12 @@ async function runAsk(
       if (!answer.error && !answer.stopped) answer.error = '连接提前结束，未收到最终回答'
       answer.disposition = definitelyRejected ? 'uncommitted' : 'unresolved'
       finishProgress(progress, answer.stopped ? 'stopped' : 'error')
-      if (definitelyRejected && replay && replay.pending === attempt.request) {
-        replay.pending = previousPending
-        clearSavedReplay(s.id, replay)
+      if (definitelyRejected && attempt.request) {
+        if (replay?.pending === attempt.request.order) {
+          replay.pending = previousPending
+          clearSavedReplay(s.id, replay)
+        }
+        await clearUncommittedAttempt(s.id, attempt.request).catch(() => undefined)
       }
       if (!options.replacement) {
         saved = publish(answer)

@@ -178,11 +178,161 @@ function recoveryStore(responses, messages = legacyPair) {
   tab.setItem('starforge_thread', id)
   local.setItem('starforge_sessions', JSON.stringify([{ id, messages }]))
   const parser = load('api.ts', {}, { fetch: async (_url, init) => {
+    if (init.method === 'DELETE') return Response.json({ ok: true })
     requests.push(JSON.parse(init.body))
     return (responses.shift() ?? (() => done('继续答复')))()
   } })
-  return { open: () => makeStore(parser, { local, tab }), requests, local, tab, marker, id }
+  return { open: (page = tab) => makeStore(parser, { local, tab: page }), requests, local, tab, marker, id }
 }
+
+function freshRecoveryTab(id) {
+  const tab = storage()
+  tab.setItem('starforge_thread', id)
+  return tab
+}
+
+test('shared recovery covers a committed request whose page disappears before done', async () => {
+  let committed, release
+  const reachedServer = new Promise(resolve => { committed = resolve })
+  const lostPage = new Promise(resolve => { release = resolve })
+  let checkpoint = []
+  const replies = [() => { committed(); return lostPage }, rejected, () => done('恢复成功')]
+  const { open, requests, id, marker } = recoveryStore(replies)
+  const sender = await open()
+  const original = [...sender.curSession().messages]
+  const inFlight = sender.ask('服务端已提交但页面未收到终帧')
+  try {
+    await reachedServer
+    checkpoint = [...original, { role: 'user', content: requests[0].request }, { role: 'assistant', content: '不可见答复' }]
+    const tab = freshRecoveryTab(id)
+    assert.equal(tab.getItem(marker), null)
+    const observer = await open(tab)
+    assert.deepEqual(observer.curSession().messages, original)
+    await observer.ask('明确未提交的追问')
+    const reloaded = await open(freshRecoveryTab(id))
+    await reloaded.ask('恢复可见的问答')
+    checkpoint = requests[2].history ?? checkpoint
+    assert.equal(checkpoint.length, 2)
+    assert.equal(checkpoint[0].content, original[0].content)
+    assert.equal([...checkpoint[1].content].length, 32000)
+    assert.match(checkpoint[1].content, /省略/)
+    assert.deepEqual(requests[1].history, requests[2].history)
+    const after = await open(freshRecoveryTab(id))
+    await after.ask('确认后的追问')
+    assert.equal('history' in requests[3], false)
+  } finally {
+    release(rejected())
+    await inFlight
+  }
+})
+
+test('shared recovery preserves the newer snapshot when an older tab receives its done late', async () => {
+  let started, release
+  const firstRequest = new Promise(resolve => { started = resolve })
+  const lateTerminal = new Promise(resolve => { release = resolve })
+  const { open, requests, id } = recoveryStore([() => { started(); return lateTerminal }, () => done('较新的答复')])
+  const older = await open()
+  const first = older.ask('较早的请求')
+  try {
+    await firstRequest
+    const other = await open(freshRecoveryTab(id))
+    await other.ask('较新的请求')
+    assert.ok(requests[1].history, 'the later tab reconciles earlier uncertainty')
+  } finally {
+    release(done('迟到的答复'))
+    await first
+  }
+  const reloaded = await open(freshRecoveryTab(id))
+  assert.equal(reloaded.curSession().messages.at(-1).content, '较新的答复')
+})
+
+test('shared recovery leaves no new uncertainty after a failed send check', async () => {
+  const { open, requests, id, marker, tab } = recoveryStore([])
+  const sender = await open()
+  const get = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function (...args) {
+    const request = get.apply(this, args)
+    if (this.transaction.mode === 'readonly') this.transaction.abort()
+    return request
+  }
+  try { await sender.ask('未发出的草稿') }
+  finally { IDBObjectStore.prototype.get = get }
+  assert.equal(requests.length, 0)
+  assert.equal(tab.getItem(marker), null)
+  const observer = await open(freshRecoveryTab(id))
+  assert.deepEqual(observer.curSession().messages, legacyPair)
+  await observer.ask('正常追问')
+  assert.equal('history' in requests[0], false)
+})
+
+test('shared recovery rechecks a tombstone committed after reserving the send', async () => {
+  const { open, requests, id, marker, tab } = recoveryStore([])
+  const sender = await open()
+  const deleter = await open(freshRecoveryTab(id))
+  const held = holdWriteAcknowledgement(record => record.id === id && record.pending?.length > 0)
+  const sending = sender.ask('删除后不得发送')
+  try {
+    await held.nativeCommit
+    await deleter.removeSession(id)
+  } finally {
+    held.release()
+    held.restore()
+    await sending
+  }
+  assert.equal(requests.length, 0)
+  assert.equal(tab.getItem(marker), null)
+  assert.ok(!(await open(freshRecoveryTab(id))).state.sessions.some(session => session.id === id))
+})
+
+test('shared recovery retains bounded uncertainty across tabs until a successful reconciliation', async () => {
+  const unknown = () => sse({ error: '未知', outcome: 'unknown' })
+  const { open, requests, id, local } = recoveryStore(Array(35).fill(unknown))
+  const sender = await open()
+  for (let i = 0; i < 35; i++) await sender.editAndResend(0, '从未保存的候选正文')
+  const record = await new Promise((resolve, reject) => {
+    const opened = databaseFor(local).open('starforge_conversations')
+    opened.onerror = () => reject(opened.error)
+    opened.onsuccess = () => {
+      const db = opened.result
+      const transaction = db.transaction(['sessions', 'recovery'], 'readonly')
+      const session = transaction.objectStore('sessions').get(id)
+      const recovery = transaction.objectStore('recovery').get(id)
+      transaction.onabort = () => { db.close(); reject(transaction.error) }
+      transaction.oncomplete = () => { db.close(); resolve({ session: session.result, recovery: recovery.result }) }
+    }
+  })
+  assert.equal(record.session, undefined)
+  assert.equal(record.recovery.pending.length, 32)
+  assert.equal(record.recovery.older, 3)
+  assert.ok(!JSON.stringify(record).includes('从未保存的候选正文'))
+  const reloaded = await open(freshRecoveryTab(id))
+  assert.deepEqual(reloaded.curSession().messages, legacyPair)
+  await reloaded.ask('恢复后首轮')
+  assert.equal(requests[35].history[0].content, legacyPair[0].content)
+  assert.match(requests[35].history[1].content, /省略/)
+  await (await open(freshRecoveryTab(id))).ask('恢复后追问')
+  assert.equal('history' in requests[36], false)
+})
+
+test('shared recovery upgrades v1 snapshots and tombstones in place', async () => {
+  const local = storage()
+  const tab = freshRecoveryTab('existing')
+  local.setItem('starforge_sessions', JSON.stringify([{ id: 'deleted', messages: legacyPair }]))
+  const database = databaseFor(local)
+  await new Promise((resolve, reject) => {
+    const request = database.open('starforge_conversations', 1)
+    request.onupgradeneeded = () => {
+      const store = request.result.createObjectStore('sessions', { keyPath: 'id' })
+      store.put({ id: 'existing', data: JSON.stringify({ id: 'existing', messages: legacyPair }) })
+      store.put({ id: 'deleted', data: null })
+    }
+    request.onsuccess = () => { request.result.close(); resolve() }
+    request.onerror = () => reject(request.error)
+  })
+  const store = await makeStore({}, { local, tab })
+  assert.deepEqual(store.curSession().messages, legacyPair)
+  assert.deepEqual(store.state.sessions.map(session => session.id), ['existing'])
+})
 
 for (const response of [rejected, () => Response.json({ message: '明确拒绝' }, { status: 422 })]) {
   for (const edit of [false, true]) {
@@ -921,7 +1071,7 @@ test('IndexedDB aborted rename and answer stay visible and can be saved without 
   } }, { local, tab })
   await store.ask('第一题')
   const id = store.state.curId
-  const restore = abortWritesMatching(record => JSON.parse(record.data).messages.at(-1)?.role === 'assistant')
+  const restore = abortWritesMatching(record => record.data && JSON.parse(record.data).messages.at(-1)?.role === 'assistant')
   try {
     await store.renameSession(id, '待保存标题')
     assert.equal(store.state.unsaved?.[id], true)
@@ -950,9 +1100,9 @@ test('IndexedDB delayed startup has a bounded wait and retry reuses the native o
     opens++
     const native = databaseFor(local).open(...args)
     const delayed = {}
-    native.onupgradeneeded = () => {
+    native.onupgradeneeded = event => {
       delayed.result = native.result
-      delayed.onupgradeneeded()
+      delayed.onupgradeneeded(event)
     }
     native.onsuccess = () => { void gate.then(() => delayed.onsuccess()) }
     return delayed
@@ -1003,7 +1153,7 @@ test('IndexedDB versionchange releases the old page and prevents its next ask', 
     yield { done: true, answer: '不应发送' }
   } }, { local })
   const result = await new Promise((resolve, reject) => {
-    const upgrade = databaseFor(local).open('starforge_conversations', 2)
+    const upgrade = databaseFor(local).open('starforge_conversations', 3)
     upgrade.onblocked = () => resolve('blocked')
     upgrade.onerror = () => reject(upgrade.error)
     upgrade.onsuccess = () => { upgrade.result.close(); resolve('committed') }
@@ -1019,11 +1169,13 @@ function holdWriteAcknowledgement(matches) {
   const put = IDBObjectStore.prototype.put
   let committed
   let release
+  let hooked = false
   const nativeCommit = new Promise(resolve => { committed = resolve })
   const gate = new Promise(resolve => { release = resolve })
   IDBObjectStore.prototype.put = function (record, ...args) {
     const request = put.call(this, record, ...args)
-    if (matches(record)) {
+    if (!hooked && matches(record)) {
+      hooked = true
       const transaction = this.transaction
       request.addEventListener('success', () => {
         const complete = transaction.oncomplete
@@ -1174,7 +1326,7 @@ test('stopping type-out after a valid terminal frame preserves the confirmed edi
   const put = IDBObjectStore.prototype.put
   let writes = 0
   IDBObjectStore.prototype.put = function (...args) {
-    writes++
+    if (this.name === 'sessions') writes++
     return put.apply(this, args)
   }
   try { await store.editAndResend(0, '已确认的新问题') }

@@ -6,11 +6,28 @@ const SESSION_PREFIX = 'starforge_session:'
 const MIGRATED_PREFIX = 'starforge_migrated_session:'
 const DELETED_PREFIX = 'starforge_deleted_session:'
 const DB_NAME = 'starforge_conversations'
+const DB_VERSION = 2
 const STORE_NAME = 'sessions'
+const RECOVERY_STORE = 'recovery'
 const OPEN_TIMEOUT_MS = 1500
 const TRANSACTION_TIMEOUT_MS = 3000
+const MAX_PENDING_ATTEMPTS = 32
 
-export type SaveResult = 'committed' | 'verified-late' | 'deleted' | 'failed' | 'unconfirmed' | 'outdated'
+export type SaveResult = 'committed' | 'verified-late' | 'deleted' | 'failed' | 'unconfirmed' | 'outdated' | 'superseded'
+
+export interface RecoveryAttempt {
+  order: number
+  token: string
+}
+
+interface Recovery {
+  id: string
+  last: number
+  confirmed: number
+  pending: RecoveryAttempt[]
+  // If the exact list fills up, retain the highest order compacted into this prefix.
+  older?: number
+}
 
 interface StoredSession {
   id: string
@@ -85,11 +102,17 @@ function startOpen(): DatabaseOpen {
   const attempt: DatabaseOpen = {
     blocked: false,
     result: new Promise((resolve, reject) => {
-      const request = indexedDB.open(DB_NAME, 1)
-      request.onupgradeneeded = () => {
+      const request = indexedDB.open(DB_NAME, DB_VERSION)
+      request.onupgradeneeded = event => {
         // 如果曾打开过数据库，禁止在后续读写中重建已丢失的会话库。
-        if (openedDatabase) request.transaction?.abort()
-        else request.result.createObjectStore(STORE_NAME, { keyPath: 'id' })
+        if (event.oldVersion === 0) {
+          if (openedDatabase) {
+            request.transaction?.abort()
+            return
+          }
+          request.result.createObjectStore(STORE_NAME, { keyPath: 'id' })
+        }
+        request.result.createObjectStore(RECOVERY_STORE, { keyPath: 'id' })
       }
       request.onblocked = () => { attempt.blocked = true }
       request.onerror = () => reject(request.error)
@@ -151,9 +174,17 @@ async function readRecords<T>(read: (store: IDBObjectStore) => IDBRequest<T>): P
   return request.result
 }
 
-export async function loadSessions(): Promise<{ sessions: Session[]; deletedIds: Set<string> }> {
+export async function loadSessions(): Promise<{
+  sessions: Session[]; deletedIds: Set<string>; confirmedAttempts: Map<string, number>
+}> {
   // 先确认新版记录和删除标记可读，再展示旧快照中的会话。
-  const records: StoredSession[] = await readRecords(store => store.getAll())
+  const db = await openDatabase()
+  const transaction = db.transaction([STORE_NAME, RECOVERY_STORE], 'readonly')
+  const sessionsRequest = transaction.objectStore(STORE_NAME).getAll()
+  const recoveryRequest = transaction.objectStore(RECOVERY_STORE).getAll()
+  await transactionDone(transaction)
+  const records: StoredSession[] = sessionsRequest.result
+  const recoveries: Recovery[] = recoveryRequest.result
   const legacy = readLegacy()
   for (const { id, data } of records) {
     if (data === null) legacy.deletedIds.add(id)
@@ -166,7 +197,9 @@ export async function loadSessions(): Promise<{ sessions: Session[]; deletedIds:
   const sessions = Array.from(legacy.sessions.values(), session => ({
     ...session, stats: { ...emptyStats(), ...session.stats },
   }))
-  return { sessions, deletedIds: legacy.deletedIds }
+  const confirmedAttempts = new Map(recoveries.filter(r => r.confirmed && legacy.sessions.has(r.id))
+    .map(r => [r.id, r.confirmed]))
+  return { sessions, deletedIds: legacy.deletedIds, confirmedAttempts }
 }
 
 export async function isSessionDeleted(id: string): Promise<boolean> {
@@ -175,11 +208,73 @@ export async function isSessionDeleted(id: string): Promise<boolean> {
   return record?.data === null
 }
 
-/** 在读取墓碑的事务释放前启动请求。start 必须同步发起请求。 */
-export async function startUnlessDeleted<T>(id: string, start: () => T): Promise<T | null> {
+async function updateSessionState(
+  id: string, update: (session: StoredSession | undefined, recovery: Recovery | undefined) =>
+  { session?: StoredSession; recovery?: Recovery } | undefined,
+): Promise<void> {
+  const db = await openDatabase()
+  const transaction = db.transaction([STORE_NAME, RECOVERY_STORE], 'readwrite')
+  const sessions = transaction.objectStore(STORE_NAME)
+  const recoveries = transaction.objectStore(RECOVERY_STORE)
+  const sessionRequest = sessions.get(id)
+  const recoveryRequest = recoveries.get(id)
+  recoveryRequest.onsuccess = () => {
+    const changes = update(sessionRequest.result, recoveryRequest.result)
+    if (changes?.session) sessions.put(changes.session)
+    if (changes?.recovery) recoveries.put(changes.recovery)
+  }
+  await transactionDone(transaction)
+}
+
+export async function clearUncommittedAttempt(id: string, attempt: RecoveryAttempt): Promise<void> {
+  await updateSessionState(id, (session, recovery) => {
+    if (session?.data === null || wasDeletedInLegacyStorage(id)
+        || !recovery?.pending.some(mark => mark.token === attempt.token)) return
+    return { recovery: { ...recovery, pending: recovery.pending.filter(mark => mark.token !== attempt.token) } }
+  })
+}
+
+/** 持久化无正文的标记后，在再次检查墓碑的事务内同步启动请求。 */
+export async function startUnlessDeleted<T>(
+  id: string, canStart: () => boolean,
+  start: (attempt: RecoveryAttempt, pendingThrough: number, confirmed: number) => T,
+): Promise<T | null | undefined> {
+  if (wasDeletedInLegacyStorage(id)) return null
+  let attempt: RecoveryAttempt | undefined
+  let deleted = false
+  let dispatched = false
+  try {
+    const token = crypto.getRandomValues(new Uint32Array(4)).join('-')
+    await updateSessionState(id, (session, existingRecovery) => {
+      deleted = session?.data === null || wasDeletedInLegacyStorage(id)
+      if (deleted || !canStart()) return
+      const recovery: Recovery = existingRecovery ?? { id, last: 0, confirmed: 0, pending: [] }
+      attempt = { order: recovery.last + 1, token }
+      const pending = [...recovery.pending, attempt]
+      const older = pending.length > MAX_PENDING_ATTEMPTS ? pending.shift()?.order : recovery.older
+      return { recovery: { ...recovery, last: attempt.order, pending, older } }
+    })
+    if (deleted) return null
+    if (!attempt || !canStart()) return
+    const reserved = attempt
+    return await readSendGate(id, recovery => {
+      // A later reservation may have already started. A superseded reservation cannot send out of order.
+      if (!recovery || recovery.pending.at(-1)?.token !== reserved.token || !canStart()) return
+      const pendingThrough = recovery.pending.at(-2)?.order ?? recovery.older ?? 0
+      const result = start(reserved, pendingThrough, recovery.confirmed)
+      dispatched = true
+      return result
+    })
+  } finally {
+    // This page knows it did not send. A failed cleanup leaves the conservative recovery marker.
+    if (attempt && !dispatched) await clearUncommittedAttempt(id, attempt).catch(() => undefined)
+  }
+}
+
+async function readSendGate<T>(id: string, start: (recovery: Recovery | undefined) => T): Promise<T | null> {
   if (wasDeletedInLegacyStorage(id)) return null
   const db = await openDatabase()
-  const transaction = db.transaction(STORE_NAME, 'readonly')
+  const transaction = db.transaction([STORE_NAME, RECOVERY_STORE], 'readonly')
   const request = transaction.objectStore(STORE_NAME).get(id)
   return new Promise((resolve, reject) => {
     // 读取失败或超时后，迟到的回调也不可发出请求。
@@ -194,24 +289,34 @@ export async function startUnlessDeleted<T>(id: string, start: () => T): Promise
     )
     request.onsuccess = () => {
       if (!waiting) return
-      waiting = false
       const record: StoredSession | undefined = request.result
       try {
         if (record?.data === null || wasDeletedInLegacyStorage(id)) {
+          waiting = false
           resolve(null)
         } else {
-          // 已经结束的事务不能再为发送提供读锁。
-          transaction.objectStore(STORE_NAME)
-          resolve(start())
+          const recovery = transaction.objectStore(RECOVERY_STORE).get(id)
+          recovery.onsuccess = () => {
+            if (!waiting) return
+            waiting = false
+            try {
+              // A delayed callback cannot send after the native read lock was released.
+              transaction.objectStore(RECOVERY_STORE)
+              resolve(wasDeletedInLegacyStorage(id) ? null : start(recovery.result))
+            } catch (error) { reject(error) }
+          }
         }
       } catch (error) {
+        waiting = false
         reject(error)
       }
     }
   })
 }
 
-export async function saveSession(session: Session): Promise<SaveResult> {
+export async function saveSession(
+  session: Session, knownConfirmed: number, confirmed?: RecoveryAttempt,
+): Promise<SaveResult> {
   const id = session.id
   if (wasDeletedInLegacyStorage(id)) return 'deleted'
   let snapshot: StoredSession | undefined
@@ -223,19 +328,31 @@ export async function saveSession(session: Session): Promise<SaveResult> {
     const writeId = crypto.getRandomValues(new Uint32Array(4)).join('-')
     const stored = { id, data, writeId }
     snapshot = stored
-    const db = await openDatabase()
-    const transaction = db.transaction(STORE_NAME, 'readwrite')
-    const store = transaction.objectStore(STORE_NAME)
-    const request = store.get(id)
-    let deleted = false
-    request.onsuccess = () => {
-      const existing: StoredSession | undefined = request.result
-      deleted = existing?.data === null
+    let result: SaveResult = 'committed'
+    await updateSessionState(id, (existing, recovery) => {
       // 删除检查与保存参加同一事务，迟到的写入无法覆盖删除记录。
-      if (!deleted) store.put(stored)
-    }
-    await transactionDone(transaction)
-    return deleted ? 'deleted' : 'committed'
+      if (existing?.data === null || wasDeletedInLegacyStorage(id)) {
+        result = 'deleted'
+        return
+      }
+      const latestConfirmed = recovery?.confirmed ?? 0
+      const candidate = confirmed?.order ?? knownConfirmed
+      if (candidate < latestConfirmed || (candidate > latestConfirmed
+          && !recovery?.pending.some(mark => mark.token === confirmed?.token))) {
+        result = 'superseded'
+        return
+      }
+      if (recovery && candidate > latestConfirmed) {
+        return { session: stored, recovery: {
+          ...recovery,
+          confirmed: candidate,
+          pending: recovery.pending.filter(mark => mark.order > candidate),
+          older: (recovery.older ?? 0) > candidate ? recovery.older : undefined,
+        } }
+      }
+      return { session: stored }
+    })
+    return result
   } catch (error) {
     if ((error as DOMException | null)?.name === 'VersionError') return 'outdated'
     if (error instanceof TransactionTimeout && snapshot) {
@@ -255,7 +372,8 @@ export async function saveSession(session: Session): Promise<SaveResult> {
 
 export async function deleteStoredSession(id: string): Promise<void> {
   const db = await openDatabase()
-  const transaction = db.transaction(STORE_NAME, 'readwrite')
+  const transaction = db.transaction([STORE_NAME, RECOVERY_STORE], 'readwrite')
   transaction.objectStore(STORE_NAME).put({ id, data: null } satisfies StoredSession)
+  transaction.objectStore(RECOVERY_STORE).delete(id)
   await transactionDone(transaction)
 }

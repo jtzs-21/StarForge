@@ -12,6 +12,7 @@
 
 import argparse
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -19,11 +20,12 @@ def default_path() -> Path:
     return Path(__file__).resolve().parents[1] / "data" / "logs" / "starforge.events.jsonl"
 
 
-def repair(src: Path, dst: Path) -> tuple[int, int, int]:
-    """剥掉文本前缀，写回合法 JSONL。返回 (保留, 丢弃, 原有)。"""
+def repair(src: Path, dst: Path | None) -> tuple[int, int, int]:
+    """剥掉文本前缀，指定目标时写回合法 JSONL。返回 (保留, 丢弃, 原有)。"""
     kept = dropped = total = 0
-    with src.open(encoding="utf-8", errors="replace") as fin, \
-            dst.open("w", encoding="utf-8") as fout:
+    with src.open(encoding="utf-8", errors="replace") as fin, (
+        dst.open("w", encoding="utf-8") if dst is not None else nullcontext()
+    ) as fout:
         for raw in fin:
             line = raw.strip()
             if not line:
@@ -40,7 +42,8 @@ def repair(src: Path, dst: Path) -> tuple[int, int, int]:
             if not isinstance(obj, dict):
                 dropped += 1
                 continue
-            fout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            if fout is not None:
+                fout.write(json.dumps(obj, ensure_ascii=False) + "\n")
             kept += 1
     return kept, dropped, total
 
@@ -59,13 +62,12 @@ def main() -> int:
         return 1
 
     dst = src.with_suffix(src.suffix + ".repaired")
-    kept, dropped, total = repair(src, dst)
+    kept, dropped, total = repair(src, None if args.dry_run else dst)
 
     print(f"源文件: {src}")
     print(f"总行数: {total} · 保留 {kept} · 丢弃 {dropped}")
 
     if args.dry_run:
-        dst.unlink(missing_ok=True)
         print("（dry-run，未写文件）")
         return 0
 

@@ -166,15 +166,26 @@ def test_search_cache_key_carries_generations(env, monkeypatch):
 
 # ── ④ 删除顺序与写入锁 ────────────────────────────────────────────────────
 
-def test_delete_order_memory_then_sources_then_cache(env, monkeypatch):
+def test_delete_publishes_sources_and_revision_before_cache_invalidation(env, monkeypatch):
     order = []
-    monkeypatch.setattr(M.store, "delete_by_expr",
-                        lambda *a, **k: order.append("memory") or 2)
-    monkeypatch.setattr(M, "delete_topic_sources", lambda t: order.append("sources"))
-    monkeypatch.setattr(M, "invalidate_qa_for_topic", lambda t: order.append("cache"))
+    M.save_topic_sources("木星", ["https://a/1"])
+
+    def delete_memory(*a, **k):
+        order.append("memory")
+        assert M.load_topic_sources("木星")[0] == ["https://a/1"]
+        assert M.memory_generation() == 0
+        return 2
+
+    def invalidate(topic):
+        order.append("cache")
+        assert M.load_topic_sources(topic)[0] == []
+        assert M.memory_generation() == 1
+
+    monkeypatch.setattr(M.store, "delete_by_expr", delete_memory)
+    monkeypatch.setattr(M, "invalidate_qa_for_topic", invalidate)
 
     assert M.delete_research("木星") == 2
-    assert order == ["memory", "sources", "cache"], order
+    assert order == ["memory", "cache"], order
     assert M.memory_generation() == 1
 
 

@@ -1,5 +1,7 @@
 """Commit checkpoints from completed HTTP turns."""
 
+import logging
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import partial
@@ -12,12 +14,20 @@ from starforge.core.errors import CheckpointUnavailable
 from starforge.orchestration.redis_checkpoint import is_deleted_head, publish_checkpoint, read_head
 
 _turn = ContextVar("turn_checkpoint", default=None)
+logger = logging.getLogger("starforge")
+
+
+def defer_turn_effect(schedule: Callable[[], None]) -> None:
+    """Register a nonblocking scheduler for a turn with a confirmed commit boundary."""
+    if (stage := _turn.get()) is not None:
+        stage.effects.append(schedule)
 
 
 class _StagedTurn:
     def __init__(self, expected_head):
         self.expected_head = expected_head
         self.writes = []
+        self.effects: list[Callable[[], None]] = []
         self.root = None
 
     def verify_final(self, config, values):
@@ -111,10 +121,15 @@ async def staged_turn(graph):
         # Completed web turns are resumed only from the root snapshot. None
         # of its channels require delta replay or pending writes.
         await publish_checkpoint(saver, expected_head, stage.root)
-        return
+    else:
+        async def commit():
+            for write in stage.writes:
+                await write()
 
-    async def commit():
-        for write in stage.writes:
-            await write()
+        await finish_thread_write(commit)
 
-    await finish_thread_write(commit)
+    for schedule in stage.effects:
+        try:
+            schedule()
+        except Exception:
+            logger.warning("会话已提交，后台更新调度失败", exc_info=True)

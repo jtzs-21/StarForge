@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field
 from typing_extensions import NotRequired
 
 from starforge.orchestration import jev_router
-from starforge.orchestration.checkpoint import TurnCheckpointer, staged_turn
+from starforge.orchestration.checkpoint import TurnCheckpointer, defer_turn_effect, staged_turn
 from starforge.orchestration.redis_checkpoint import delete_checkpoints, is_deleted_head, prune_checkpoints, read_head
 from starforge.orchestration.runcontext import TeamContext
 from starforge.orchestration.chatbot_model import session_title, with_session_title
@@ -69,6 +69,7 @@ from starforge.orchestration.agents import (
 from starforge.core.cache import qa_get, qa_set, semantic_cache_enabled, semantic_get_stats
 from starforge.core.coordination import ThreadBusy, drain_thread_writes, finish_thread_write, thread_slot
 from starforge.core.errors import CheckpointOutcomeUnknown, CheckpointUnavailable
+from starforge.core.executor import BoundedExecutor, BusyExecutor
 from starforge.core.redis_runtime import connection_args
 from starforge.middleware.logger import (
     bound_context,
@@ -85,7 +86,8 @@ from starforge.core.textutil import harvest_sources
 from starforge.sources.memory import (
     load_profiles,
     memory_generation,
-    save_profile,
+    profile_generation,
+    save_profiles,
     save_topic_sources,
     search_research,
     try_memory_generation,
@@ -116,6 +118,7 @@ class AgentState(BaseModel):
     topic: str = ""
     # 以下几条只在本轮流水线内传递、且单条可达数 KB，不进 checkpoint（跨节点仍可读）。
     profiles: Annotated[list[dict], UntrackedValue(list)] = Field(default_factory=list)
+    profile_revision: Annotated[int | None, UntrackedValue] = None
     summary: str = ""
     memory_text: Annotated[str, UntrackedValue] = ""
     old_memory: Annotated[str, UntrackedValue] = ""
@@ -152,12 +155,18 @@ class TeamState(LibraryAgentState):
 
 
 def begin_turn_node(state: AgentState) -> dict:
-    """每轮开始时集中重置"按轮"的通道，并捕获知识删除版本。"""
+    """每轮开始时重置按轮通道，并捕获画像和知识删除版本。"""
+    profile_revision = None
+    if state.user_id and _MEMORY_PERSIST and not is_evaluating():
+        try:
+            profile_revision = profile_generation(state.user_id)
+        except Exception:
+            logger.warning("%s 画像版本不可用，本轮跳过画像更新", timing_prefix(*state_ids(state)), exc_info=True)
     revision = -1
     try:
         revision = memory_generation()
     except Exception:
-        logger.warning("知识版本不可用，本轮后台沉淀不做删除校验", exc_info=True)
+        logger.warning("知识版本不可用，本轮跳过后台沉淀", exc_info=True)
     return {
         "next": "",
         "answer": "",
@@ -168,6 +177,7 @@ def begin_turn_node(state: AgentState) -> dict:
         "save_type": "skip",
         "topic": "",
         "profiles": [],
+        "profile_revision": profile_revision,
         "subtasks": [],
         "subtask_answers": [],
         "declared_parts": 0,
@@ -239,12 +249,22 @@ def _memory_context(state, *, limit: int | None = None) -> str:
     return text
 
 
+def _load_optional_profiles(user_id: str) -> list[dict]:
+    if not user_id:
+        return []
+    try:
+        return load_profiles(user_id)
+    except Exception:
+        logger.warning("用户画像不可用，本轮跳过画像", exc_info=True)
+        return []
+
+
 def _profile_context(state) -> str:
     """从本轮画像快照选择完整字段，无用户范围时不加载。"""
     profiles = state.get("profiles") if isinstance(state, dict) else None
     user_id = _hist_field(state, "user_id")
     if profiles is None:
-        profiles = load_profiles(user_id) if user_id else []
+        profiles = _load_optional_profiles(user_id)
     selected = select_profiles(profiles, limit=settings.context_profile_chars)
     _log_context_selection(state, "profile", selected)
     return reference_block(selected.text, "user_profile")
@@ -600,10 +620,20 @@ async def _jev_probe(state: AgentState) -> dict:
         return {}
 
 
+async def _load_optional_memory(state: AgentState) -> dict:
+    try:
+        return await asyncio.to_thread(load_memory_node, state)
+    except Exception:
+        logger.warning("%s 记忆加载失败，本轮降级为无记忆",
+                       timing_prefix(*state_ids(state)), exc_info=True)
+        return {"memory_text": "", "old_memory": "", "old_topic": "",
+                "memory_hits": 0, "memory_high": False}
+
+
 async def safety_gate_node(state: AgentState) -> dict:
     """前置安全门 **+ 记忆加载 + JEV 分诊**（三路并行）：首字前的固定开销是三者的 max。"""
     t0 = time.monotonic()
-    mem_task = asyncio.ensure_future(asyncio.to_thread(load_memory_node, state))
+    mem_task = asyncio.ensure_future(_load_optional_memory(state))
     gate_task = asyncio.ensure_future(_gate_verdict(state))
     jev_task = asyncio.ensure_future(_jev_probe(state))
     try:
@@ -788,9 +818,9 @@ def memory_creator_node(state: AgentState) -> dict:
 
 
 def _write_generation_of(state: dict) -> int | None:
-    """本轮允许写入基于的删除版本；<0 或缺失 = 没拿到版本，不做校验。"""
+    """本轮允许写入基于的删除版本；缺失仅用于脚本直调，负数表示读取失败。"""
     revision = state.get("memory_revision")
-    return revision if isinstance(revision, int) and revision >= 0 else None
+    return revision if isinstance(revision, int) else None
 
 
 def _run_memory_agent(agent, instruction: str, topic: str, answer: str,
@@ -812,7 +842,7 @@ def _run_memory_agent(agent, instruction: str, topic: str, answer: str,
     sources = harvest_sources(answer)
     if sources:
         try:
-            save_topic_sources(topic, sources)
+            save_topic_sources(topic, sources, expected_generation=expected_generation)
         except Exception as exc:
             logger.warning("主题来源写入失败（记忆已存，仅来源缺失）: %s", exc)
 
@@ -906,14 +936,49 @@ def _memory_updater_worker(state: dict) -> None:
         logger.warning("记忆更新失败（后台）: %s", exc)
 
 
+_profile_executor: BoundedExecutor | None = None
+_profile_executor_lock = threading.Lock()
+
+
 def profile_updater_node(state: AgentState) -> dict:
-    """用户画像（L3）：每轮末尾落库。"""
-    if is_evaluating() or not _MEMORY_PERSIST:
+    """暂存画像字段，由已确认提交的会话安排后台写入。"""
+    if is_evaluating() or not _MEMORY_PERSIST or state.profile_revision is None:
         return {}
-    for p in state.profiles:
-        if isinstance(p, dict) and p.get("key") and p.get("value"):
-            save_profile(p["key"], p["value"], user_id=state.user_id)
+    fields = [(p["key"], p["value"]) for p in state.profiles
+              if isinstance(p, dict) and p.get("key") and p.get("value")]
+    if fields:
+        defer_turn_effect(partial(_schedule_profile_update, fields, state.user_id,
+                                  state_ids(state), state.profile_revision))
     return {}
+
+
+def _schedule_profile_update(fields: list[tuple[str, str]], user_id: str,
+                             ids: tuple[str, str], revision: int) -> None:
+    global _profile_executor
+    with _profile_executor_lock:
+        if _profile_executor is None:
+            _profile_executor = BoundedExecutor(1, pending=16, name="starforge-profile")
+        try:
+            _profile_executor.submit(_persist_profile, fields, user_id, ids, revision)
+        except BusyExecutor:
+            logger.warning("%s 用户画像后台队列已满，跳过本轮更新", timing_prefix(*ids))
+
+
+def _persist_profile(fields: list[tuple[str, str]], user_id: str,
+                     ids: tuple[str, str], revision: int) -> None:
+    try:
+        save_profiles(fields, user_id=user_id, expected_revision=revision)
+    except Exception:
+        logger.warning("%s 用户画像写入失败（%d 个字段）",
+                       timing_prefix(*ids), len(fields), exc_info=True)
+
+
+async def close_profile_updates() -> None:
+    global _profile_executor
+    with _profile_executor_lock:
+        executor, _profile_executor = _profile_executor, None
+    if executor is not None:
+        await asyncio.to_thread(executor.shutdown, cancel_futures=True)
 
 
 def route_after_memory_postprocess(state: AgentState) -> str:
@@ -1553,11 +1618,7 @@ async def team_node(state: AgentState, config: RunnableConfig) -> dict:
 
     # 专家是按名字预先构建的单例，本轮的用户只能随 `context=` 传进去 ——
     # 工具从注入的 `ToolRuntime` 读，中间件从 `request.runtime.context` 读。
-    try:
-        profiles = await asyncio.to_thread(load_profiles, state.user_id) if state.user_id else []
-    except Exception as exc:
-        logger.warning("用户画像不可用，本轮跳过画像：%s", type(exc).__name__)
-        profiles = []
+    profiles = await asyncio.to_thread(_load_optional_profiles, state.user_id)
     ctx = TeamContext(memory_mode=_use_memory_agent(state),
                       memory_slice=state.memory_text or "",
                       user_id=state.user_id,

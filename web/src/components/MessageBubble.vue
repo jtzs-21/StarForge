@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { escapeHtml, renderMarkdown } from '../utils/markdown'
 import type { Message } from '../types'
+import type { MessageTarget } from '../store'
 
 const props = defineProps<{
   message: Message
+  target: MessageTarget
   streaming?: boolean
-  /** 消息在**真数组**里的下标 —— 消息操作要按它 splice，不能用渲染列表的下标 */
+  /** 消息在当前显示时间线中的下标，用于复制、导出和打印。 */
   index: number
   /** 这条正在被打印（见 utils/export.ts） */
   printTarget?: boolean
@@ -14,8 +16,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'copy', index: number): void
-  (e: 'regen', index: number): void
-  (e: 'resend', index: number, text: string, onCommitted: () => void, canStart: () => boolean): void
+  (e: 'regen', target: MessageTarget): void
+  (e: 'resend', target: MessageTarget, text: string, onCommitted: () => void, canStart: () => boolean): void
   (e: 'export-md', index: number): void
   (e: 'print', index: number): void
 }>()
@@ -55,7 +57,7 @@ function commitEdit(): void {
   if (v && v !== props.message.content) {
     const version = editorVersion
     const sameEditor = () => editing.value && editorVersion === version
-    emit('resend', props.index, v, () => {
+    emit('resend', props.target, v, () => {
       if (sameEditor() && editText.value === draft) editing.value = false
     }, sameEditor)
   } else {
@@ -66,6 +68,8 @@ function commitEdit(): void {
 function cancelEdit(): void {
   editing.value = false
 }
+
+onBeforeUnmount(cancelEdit)
 
 /** 粘贴板 API 在非安全上下文（http + 非 localhost）下不存在，得让用户知道为什么没反应 */
 function copy(): void {
@@ -115,12 +119,12 @@ function copy(): void {
         <div v-if="message.error" class="bubble-error">
           <span class="err-icon" aria-hidden="true">!</span>
           <span class="err-text">{{ message.error }}</span>
-          <button class="err-retry" @click="emit('regen', index)">重试</button>
+          <button class="err-retry" @click="emit('regen', target)">重试</button>
         </div>
 
         <div v-if="message.stopped" class="bubble-stopped">
           已停止
-          <button class="stop-retry" @click="emit('regen', index)">重新生成</button>
+          <button class="stop-retry" @click="emit('regen', target)">重新生成</button>
         </div>
       </div>
 
@@ -128,7 +132,7 @@ function copy(): void {
       <div v-if="canAct && !editing" class="msg-actions">
         <template v-if="message.role === 'assistant'">
           <button class="act" title="复制原始 Markdown" @click="copy">复制</button>
-          <button class="act" title="丢掉这条回答，重新生成" @click="emit('regen', index)">重新生成</button>
+          <button class="act" title="丢掉这条回答，重新生成" @click="emit('regen', target)">重新生成</button>
           <button class="act" title="导出为 .md" @click="emit('export-md', index)">导出</button>
           <button class="act" title="打印为 PDF" @click="emit('print', index)">PDF</button>
         </template>

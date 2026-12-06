@@ -74,6 +74,8 @@ interface DatabaseOpen {
 
 let connection: DatabaseOpen | undefined
 let onUpgrade: (() => void) | undefined
+let openedDatabase = false
+let removedDatabase = false
 
 export function onSessionStorageUpgrade(callback: () => void): void {
   onUpgrade = callback
@@ -84,11 +86,16 @@ function startOpen(): DatabaseOpen {
     blocked: false,
     result: new Promise((resolve, reject) => {
       const request = indexedDB.open(DB_NAME, 1)
-      request.onupgradeneeded = () => request.result.createObjectStore(STORE_NAME, { keyPath: 'id' })
+      request.onupgradeneeded = () => {
+        // 如果曾打开过数据库，禁止在后续读写中重建已丢失的会话库。
+        if (openedDatabase) request.transaction?.abort()
+        else request.result.createObjectStore(STORE_NAME, { keyPath: 'id' })
+      }
       request.onblocked = () => { attempt.blocked = true }
       request.onerror = () => reject(request.error)
       request.onsuccess = () => {
         const db = request.result
+        openedDatabase = true
         attempt.database = db
         function release(): void {
           if (connection === attempt) connection = undefined
@@ -97,7 +104,8 @@ function startOpen(): DatabaseOpen {
         db.onversionchange = event => {
           db.close()
           release()
-          if (event.newVersion !== null && event.newVersion > db.version) onUpgrade?.()
+          if (event.newVersion === null) removedDatabase = true
+          else if (event.newVersion > db.version) onUpgrade?.()
         }
         resolve(db)
       }
@@ -110,6 +118,7 @@ function startOpen(): DatabaseOpen {
 }
 
 async function openDatabase(): Promise<IDBDatabase> {
+  if (removedDatabase) throw new DOMException('会话数据库已移除', 'NotFoundError')
   const attempt = connection ??= startOpen()
   if (attempt.database) return attempt.database
   if (attempt.blocked) throw new Error('会话数据库升级受阻')
@@ -188,7 +197,13 @@ export async function startUnlessDeleted<T>(id: string, start: () => T): Promise
       waiting = false
       const record: StoredSession | undefined = request.result
       try {
-        resolve(record?.data === null || wasDeletedInLegacyStorage(id) ? null : start())
+        if (record?.data === null || wasDeletedInLegacyStorage(id)) {
+          resolve(null)
+        } else {
+          // 已经结束的事务不能再为发送提供读锁。
+          transaction.objectStore(STORE_NAME)
+          resolve(start())
+        }
       } catch (error) {
         reject(error)
       }

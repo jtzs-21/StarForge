@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import ts from 'typescript'
-import { computed, reactive } from 'vue'
+import { computed, reactive, toRaw, watch } from 'vue'
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb'
 
 function load(path, imports = {}, bindings = {}) {
@@ -134,7 +134,7 @@ function createStore(overrides = {}, {
 } = {}) {
   const types = load('types.ts')
   return load('store.ts', {
-    vue: { reactive, computed },
+    vue: { reactive, computed, toRaw },
     './types': types,
     './utils/progress': load('utils/progress.ts'),
     './utils/session-storage': load('utils/session-storage.ts', { '../types': types }, {
@@ -233,7 +233,7 @@ test('regeneration sends the history prefix and uses canonical done text', async
   const calls = []
   const types = load('types.ts')
   const store = load('store.ts', {
-    vue: { reactive: x => x, computed: fn => ({ get value() { return fn() } }) },
+    vue: { reactive, computed, toRaw },
     './types': types,
     './utils/progress': load('utils/progress.ts'),
     './utils/session-storage': load('utils/session-storage.ts', { '../types': types }, { indexedDB: new IDBFactory() }),
@@ -633,7 +633,7 @@ test('IndexedDB read failure cannot revive a deleted legacy session or send its 
   assert.notEqual(reloaded.state.curId, 'deleted')
 })
 
-test('IndexedDB aborted question commit preserves the draft and existing timeline without sending', async () => {
+test('IndexedDB aborted send gate preserves the draft and existing timeline without sending', async () => {
   const local = storage()
   const tab = storage()
   tab.setItem('starforge_thread', 'legacy')
@@ -645,11 +645,16 @@ test('IndexedDB aborted question commit preserves the draft and existing timelin
     requests++
     yield { done: true, answer: '不应发送' }
   } }, { local, tab })
-  const restore = abortWritesMatching(() => true)
+  const get = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function (...args) {
+    const request = get.apply(this, args)
+    if (this.transaction.mode === 'readonly') this.transaction.abort()
+    return request
+  }
   try {
     store.state.draft = '新草稿'
     await store.ask(store.state.draft)
-  } finally { restore() }
+  } finally { IDBObjectStore.prototype.get = get }
 
   assert.equal(requests, 0)
   assert.equal(store.state.draft, '新草稿')
@@ -702,7 +707,8 @@ test('IndexedDB aborted rename and answer stay visible and can be saved without 
 
   assert.equal(store.curSession().title, '待保存标题')
   assert.equal(store.curSession().messages.at(-1).content, '完整回答')
-  assert.equal((await makeStore({}, { local, tab })).curSession().messages.at(-1).content, '第二题')
+  assert.deepEqual((await makeStore({}, { local, tab })).curSession().messages.map(m => m.content),
+    ['第一题', '完整回答'])
   await store.retrySessionSave(id)
   assert.equal(store.state.unsaved[id], undefined)
   assert.equal(requests, 2)
@@ -881,7 +887,7 @@ test('IndexedDB older save confirmation cannot clear the latest failed rename', 
   assert.equal((await makeStore({}, { local, tab })).curSession().title, '新标题')
 })
 
-test('IndexedDB rechecks deletion at send after a prewrite acknowledgement arrives late', async () => {
+test('IndexedDB send gate observes deletion despite a delayed preceding write acknowledgement', async () => {
   const local = storage()
   const senderTab = storage()
   let requests = 0
@@ -892,14 +898,15 @@ test('IndexedDB rechecks deletion at send after a prewrite acknowledgement arriv
   const id = sender.state.curId
   const owner = await makeStore({}, { local })
   sender.state.draft = '删除时仍待发送的草稿'
-  const held = holdWriteAcknowledgement(record => record.data?.includes('仍待发送'))
-  const asking = sender.ask(sender.state.draft, true, undefined, () => { sender.state.draft = '' })
+  const held = holdWriteAcknowledgement(record => record.data?.includes('待确认的标题'))
+  const renaming = sender.renameSession(id, '待确认的标题')
   try {
     await held.nativeCommit
     await owner.removeSession(id)
+    await sender.ask(sender.state.draft, true, undefined, () => { sender.state.draft = '' })
   } finally {
     held.release()
-    await asking
+    await renaming
     held.restore()
   }
   assert.equal(requests, 0)
@@ -920,4 +927,156 @@ test('IndexedDB verifies a timed-out save by its committed snapshot before clear
 
   assert.equal(store.state.unsaved[id], undefined)
   assert.equal((await makeStore({}, { local, tab })).curSession().title, '确认迟到的标题')
+})
+
+test('stopping type-out after a valid terminal frame preserves the confirmed edit and answer', async () => {
+  const local = storage()
+  const tab = storage()
+  const answer = '这段完整回答包含已经确认的内容。'.repeat(30)
+  const store = await makeStore({ async *askStream() {
+    yield { done: true, answer }
+  } }, { local, tab })
+  store.curSession().messages = [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧回答' }]
+  await store.renameSession(store.state.curId, '原会话')
+  let stoppedDuringPresentation = false
+  let publishedDuringPresentation
+  const unwatch = watch(() => store.displayedMessages().at(-1)?.content, content => {
+    if (!stoppedDuringPresentation && content && content !== answer && answer.startsWith(content)) {
+      stoppedDuringPresentation = true
+      publishedDuringPresentation = store.curSession().messages.at(-1)?.content
+      store.stop()
+    }
+  }, { flush: 'sync' })
+  const put = IDBObjectStore.prototype.put
+  let writes = 0
+  IDBObjectStore.prototype.put = function (...args) {
+    writes++
+    return put.apply(this, args)
+  }
+  try { await store.editAndResend(0, '已确认的新问题') }
+  finally {
+    unwatch()
+    IDBObjectStore.prototype.put = put
+  }
+
+  assert.equal(stoppedDuringPresentation, true)
+  assert.equal(publishedDuringPresentation, answer)
+  assert.equal(writes, 1)
+  assert.deepEqual(store.curSession().messages.map(m => m.content), ['已确认的新问题', answer])
+  assert.equal(store.curSession().messages.at(-1).progress.outcome, 'complete')
+  assert.equal(store.curSession().messages.at(-1).stopped, undefined)
+  const reloaded = await makeStore({}, { local, tab })
+  assert.deepEqual(reloaded.curSession().messages.map(m => m.content), ['已确认的新问题', answer])
+})
+
+test('an edit intent follows its original message across reordering and cannot target another session', async () => {
+  const calls = []
+  const store = await makeStore({ async *askStream(text, id, _signal, history) {
+    calls.push({ text, id, history })
+    yield { done: true, answer: '修改后回答' }
+  } })
+  const first = store.curSession()
+  first.messages = [{ role: 'user', content: '会话 A 的目标' }, { role: 'assistant', content: 'A 的旧回答' }]
+  const target = { sessionId: first.id, message: first.messages[0] }
+  store.newSession()
+  const second = store.curSession()
+  second.messages = [{ role: 'user', content: '会话 B 的目标' }, { role: 'assistant', content: 'B 的旧回答' }]
+  await store.editAndResend(target, 'A 的修改')
+  assert.equal(calls.length, 0)
+  assert.equal(second.messages[0].content, '会话 B 的目标')
+
+  store.switchTo(first.id)
+  const pending = store.editAndResend(target, '离开 A 前待发送的修改')
+  store.switchTo(second.id)
+  await pending
+  assert.equal(calls.length, 0)
+
+  store.switchTo(first.id)
+  first.messages.unshift({ role: 'user', content: '前置问题' }, { role: 'assistant', content: '前置回答' })
+  await store.editAndResend(target, 'A 的修改')
+  assert.deepEqual(calls, [{
+    text: 'A 的修改', id: first.id, history: [
+      { role: 'user', content: '前置问题' }, { role: 'assistant', content: '前置回答' },
+    ],
+  }])
+  assert.deepEqual(first.messages.map(m => m.content), ['前置问题', '前置回答', 'A 的修改', '修改后回答'])
+})
+
+test('IndexedDB known no-send leaves all 50 stored messages and the composer draft intact', async () => {
+  const local = storage()
+  const tab = storage()
+  let requests = 0
+  const store = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '不应发送' }
+  } }, { local, tab })
+  const original = Array.from({ length: 25 }, (_, i) => [
+    { role: 'user', content: `原问题 ${i}` }, { role: 'assistant', content: `原回答 ${i}` },
+  ]).flat()
+  store.curSession().messages = original.slice()
+  await store.renameSession(store.state.curId, '满历史')
+  const get = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function (...args) {
+    const request = get.apply(this, args)
+    if (this.transaction.mode === 'readonly') this.transaction.abort()
+    return request
+  }
+  try {
+    store.state.draft = '未发送的草稿'
+    await store.ask(store.state.draft, true, undefined, () => { store.state.draft = '' })
+  } finally { IDBObjectStore.prototype.get = get }
+
+  assert.equal(requests, 0)
+  assert.equal(store.state.draft, '未发送的草稿')
+  assert.match(store.state.storageNotice, /未发送/)
+  assert.deepEqual(store.curSession().messages, original)
+  assert.deepEqual((await makeStore({}, { local, tab })).curSession().messages, original)
+})
+
+test('IndexedDB send gate never recreates a database removed after opening', async () => {
+  const local = storage()
+  let calls = 0
+  const store = await makeStore({ async *askStream() {
+    calls++
+    yield { done: true, answer: '不应发送' }
+  } }, { local })
+  const database = databaseFor(local)
+  await new Promise((resolve, reject) => {
+    const request = database.deleteDatabase('starforge_conversations')
+    request.onsuccess = resolve
+    request.onerror = () => reject(request.error)
+  })
+  store.state.draft = '存储已移除时保留的草稿'
+  await store.ask(store.state.draft, true, undefined, () => { store.state.draft = '' })
+
+  assert.equal(calls, 0)
+  assert.equal(store.state.draft, '存储已移除时保留的草稿')
+  assert.match(store.state.storageNotice, /未发送/)
+  assert.deepEqual(await database.databases(), [])
+})
+
+test('IndexedDB a delayed read callback cannot launch a request after its transaction finishes', async () => {
+  let calls = 0
+  const store = await makeStore({ async *askStream() {
+    calls++
+    yield { done: true, answer: '不应发送' }
+  } })
+  const get = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function (...args) {
+    const request = get.apply(this, args)
+    if (this.transaction.mode === 'readonly') {
+      const tx = this.transaction
+      request.addEventListener('success', event => {
+        event.stopImmediatePropagation()
+        const complete = tx.oncomplete
+        tx.oncomplete = event => setTimeout(() => complete.call(tx, event), 40)
+        setTimeout(() => request.onsuccess.call(request, event), 15)
+      }, { once: true })
+    }
+    return request
+  }
+  try { await store.ask('读结果已过时的提问') }
+  finally { IDBObjectStore.prototype.get = get }
+  assert.equal(calls, 0)
+  assert.match(store.state.storageNotice, /未发送/)
 })

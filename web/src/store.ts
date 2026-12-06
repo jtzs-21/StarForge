@@ -3,30 +3,29 @@ import { askStream, deleteThread, threadsExist } from './api'
 import { emptyStats } from './types'
 import type { Message, Session } from './types'
 import { createProgress, finishProgress, updateProgress } from './utils/progress'
+import { deleteStoredSession, isSessionDeleted, loadSessions, saveSession } from './utils/session-storage'
 
-const LS_KEY = 'starforge_sessions'
 const THREAD_KEY = 'starforge_thread'
 const MAX_SESSION_MESSAGES = 50
 
 export function mkId(): string {
-  return crypto.randomUUID?.() ?? 'web-' + Date.now()
+  const uuid = crypto.randomUUID?.()
+  if (uuid) return uuid
+  const random = crypto.getRandomValues(new Uint8Array(16))
+  return 'web-' + Array.from(random, byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
-/** 为旧版会话补齐用量字段。 */
-function load(): Session[] {
-  try {
-    const raw = (JSON.parse(localStorage.getItem(LS_KEY) || '[]') as Session[]) ?? []
-    return raw.map(s => ({ ...s, stats: { ...emptyStats(), ...s.stats } }))
-  } catch {
-    return []
-  }
-}
+const initialSessions = loadSessions()
+const storedCurrent = sessionStorage.getItem(THREAD_KEY)
+const initialCurrent = storedCurrent && isSessionDeleted(storedCurrent)
+  ? initialSessions.find(s => !isSessionDeleted(s.id))?.id
+  : storedCurrent
+const curId = initialCurrent || mkId()
+if (storedCurrent !== curId) sessionStorage.setItem(THREAD_KEY, curId)
 
 export const state = reactive({
-  sessions: load(),
-  curId: sessionStorage.getItem(THREAD_KEY) || (() => {
-    const s = mkId(); sessionStorage.setItem(THREAD_KEY, s); return s
-  })(),
+  sessions: initialSessions,
+  curId,
   streaming: false,
   streamingThreadId: '',
   stopped: false,
@@ -41,24 +40,16 @@ export const state = reactive({
 
 let abortC: AbortController | null = null
 
-function persist(): void {
-  // 跳过正在生成的会话，避免流式回调持有的消息下标失效。
-  for (const s of state.sessions) {
-    if (state.streaming && s.id === state.streamingThreadId) continue
-    if (s.messages.length > MAX_SESSION_MESSAGES) {
-      let excess = s.messages.length - MAX_SESSION_MESSAGES
-      while (excess < s.messages.length && s.messages[excess].role !== 'user') excess++
-      s.messages.splice(0, excess)
-    }
+function persist(s: Session): boolean {
+  // 生成期间跳过裁剪，避免流式回调持有的消息下标失效。
+  if (s.messages.length > MAX_SESSION_MESSAGES && (!state.streaming || s.id !== state.streamingThreadId)) {
+    let excess = s.messages.length - MAX_SESSION_MESSAGES
+    while (excess < s.messages.length && s.messages[excess].role !== 'user') excess++
+    s.messages.splice(0, excess)
   }
-  try {
-    // 处理详情只在本次页面会话中保留，原始思考不进入浏览器持久存储。
-    localStorage.setItem(LS_KEY, JSON.stringify(state.sessions.map(s => ({
-      ...s, messages: s.messages.map(({ progress: _progress, ...message }) => message),
-    }))))
-  } catch {
-    // 配额满（或隐私模式）就放弃这次持久化——不该因为存不下而让界面崩掉
-  }
+  if (saveSession(s)) return true
+  discardSession(s.id)
+  return false
 }
 
 /** 在渲染读取前创建当前会话，避免计算属性更新响应式状态。 */
@@ -90,11 +81,25 @@ function setCurrent(id: string): void {
 }
 
 export function switchTo(id: string): void {
-  setCurrent(id)
+  if (!discardIfDeleted(id)) setCurrent(id)
 }
 
 export function newSession(): void {
   setCurrent(mkId())
+}
+
+function discardSession(id: string): void {
+  state.sessions = state.sessions.filter(x => x.id !== id)
+  delete state.expired[id]
+  if (id === state.curId) {
+    setCurrent(state.sessions.find(s => !isSessionDeleted(s.id))?.id ?? mkId())
+  }
+}
+
+function discardIfDeleted(id: string): boolean {
+  if (!isSessionDeleted(id)) return false
+  discardSession(id)
+  return true
 }
 
 export async function removeSession(id: string): Promise<void> {
@@ -103,22 +108,19 @@ export async function removeSession(id: string): Promise<void> {
   }
   // 保留本地记录直到服务端确认删除。
   await deleteThread(id)
-  state.sessions = state.sessions.filter(x => x.id !== id)
-  persist()
-  if (id === state.curId) {
-    setCurrent(state.sessions[0]?.id ?? mkId())
-  }
+  deleteStoredSession(id)
+  discardSession(id)
 }
 
 /** 流式发问，重试时用 `appendUser=false` 复用原消息。 */
 export async function ask(text: string, appendUser = true, history?: Message[]): Promise<void> {
-  if (state.streaming) return
+  if (state.streaming || discardIfDeleted(state.curId)) return
   const s = curSession()
 
   if (appendUser) {
     s.messages.push({ role: 'user', content: text, ts: Date.now() })
     s.ts = Date.now()
-    persist()
+    if (!persist(s)) return
   }
 
   state.streaming = true
@@ -258,7 +260,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
     s.ts = Date.now()
     // 成功完成后才清除检查点过期标记。
     if (completed && !s.messages[idx]?.error) state.expired[s.id] = false
-    persist()
+    persist(s)
   }
 }
 
@@ -320,7 +322,7 @@ export async function regenerate(idx: number): Promise<void> {
   const history = s.messages.slice(0, ui)
   s.messages.splice(ui + 1)   // 只保留到这条问题
   s.ts = Date.now()
-  persist()
+  if (!persist(s)) return
   await ask(text, false, history)
 }
 
@@ -338,7 +340,7 @@ export async function editAndResend(idx: number, text: string): Promise<void> {
   const history = s.messages.slice(0, at)
   s.messages.splice(at)
   s.ts = Date.now()
-  persist()
+  if (!persist(s)) return
   await ask(text, true, history)
 }
 
@@ -354,7 +356,7 @@ export function renameSession(id: string, title: string): void {
   const t = title.trim()
   if (t) s.title = t
   else delete s.title
-  persist()
+  persist(s)
 }
 
 /**

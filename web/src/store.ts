@@ -1,75 +1,152 @@
-import { computed, reactive } from 'vue'
+import { computed, reactive, toRaw } from 'vue'
 import { AskRejected, askStream, deleteThread, threadsExist } from './api'
 import { emptyStats } from './types'
-import type { Message, Session } from './types'
+import type { Message, Session, StreamFrame } from './types'
 import { createProgress, finishProgress, updateProgress } from './utils/progress'
+import {
+  deleteStoredSession, isSessionDeleted, loadSessions, onSessionStorageUpgrade, saveSession, startUnlessDeleted,
+} from './utils/session-storage'
 
-const LS_KEY = 'starforge_sessions'
 const THREAD_KEY = 'starforge_thread'
 const MAX_SESSION_MESSAGES = 50
-// Match the AskRequest limits. JavaScript's string length counts UTF-16 units.
-export const MAX_QUESTION_CHARS = 32000
+// Count Unicode code points to match the AskRequest limits.
+const MAX_QUESTION_CHARS = 32000
 const MAX_HISTORY_MESSAGES = 200
 const MAX_HISTORY_CHARS = 128000
 
 function pendingReplayKey(id: string): string {
-  return 'starforge_pending_history:' + id
+  return `starforge_pending_history:${id}`
 }
 
 export function mkId(): string {
-  return crypto.randomUUID?.() ?? 'web-' + Date.now()
-}
-
-/** 为旧版会话补齐用量字段。 */
-function load(): Session[] {
-  try {
-    const raw = (JSON.parse(localStorage.getItem(LS_KEY) || '[]') as Session[]) ?? []
-    return raw.map(s => ({ ...s, stats: { ...emptyStats(), ...s.stats } }))
-  } catch {
-    return []
-  }
+  const uuid = crypto.randomUUID?.()
+  if (uuid) return uuid
+  const random = crypto.getRandomValues(new Uint8Array(16))
+  return 'web-' + Array.from(random, byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
 export const state = reactive({
-  sessions: load(),
-  curId: sessionStorage.getItem(THREAD_KEY) || (() => {
-    const s = mkId(); sessionStorage.setItem(THREAD_KEY, s); return s
-  })(),
+  sessions: [] as Session[],
+  curId: sessionStorage.getItem(THREAD_KEY) || mkId(),
   streaming: false,
   streamingThreadId: '',
-  stopped: false,
+  preview: null as { threadId: string; messages: Message[]; stats: Session['stats'] } | null,
   /** 当前这一轮是否已经收到过正文（没收够之前显示状态行而不是空气泡） */
   hasContent: false,
   /** 输入框与欢迎页示例共用的草稿。 */
   draft: '',
-  printIdx: null as number | null,
-  /** 本地仍有消息但后端上下文已过期的会话 ID。 */
-  expired: {} as Record<string, boolean>,
-  replacement: null as { threadId: string, messages: Message[] } | null,
+  storageStatus: 'loading' as 'loading' | 'ready' | 'unavailable' | 'outdated',
+  storageNotice: '',
   askError: '',
   askErrorThreadId: '',
   askPartial: '',
+  unsaved: {} as Record<string, true | 'unconfirmed'>,
+  printIdx: null as number | null,
+  /** 本地仍有消息但后端上下文已过期的会话 ID。 */
+  expired: {} as Record<string, boolean>,
 })
 
-let abortC: AbortController | null = null
+interface AskAttempt {
+  controller: AbortController
+  request: number | undefined
+  terminal: { answer: string } | null
+  finishPresentation: boolean
+}
 
-function persist(): void {
-  // 跳过正在生成的会话，避免流式回调持有的消息下标失效。
-  for (const s of state.sessions) {
-    if (state.streaming && s.id === state.streamingThreadId) continue
-    if (s.messages.length > MAX_SESSION_MESSAGES) {
-      let excess = s.messages.length - MAX_SESSION_MESSAGES
-      while (excess < s.messages.length && s.messages[excess].role !== 'user') excess++
-      s.messages.splice(0, excess)
-    }
+let activeAsk: AskAttempt | null = null
+const latestSaves = new Map<string, symbol>()
+interface ReplayState {
+  pending?: number
+  confirmed?: number
+  savedThrough: number
+}
+const replayStates = new Map<string, ReplayState>()
+let nextRequest = 0
+const messageKeys = new WeakMap<Message, number>()
+let nextMessageKey = 0
+
+export interface MessageTarget {
+  sessionId: string
+  message: Message
+}
+
+function messageIdentity(message: Message): number {
+  const raw = toRaw(message)
+  let key = messageKeys.get(raw)
+  if (key === undefined) {
+    key = nextMessageKey++
+    messageKeys.set(raw, key)
   }
-  try {
-    // 处理详情只在本次页面会话中保留，原始思考不进入浏览器持久存储。
-    localStorage.setItem(LS_KEY, JSON.stringify(state.sessions.map(s => ({
-      ...s, messages: s.messages.map(({ progress: _progress, ...message }) => message),
-    }))))
-  } catch {
-    // 配额满（或隐私模式）就放弃这次持久化——不该因为存不下而让界面崩掉
+  return key
+}
+
+export function messageRowKey(target: MessageTarget): string {
+  return `${target.sessionId}:${messageIdentity(target.message)}`
+}
+
+function markStorageOutdated(): void {
+  state.storageStatus = 'outdated'
+  state.storageNotice = '会话数据库版本已更新，请保留草稿和未保存的内容后刷新页面。'
+}
+
+onSessionStorageUpgrade(markStorageOutdated)
+
+function trimMessages(messages: Message[]): void {
+  if (messages.length > MAX_SESSION_MESSAGES) {
+    let excess = messages.length - MAX_SESSION_MESSAGES
+    while (excess < messages.length && messages[excess].role !== 'user') excess++
+    messages.splice(0, excess)
+  }
+}
+
+function startReplay(id: string): ReplayState {
+  const key = pendingReplayKey(id)
+  let replay = replayStates.get(id)
+  if (!replay) {
+    // A marker restored after a reload predates every request in this page.
+    replay = { pending: sessionStorage.getItem(key) === null ? undefined : 0, savedThrough: -1 }
+  }
+  if (replay.pending === undefined) sessionStorage.setItem(key, '1')
+  replayStates.set(id, replay)
+  return replay
+}
+
+function clearSavedReplay(id: string, replay: ReplayState): void {
+  if (replay.pending === undefined || replay.pending <= replay.savedThrough) {
+    replay.pending = undefined
+    sessionStorage.removeItem(pendingReplayKey(id))
+  }
+}
+
+function needsReplay(id: string): boolean {
+  const replay = replayStates.get(id)
+  if (!replay) return sessionStorage.getItem(pendingReplayKey(id)) !== null
+  // An acknowledged server turn still needs a marker for reload until IndexedDB saves it.
+  return replay.pending !== undefined && replay.pending > (replay.confirmed ?? -1)
+}
+
+async function persist(s: Session): Promise<void> {
+  const save = Symbol()
+  latestSaves.set(s.id, save)
+  const replay = replayStates.get(s.id)
+  const confirmed = replay?.confirmed
+  const result = await saveSession(s)
+  if (result === 'outdated') markStorageOutdated()
+  const saved = result === 'committed' || result === 'verified-late'
+  if (saved && replay && confirmed !== undefined && replayStates.get(s.id) === replay) {
+    // This snapshot can only confirm requests through its own success frame.
+    replay.savedThrough = Math.max(replay.savedThrough, confirmed)
+    clearSavedReplay(s.id, replay)
+  }
+  if (latestSaves.get(s.id) !== save) return
+  latestSaves.delete(s.id)
+  if (result === 'deleted') {
+    discardSession(s.id)
+    state.storageNotice = '此会话已在另一标签页删除。'
+  } else if (saved) {
+    delete state.unsaved[s.id]
+  } else {
+    state.unsaved[s.id] = result === 'unconfirmed' ? 'unconfirmed' : true
   }
 }
 
@@ -83,17 +160,27 @@ function ensureSession(): Session {
   return s
 }
 
+const emptyView: Session = { id: '', messages: [], stats: emptyStats() }
+
 export function curSession(): Session {
-  return ensureSession()
+  return state.sessions.find(s => s.id === state.curId) ?? emptyView
 }
 
-ensureSession()
+export function displayedMessages(): Message[] {
+  const s = curSession()
+  return state.preview?.threadId === s.id ? state.preview.messages : s.messages
+}
+
+export function displayedStats(): Session['stats'] {
+  const s = curSession()
+  return state.preview?.threadId === s.id ? state.preview.stats : s.stats
+}
 
 export const sortedSessions = computed(() =>
   state.sessions.slice().sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)))
 
 export const canRetry = computed(() =>
-  !state.streaming && curSession().messages.some(m => m.role === 'user'))
+  state.storageStatus === 'ready' && !state.streaming && curSession().messages.some(m => m.role === 'user'))
 
 function setCurrent(id: string): void {
   state.curId = id
@@ -101,30 +188,80 @@ function setCurrent(id: string): void {
   ensureSession()
 }
 
+let loadingSessions: Promise<void> | undefined
+
+export function reloadSessions(): Promise<void> {
+  if (state.storageStatus === 'ready' || state.storageStatus === 'outdated') return Promise.resolve()
+  if (!loadingSessions) {
+    state.storageStatus = 'loading'
+    state.storageNotice = ''
+    loadingSessions = loadSessions().then(({ sessions, deletedIds }) => {
+      if (state.storageStatus === 'outdated') return
+      state.sessions = sessions
+      for (const id of deletedIds) sessionStorage.removeItem(pendingReplayKey(id))
+      setCurrent(deletedIds.has(state.curId) ? sessions[0]?.id ?? mkId() : state.curId)
+      state.storageStatus = 'ready'
+    }).catch(error => {
+      if (state.storageStatus === 'outdated') return
+      state.storageStatus = 'unavailable'
+      if (error?.name === 'VersionError') {
+        state.storageNotice = '会话数据库版本已更新，请保留草稿后刷新页面。'
+      }
+    }).finally(() => { loadingSessions = undefined })
+  }
+  return loadingSessions
+}
+
+export const sessionsReady = reloadSessions()
+
 export function switchTo(id: string): void {
+  if (state.storageStatus !== 'ready') return
   setCurrent(id)
+  state.storageNotice = ''
+  void isSessionDeleted(id).then(
+    deleted => { if (deleted) discardSession(id) },
+    () => { if (state.curId === id) state.storageNotice = '无法检查会话存储，请稍后重试。' },
+  )
 }
 
 export function newSession(): void {
+  if (state.storageStatus !== 'ready') return
   setCurrent(mkId())
+  state.storageNotice = ''
+}
+
+function discardSession(id: string): void {
+  latestSaves.delete(id)
+  replayStates.delete(id)
+  sessionStorage.removeItem(pendingReplayKey(id))
+  state.sessions = state.sessions.filter(x => x.id !== id)
+  delete state.expired[id]
+  delete state.unsaved[id]
+  if (id === state.curId) {
+    setCurrent(state.sessions[0]?.id ?? mkId())
+  }
 }
 
 export async function removeSession(id: string): Promise<void> {
   if (state.streaming && state.streamingThreadId === id) {
     throw new Error('请先停止该会话的生成，再删除会话')
   }
-  // 保留本地记录直到服务端确认删除。
-  await deleteThread(id)
-  sessionStorage.removeItem(pendingReplayKey(id))
-  state.sessions = state.sessions.filter(x => x.id !== id)
-  persist()
-  if (id === state.curId) {
-    setCurrent(state.sessions[0]?.id ?? mkId())
+  if (state.storageStatus !== 'ready') throw new Error('无法读取会话存储')
+  let deleted: boolean
+  try { deleted = await isSessionDeleted(id) }
+  catch { throw new Error('无法读取会话存储') }
+  if (deleted) {
+    discardSession(id)
+    return
   }
+  // 服务端确认后，等本地删除事务提交再移出列表。
+  await deleteThread(id)
+  try { await deleteStoredSession(id) }
+  catch { throw new Error('无法保存本地删除记录') }
+  discardSession(id)
 }
 
 function hasUnresolvedTurn(messages: Message[]): boolean {
-  // Older clients could persist the question before receiving its answer.
   if (messages.at(-1)?.role === 'user') return true
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]
@@ -149,12 +286,12 @@ function replayHistory(prefix: Message[]): Pick<Message, 'role' | 'content'>[] {
   }
   const history: Pick<Message, 'role' | 'content'>[] = []
   let remaining = MAX_HISTORY_CHARS
+  const marker = Array.from('【中间内容省略】')
+  const side = Math.floor((MAX_QUESTION_CHARS - marker.length) / 2)
   for (const pair of pairs.reverse()) {
     if (history.length + 2 > MAX_HISTORY_MESSAGES) break
     const bounded = pair.map(({ role, content }) => {
       const chars = Array.from(content)
-      const marker = Array.from('【中间内容省略】')
-      const side = Math.floor((MAX_QUESTION_CHARS - marker.length) / 2)
       const text = chars.length <= MAX_QUESTION_CHARS
         ? chars : [...chars.slice(0, side), ...marker, ...chars.slice(-side)]
       return { role, content: text.join(''), size: text.length }
@@ -167,72 +304,107 @@ function replayHistory(prefix: Message[]): Pick<Message, 'role' | 'content'>[] {
   return history
 }
 
-export function ask(text: string, appendUser = true, history?: Message[]): Promise<void> {
-  return runAsk(text, { appendUser, history })
+/** 流式发问，重试时用 `appendUser=false` 复用原消息。 */
+export function ask(text: string, appendUser = true, history?: Message[], onCommitted?: () => void): Promise<void> {
+  const s = curSession()
+  const messages = s.messages.slice()
+  if (appendUser) messages.push({ role: 'user', content: text, ts: Date.now() })
+  return runAsk(s, text, messages, { history, onAccepted: onCommitted })
 }
 
-/** 编辑和重试在收到完成帧后才将新分支写入会话。 */
-async function runAsk(text: string, options: {
-  replaceAt?: number; reuseQuestion?: boolean; appendUser?: boolean; history?: Message[]
-}): Promise<void> {
-  if (state.streaming) return
-  const s = curSession()
-  const { replaceAt, reuseQuestion, appendUser = true, history: explicitHistory } = options
+function clearGeneration(): void {
+  state.preview = null
+  state.streaming = false
+  state.streamingThreadId = ''
+  state.hasContent = false
+  activeAsk = null
+}
+
+async function* startedFrames<T>(stream: AsyncGenerator<T>, first: Promise<IteratorResult<T>>): AsyncGenerator<T> {
+  const frame = await first
+  if (frame.done) return
+  try {
+    yield frame.value
+    yield* stream
+  } finally {
+    await stream.return(undefined)
+  }
+}
+
+async function runAsk(
+  s: Session, text: string, messages: Message[],
+  options: { history?: Message[]; replacement?: boolean; onAccepted?: () => void; canStart?: () => boolean },
+): Promise<void> {
+  if (state.storageStatus !== 'ready' || state.streaming) return
   state.askError = ''
-  state.askPartial = ''
   state.askErrorThreadId = s.id
+  state.askPartial = ''
+  state.storageNotice = ''
   if (Array.from(text).length > MAX_QUESTION_CHARS) {
     state.askError = `问题不能超过 ${MAX_QUESTION_CHARS} 字符，请缩短后再发`
     return
   }
-
-  const prefix = explicitHistory ?? (replaceAt !== undefined
-    ? s.messages.slice(0, replaceAt) : appendUser ? s.messages : s.messages.slice(0, -1))
-  const replayKey = pendingReplayKey(s.id)
-  const markerWasPending = sessionStorage.getItem(replayKey) !== null
-  const replayWasPending = markerWasPending || hasUnresolvedTurn(s.messages)
-  const history = explicitHistory !== undefined || replaceAt !== undefined || replayWasPending
-    ? replayHistory(prefix) : undefined
-  const question: Message = reuseQuestion && replaceAt !== undefined
-    ? s.messages[replaceAt] : { role: 'user', content: text, ts: Date.now() }
-  // Keep in-flight uncertainty across reload, before any response can arrive.
-  if (!markerWasPending) sessionStorage.setItem(replayKey, '1')
-  if (replaceAt === undefined) {
-    if (appendUser) {
-      s.messages.push(question)
-      s.ts = Date.now()
-      persist()
-    }
-  } else {
-    state.replacement = { threadId: s.id, messages: [...prefix, question] }
-  }
-  const messages = state.replacement?.messages ?? s.messages
-
   state.streaming = true
   state.streamingThreadId = s.id
-  let completed = false
-  let definitelyRejected = false
-  state.stopped = false
-  state.hasContent = false
+  const attempt: AskAttempt = {
+    controller: new AbortController(), request: undefined, terminal: null, finishPresentation: false,
+  }
+  activeAsk = attempt
+
+  const history = options.history !== undefined || needsReplay(s.id) || hasUnresolvedTurn(s.messages)
+    ? replayHistory(options.history ?? messages.slice(0, -1)) : undefined
+  let replay: ReplayState | undefined
+  let previousPending: number | undefined
+  let frames: AsyncGenerator<StreamFrame> | null | undefined
+  try {
+    frames = await startUnlessDeleted(s.id, () => {
+      if (state.storageStatus !== 'ready' || attempt.controller.signal.aborted || options.canStart?.() === false) {
+        return undefined
+      }
+      const stream = askStream(text, s.id, attempt.controller.signal, history)
+      replay = startReplay(s.id)
+      previousPending = replay.pending
+      replay.pending = attempt.request = ++nextRequest
+      const first = stream.next()
+      return startedFrames(stream, first)
+    })
+  } catch (error) {
+    clearGeneration()
+    if ((error as DOMException | null)?.name === 'VersionError') markStorageOutdated()
+    else if (state.storageStatus === 'ready') state.storageNotice = '无法核验会话，提问未发送。请重试。'
+    return
+  }
+  if (!frames) {
+    clearGeneration()
+    if (frames === null) {
+      discardSession(s.id)
+      state.storageNotice = '此会话已在另一标签页删除，提问未发送。'
+    }
+    return
+  }
 
   // 首字计时包含检索与路由。
-  const st = replaceAt === undefined ? s.stats : { ...s.stats }
+  const st = reactive({ ...s.stats })
+  const timeline = reactive(messages)
+  state.preview = { threadId: s.id, messages: timeline, stats: st }
+  if (!options.replacement) options.onAccepted?.()
   const t0 = performance.now()
   let ttftSeen = false
   st.turns++
 
   // 从响应式会话读取占位消息，确保后续更新触发渲染。
-  const idx = messages.length
-  messages.push({
-    role: 'assistant', content: '', ts: Date.now(), disposition: 'unresolved', progress: createProgress(),
-  })
-  const progress = messages[idx].progress!
+  const idx = timeline.length
+  timeline.push({ role: 'assistant', content: '', ts: Date.now(), progress: createProgress() })
+  const answer = timeline[idx]
+  const progress = answer.progress!
+  let definitelyRejected = false
+  let saved: Promise<void> | undefined
   let pendingText = ''
   let renderTimer: ReturnType<typeof setTimeout> | undefined
   function flushText(): void {
     if (renderTimer !== undefined) clearTimeout(renderTimer)
     renderTimer = undefined
-    if (pendingText) messages[idx].content += pendingText
+    if (pendingText) answer.content += pendingText
     pendingText = ''
   }
 
@@ -247,38 +419,54 @@ async function runAsk(text: string, options: {
     if (!rest) return
     const step = Math.max(4, Math.ceil(rest.length / 40))
     for (let i = 0; i < rest.length; i += step) {
-      if (abortC?.signal.aborted || state.stopped) break
-      messages[idx].content += rest.slice(i, i + step)
+      if (attempt.finishPresentation) break
+      answer.content += rest.slice(i, i + step)
       await new Promise(r => setTimeout(r, 16))
     }
   }
 
-  abortC = new AbortController()
+  function publish(finalAnswer: Message): Promise<void> {
+    const accepted = [...timeline.slice(0, -1), finalAnswer]
+    trimMessages(accepted)
+    s.messages = accepted
+    s.stats = st
+    s.ts = Date.now()
+    return persist(s)
+  }
+
   try {
-    for await (const f of askStream(text, s.id, abortC.signal, history)) {
+    for await (const f of frames) {
       updateProgress(progress, f)
       if (f.done) {
         flushText()
-        if (typeof f.answer !== 'string') throw new Error('服务器缺少最终回答')
+        if (f.error || typeof f.answer !== 'string') throw new Error(f.error || '服务器缺少最终回答')
+        // 终帧确认结果。后面的动画只驱动预览，持久化使用完整正文。
+        attempt.terminal = { answer: f.answer }
         state.hasContent = true
-        // 以最终帧校正文案，剩余增量继续逐字显示。
-        const target = f.answer
-        const shown = messages[idx].content
-        if (target.startsWith(shown)) {
-          await typeOut(target.slice(shown.length))     // 常见：流了一半/全没流
-        } else if (shown.length < target.length * 0.6) {
-          messages[idx].content = ''                   // 流的是中间稿：从头打
-          await typeOut(target)
-        }
-        messages[idx].content = target                 // 兜底：最终一定一致
-        const first = messages.find(m => m.role === 'user')?.content
+        const target = attempt.terminal.answer
+        const first = timeline.find(m => m.role === 'user')?.content
         if (f.title?.trim() && f.title.length <= 80 && f.title_source === first) {
           s.autoTitle = f.title.trim()
           s.autoTitleSource = first
         }
-        state.hasContent = true
-        completed = true
-        continue
+        state.expired[s.id] = false
+        finishProgress(progress, 'complete')
+        const finalAnswer: Message = { ...answer, content: target, disposition: 'confirmed' }
+        messageKeys.set(finalAnswer, messageIdentity(answer))
+        if (replay) replay.confirmed = attempt.request
+        saved = publish(finalAnswer)
+        if (options.replacement) options.onAccepted?.()
+
+        // 以最终帧校正文案，剩余增量继续逐字显示。
+        const shown = answer.content
+        if (target.startsWith(shown)) {
+          await typeOut(target.slice(shown.length))     // 常见：流了一半/全没流
+        } else if (shown.length < target.length * 0.6) {
+          answer.content = ''                            // 流的是中间稿：从头打
+          await typeOut(target)
+        }
+        answer.content = target
+        break
       }
       // 正文重置时保留已发生的用量。
       if (f.usage) {
@@ -291,7 +479,7 @@ async function runAsk(text: string, options: {
       if (f.reset) {
         flushText()
         // 正文重来，已执行的工具仍保留在处理详情中。
-        messages[idx].content = ''
+        answer.content = ''
         state.hasContent = false
       } else if (f.delta) {
         if (!ttftSeen) {          // 只记首个正文帧：均值要的是"多久见到第一个字"
@@ -304,7 +492,7 @@ async function runAsk(text: string, options: {
         if (renderTimer === undefined) renderTimer = setTimeout(flushText, 32)
       } else if (f.notice) {
         state.hasContent = true
-        messages[idx].notice = f.notice
+        answer.notice = f.notice
       } else if (f.tool_time !== undefined) {
         st.toolMs += f.tool_time
       } else if (f.tool_result) {
@@ -312,56 +500,44 @@ async function runAsk(text: string, options: {
         st.toolCalls++
       } else if (f.error) {
         state.hasContent = true
-        messages[idx].error = f.error
+        answer.error = f.error
         definitelyRejected = f.outcome === 'uncommitted'
+        break
       }
     }
-    if (!state.hasContent) {
-      messages[idx].content = messages[idx].content || '（无返回内容）'
-    }
   } catch (e) {
-    definitelyRejected = e instanceof AskRejected
-    // 在消息上记录中止或失败状态，切换会话时仍能对应原消息。
-    if (state.stopped) {
-      messages[idx].stopped = true
-    } else {
-      messages[idx].error = (e as Error).message
+    if (!attempt.terminal) {
+      // 在消息上记录中止或失败状态，切换会话时仍能对应原消息。
+      definitelyRejected = e instanceof AskRejected
+      if (attempt.controller.signal.aborted && !definitelyRejected) answer.stopped = true
+      else answer.error = (e as Error).message
     }
   } finally {
     flushText()
-    const answer = messages[idx]
-    answer.disposition = completed ? 'confirmed' : definitelyRejected ? 'uncommitted' : 'unresolved'
-    finishProgress(progress, state.stopped ? 'stopped' : answer.error || !completed ? 'error' : 'complete')
-    if (replaceAt !== undefined) {
-      if (completed) {
-        s.messages.splice(0, s.messages.length, ...messages)
-        s.stats = st
-      } else {
-        state.askError = answer.error || '本次修改未完成，已保留原会话'
-        state.askErrorThreadId = s.id
+    if (!attempt.terminal) {
+      if (!answer.error && !answer.stopped) answer.error = '连接提前结束，未收到最终回答'
+      answer.disposition = definitelyRejected ? 'uncommitted' : 'unresolved'
+      finishProgress(progress, answer.stopped ? 'stopped' : 'error')
+      if (definitelyRejected && replay && replay.pending === attempt.request) {
+        replay.pending = previousPending
+        clearSavedReplay(s.id, replay)
+      }
+      if (!options.replacement) {
+        saved = publish(answer)
+      } else if (state.storageStatus === 'ready') {
+        state.askError = answer.error || '本次修改未完成，原会话已保留。'
         state.askPartial = answer.content
       }
-      state.replacement = null
     }
-    state.streaming = false
-    state.streamingThreadId = ''
-    state.stopped = false
-    state.hasContent = false
-    abortC = null
-    if (completed) state.expired[s.id] = false
-    if (replaceAt === undefined || completed) {
-      s.ts = Date.now()
-      persist()
-    }
-    if (completed || (definitelyRejected && !replayWasPending)) sessionStorage.removeItem(replayKey)
+    clearGeneration()
+    await saved
   }
 }
 
 export function stop(): void {
-  if (state.streaming && abortC) {
-    state.stopped = true
-    abortC.abort()
-  }
+  if (!activeAsk) return
+  if (activeAsk.terminal) activeAsk.finishPresentation = true
+  else activeAsk.controller.abort()
 }
 
 /**
@@ -384,13 +560,12 @@ function lastUserAtOrBefore(messages: Message[], at: number): number {
  * 与 regenerate/editAndResend 是同一套，散成两份迟早会有一份改漏。
  */
 export function questionFor(idx: number): string {
-  const s = curSession()
-  const displayed = state.replacement?.threadId === s.id ? state.replacement.messages : s.messages
-  const ui = lastUserAtOrBefore(displayed, idx)
-  return ui >= 0 ? displayed[ui].content : ''
+  const messages = displayedMessages()
+  const ui = lastUserAtOrBefore(messages, idx)
+  return ui >= 0 ? messages[ui].content : ''
 }
 
-/** 重试最后一条问题：丢掉该轮已生成的回答，重发同一条问题。 */
+/** 重试最后一条问题，成功后替换该轮回答。 */
 export async function retry(): Promise<void> {
   if (state.streaming) return
   const s = curSession()
@@ -399,27 +574,46 @@ export async function retry(): Promise<void> {
   await regenerate(ui + 1)
 }
 
-/**
- * 重新回答这一轮。只有成功时才用新回答替换这一轮及后续消息。
- */
-export async function regenerate(idx: number): Promise<void> {
-  if (state.streaming) return
-  const s = curSession()
-  const ui = lastUserAtOrBefore(s.messages, idx)
-  if (ui < 0) return
-  const text = s.messages[ui].content
-  await runAsk(text, { replaceAt: ui, reuseQuestion: true })
+function targetIndex(s: Session, target: number | MessageTarget): number {
+  if (typeof target === 'number') return Math.min(target, s.messages.length - 1)
+  return target.sessionId === s.id ? s.messages.indexOf(target.message) : -1
 }
 
-/**
- * 改写提问并发起新一轮，成功后替换原提问及后续消息。
- */
-export async function editAndResend(idx: number, text: string): Promise<void> {
+function ownsTarget(s: Session, at: number, message: Message): boolean {
+  return state.curId === s.id && s.messages[at] === message
+}
+
+/** 重新回答该轮，在收到成功终帧后替换该轮及之后的消息。 */
+export async function regenerate(target: number | MessageTarget): Promise<void> {
   if (state.streaming) return
   const s = curSession()
-  const at = Math.min(idx, s.messages.length - 1)
-  if (at < 0 || s.messages[at]?.role !== 'user') return
-  await runAsk(text, { replaceAt: at })
+  const at = targetIndex(s, target)
+  const ui = lastUserAtOrBefore(s.messages, at)
+  if (ui < 0) return
+  const anchor = s.messages[at]
+  const text = s.messages[ui].content
+  const history = s.messages.slice(0, ui)
+  await runAsk(s, text, s.messages.slice(0, ui + 1), {
+    history, replacement: true, canStart: () => ownsTarget(s, at, anchor),
+  })
+}
+
+/** 改写提问，成功后替换原提问及之后的消息。 */
+export async function editAndResend(
+  target: number | MessageTarget, text: string, onCommitted?: () => void, canStart?: () => boolean,
+): Promise<void> {
+  if (state.streaming) return
+  const s = curSession()
+  const at = targetIndex(s, target)
+  const original = s.messages[at]
+  if (original?.role !== 'user') return
+  const history = s.messages.slice(0, at)
+  const edited: Message = { role: 'user', content: text, ts: Date.now() }
+  messageKeys.set(edited, messageIdentity(original))
+  await runAsk(s, text, [...history, edited], {
+    history, replacement: true, onAccepted: onCommitted,
+    canStart: () => ownsTarget(s, at, original) && canStart?.() !== false,
+  })
 }
 
 /**
@@ -428,13 +622,20 @@ export async function editAndResend(idx: number, text: string): Promise<void> {
  * 允许空名回退而不是拒绝：用户把名字删光，意思就是"别给我自定义名了"，
  * 强行拒绝反而要他去猜怎么取消。
  */
-export function renameSession(id: string, title: string): void {
+export async function renameSession(id: string, title: string): Promise<void> {
+  if (state.storageStatus !== 'ready') return
   const s = state.sessions.find(x => x.id === id)
   if (!s) return
   const t = title.trim()
   if (t) s.title = t
   else delete s.title
-  persist()
+  await persist(s)
+}
+
+export async function retrySessionSave(id: string): Promise<void> {
+  if (!state.unsaved[id] || state.storageStatus !== 'ready' || state.streamingThreadId === id) return
+  const s = state.sessions.find(x => x.id === id)
+  if (s) await persist(s)
 }
 
 /**
@@ -471,7 +672,7 @@ export function isExpired(s: Session): boolean {
 /**
  * 向后端问一遍"哪些会话的上下文已经没了"，标出来给用户看。
  *
- * **为什么需要**：会话**列表**存在浏览器 localStorage、会话**上下文**存在后端检查点。
+ * **为什么需要**：会话**列表**存在浏览器本地存储、会话**上下文**存在后端检查点。
  * 检查点超过 30 天没用过会被 TTL 清掉，而列表里那条记录还在 —— 这时界面上历史
  * 看着都在、agent 却完全不记得。不提示的话，用户要白问一句才发现。
  *
@@ -479,6 +680,7 @@ export function isExpired(s: Session): boolean {
  * 也不要误报"已过期"。
  */
 export async function refreshExpiry(): Promise<void> {
+  if (state.storageStatus !== 'ready') return
   const ids = state.sessions.map(s => s.id)
   if (!ids.length) return
   let exists: Record<string, boolean>

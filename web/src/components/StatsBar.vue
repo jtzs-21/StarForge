@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { curSession } from '../store'
+import { displayedStats } from '../store'
 
 /**
  * 底部状态条：本次会话**真实花掉**的账，随对话实时累加。
@@ -11,7 +11,7 @@ import { curSession } from '../store'
  * 合成一个"总耗时"会很好看，但真出问题时定位不到是哪一段慢。
  */
 
-const stats = computed(() => curSession().stats)
+const stats = computed(displayedStats)
 
 /** 一万人眼里的 "1m40s" 比 "100.4s" 好读，但一秒以内还是小数秒更准。 */
 function fmtMs(ms: number): string {

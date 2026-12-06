@@ -2,17 +2,19 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import ts from 'typescript'
+import { computed, reactive, toRaw, watch } from 'vue'
+import { IDBFactory, IDBObjectStore } from 'fake-indexeddb'
 
-function load(path, imports = {}) {
+function load(path, imports = {}, bindings = {}) {
   const source = fs.readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
   const code = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   }).outputText
   const module = { exports: {} }
-  new Function('require', 'exports', 'module', code)(name => {
+  new Function('require', 'exports', 'module', ...Object.keys(bindings), code)(name => {
     if (!(name in imports)) throw new Error('Unexpected import: ' + name)
     return imports[name]
-  }, module.exports, module)
+  }, module.exports, module, ...Object.values(bindings))
   return module.exports
 }
 
@@ -38,8 +40,28 @@ test('fence closure must match delimiter and length', () => {
 
 function storage() {
   const values = new Map()
-  return { getItem: k => values.get(k) ?? null, setItem: (k, v) => values.set(k, String(v)),
-    removeItem: k => values.delete(k) }
+  return {
+    get length() { return values.size },
+    key: i => [...values.keys()][i] ?? null,
+    getItem: k => values.get(k) ?? null,
+    setItem: (k, v) => values.set(k, String(v)),
+    removeItem: k => values.delete(k),
+  }
+}
+
+function storageWithQuota(limit) {
+  const local = storage()
+  const setItem = local.setItem
+  local.setItem = (key, value) => {
+    let bytes = Buffer.byteLength(key + value)
+    for (let i = 0; i < local.length; i++) {
+      const existing = local.key(i)
+      if (existing !== key) bytes += Buffer.byteLength(existing + local.getItem(existing))
+    }
+    if (bytes > limit) throw new DOMException('quota exceeded', 'QuotaExceededError')
+    setItem(key, value)
+  }
+  return local
 }
 globalThis.sessionStorage = storage()
 globalThis.localStorage = storage()
@@ -77,13 +99,12 @@ test('EOF without explicit completion is an interrupted answer', async () => {
 })
 
 test('history budget rejection reaches the Web caller as a budget error', async () => {
-  const original = globalThis.fetch
-  globalThis.fetch = async () => Response.json({ detail: [
-    { loc: ['body', 'history'], type: 'history_too_long', msg: '历史消息总长度不能超过 128000 字符' },
-  ] }, { status: 422 })
-  try {
-    await assert.rejects(api.askStream('q', 't', new AbortController().signal, []).next(), /128000/)
-  } finally { globalThis.fetch = original }
+  const checked = load('api.ts', {}, { fetch: async () => Response.json({ detail: [
+    { loc: ['body', 'history'], type: 'history_too_long', msg: '历史消息总长度超限' },
+  ] }, { status: 422 }) })
+  await assert.rejects(async () => {
+    for await (const _ of checked.askStream('q', 't', new AbortController().signal, [])) { /* consume */ }
+  }, error => error instanceof checked.AskRejected && error.message === '历史消息总长度超限')
 })
 
 test('delete failures and access token are checked explicitly', async () => {
@@ -111,42 +132,281 @@ test('memory service errors are not displayed as an empty library', async () => 
   finally { globalThis.fetch = original }
 })
 
-function makeStore(overrides = {}) {
-  globalThis.localStorage = storage()
-  globalThis.sessionStorage = storage()
-  return loadStore(overrides)
+const databases = new WeakMap()
+function databaseFor(local) {
+  if (!databases.has(local)) databases.set(local, new IDBFactory())
+  return databases.get(local)
 }
 
-function loadStore(overrides = {}) {
+function createStore(overrides = {}, {
+  local = storage(), tab = storage(), indexedDB = databaseFor(local), storageBindings = {}, ...bindings
+} = {}) {
+  const types = load('types.ts')
   return load('store.ts', {
-    vue: { reactive: x => x, computed: fn => ({ get value() { return fn() } }) },
-    './types': load('types.ts'),
+    vue: { reactive, computed, toRaw },
+    './types': types,
     './utils/progress': load('utils/progress.ts'),
+    './utils/session-storage': load('utils/session-storage.ts', { '../types': types }, {
+      localStorage: local, indexedDB, ...storageBindings,
+    }),
     './api': { AskRejected: api.AskRejected, deleteThread: async () => {}, threadsExist: async () => ({}), ...overrides },
+  }, { sessionStorage: tab, ...bindings })
+}
+
+async function makeStore(overrides, options) {
+  const store = createStore(overrides, options)
+  await store.sessionsReady
+  return store
+}
+
+function sse(...frames) {
+  return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(''))
+}
+
+const done = answer => sse({ done: true, answer })
+const rejected = () => sse({ delta: '部分回答' }, { error: '明确拒绝', outcome: 'uncommitted' })
+const legacyPair = [
+  { role: 'user', content: '旧提问' }, { role: 'assistant', content: '原始长回答'.repeat(7000) },
+]
+
+function recoveryStore(responses, messages = legacyPair) {
+  const local = storage()
+  const tab = storage()
+  const id = 'recovery'
+  const marker = `starforge_pending_history:${id}`
+  const requests = []
+  tab.setItem('starforge_thread', id)
+  local.setItem('starforge_sessions', JSON.stringify([{ id, messages }]))
+  const parser = load('api.ts', {}, { fetch: async (_url, init) => {
+    requests.push(JSON.parse(init.body))
+    return (responses.shift() ?? (() => done('继续答复')))()
+  } })
+  return { open: () => makeStore(parser, { local, tab }), requests, local, tab, marker, id }
+}
+
+for (const response of [rejected, () => Response.json({ message: '明确拒绝' }, { status: 422 })]) {
+  for (const edit of [false, true]) {
+    const label = response === rejected ? 'SSE' : 'HTTP 422'
+    test(`combined ${edit ? 'edit' : 'ordinary'} ${label} rejection preserves history without replay`, async () => {
+      const { open, requests, tab, marker } = recoveryStore([response])
+      const store = await open()
+      if (edit) {
+        await store.editAndResend(0, '改写')
+        assert.match(store.state.askError, /明确拒绝/)
+        assert.equal(store.state.askPartial, response === rejected ? '部分回答' : '')
+      } else await store.ask('问答')
+      assert.equal(tab.getItem(marker), null)
+      const reloaded = await open()
+      if (edit) {
+        assert.deepEqual(reloaded.curSession().messages, legacyPair)
+        assert.deepEqual(requests[0].history, [])
+      } else {
+        const failure = reloaded.curSession().messages.at(-1)
+        assert.equal(failure.disposition, 'uncommitted')
+        assert.equal(failure.content, response === rejected ? '部分回答' : '')
+        assert.equal(failure.error, '明确拒绝')
+      }
+      await reloaded.ask('第一次追问')
+      await (await open()).ask('第二次追问')
+      assert.deepEqual(requests.map(req => 'history' in req), [edit, false, false])
+      assert.equal((await open()).curSession().messages[1].content, legacyPair[1].content)
+    })
+  }
+}
+
+for (const outcome of ['unknown', 'committed', 'disconnect']) {
+  test(`combined ${outcome} reconciles a bounded prefix after reload; a rejected follow-up retains recovery`, async () => {
+    const interruption = () => outcome === 'disconnect' ? sse({ delta: '断线前正文' })
+      : sse({ delta: '断线前正文' }, { error: '没有最终回答', outcome })
+    const { open, requests, tab, marker } = recoveryStore([interruption, rejected])
+    await (await open()).ask('未确认')
+    const reloaded = await open()
+    const failure = reloaded.curSession().messages.at(-1)
+    assert.equal(failure.disposition, 'unresolved')
+    assert.equal(failure.content, '断线前正文')
+    assert.ok(failure.error)
+    await reloaded.ask('已拒绝的追问')
+    assert.equal(tab.getItem(marker), '1')
+    await (await open()).ask('恢复成功')
+    assert.equal(tab.getItem(marker), null)
+    await (await open()).ask('恢复后追问')
+    assert.deepEqual(requests.map(req => 'history' in req), [false, true, true, false])
+    assert.deepEqual(requests[1].history, requests[2].history)
+    assert.equal(requests[2].history.length, 2)
+    assert.equal([...requests[2].history[1].content].length, 32000)
+    assert.match(requests[2].history[1].content, /省略/)
+    assert.equal((await open()).curSession().messages[1].content, legacyPair[1].content)
   })
+}
+
+test('combined legacy stop is replayed once across reload while the old partial answer stays visible', async () => {
+  const prefix = [{ role: 'user', content: '原问题' }, { role: 'assistant', content: '原回答' }]
+  const { open, requests } = recoveryStore([], [...prefix,
+    { role: 'user', content: '停止的问题' }, { role: 'assistant', content: '部分正文', stopped: true },
+  ])
+  await (await open()).ask('恢复旧会话')
+  const reloaded = await open()
+  assert.equal(reloaded.curSession().messages[3].stopped, true)
+  assert.equal(reloaded.curSession().messages[3].content, '部分正文')
+  await reloaded.ask('普通追问')
+  assert.deepEqual(requests[0].history, prefix)
+  assert.equal('history' in requests[1], false)
+})
+
+test('combined edited preview retains the earlier unknown outcome through definite rejection', async () => {
+  const { open, requests, tab, marker } = recoveryStore([
+    () => sse({ delta: '编辑部分正文' }, { error: '未知', outcome: 'unknown' }), rejected,
+  ])
+  const store = await open()
+  await store.editAndResend(0, '未知编辑')
+  assert.equal(store.state.askPartial, '编辑部分正文')
+  const reloaded = await open()
+  assert.deepEqual(reloaded.curSession().messages, legacyPair)
+  await reloaded.editAndResend(0, '明确未提交的编辑')
+  assert.equal(tab.getItem(marker), '1')
+  await (await open()).ask('从旧时间线恢复')
+  assert.deepEqual(requests.slice(0, 2).map(request => request.history), [[], []])
+  assert.match(requests[2].history[1].content, /省略/)
+  assert.equal(tab.getItem(marker), null)
+})
+
+for (const action of ['edit', 'regenerate']) {
+  test(`combined confirmed ${action} ends replay while retaining earlier visible stopped turns`, async () => {
+    const oldStop = { role: 'assistant', content: '以前已流出的正文', stopped: true }
+    const { open, requests, tab, marker } = recoveryStore([], [
+      { role: 'user', content: '以前的问题' }, oldStop,
+      { role: 'user', content: '最后的问题' }, { role: 'assistant', content: '最后的回答' },
+    ])
+    const store = await open()
+    if (action === 'edit') await store.editAndResend(2, '编辑后的问题')
+    else await store.regenerate(3)
+    const reloaded = await open()
+    assert.deepEqual(reloaded.curSession().messages[1], oldStop)
+    assert.equal(reloaded.curSession().messages.at(-1).disposition, 'confirmed')
+    await reloaded.ask('普通追问')
+    assert.deepEqual(requests[0].history, [])
+    assert.equal('history' in requests[1], false)
+    assert.equal(tab.getItem(marker), null)
+  })
+}
+
+test('combined bounded replay stops at the newest complete pairs without shortening durable history', async () => {
+  const pairs = Array.from({ length: 5 }, (_, i) => [
+    { role: 'user', content: `问题 ${i}` }, { role: 'assistant', content: '🌙'.repeat(40000) },
+  ]).flat()
+  const { open, requests } = recoveryStore([], pairs)
+  const store = await open()
+  await store.regenerate(9)
+  const history = requests[0].history
+  assert.equal(history.length, 6)
+  assert.equal(history[0].content, '问题 1')
+  for (const reply of history.filter(message => message.role === 'assistant')) {
+    assert.ok([...reply.content].length <= 32000)
+    assert.match(reply.content, /省略/)
+  }
+  const reloaded = await open()
+  assert.equal(reloaded.curSession().messages[1].content, pairs[1].content)
+})
+
+test('combined preflight preserves the timeline and draft without marking a request', async () => {
+  const { open, requests, tab, marker } = recoveryStore([])
+  const store = await open()
+  store.state.draft = '🌙'.repeat(32001)
+  await store.ask(store.state.draft, true, undefined, () => { store.state.draft = '' })
+  assert.match(store.state.askError, /32000/)
+  assert.equal(store.state.draft.length, 64002)
+  assert.deepEqual(requests, [])
+  assert.equal(tab.getItem(marker), null)
+  assert.deepEqual((await open()).curSession().messages, legacyPair)
+})
+
+test('combined confirmed reply clears its marker only after IndexedDB save or retry, never by sending again', async () => {
+  let tab, marker
+  const setup = recoveryStore([() => {
+    assert.equal(tab.getItem(marker), '1')
+    return done('成功正文')
+  }])
+  ;({ tab, marker } = setup)
+  const store = await setup.open()
+  const restore = abortWritesMatching(record => record.data?.includes('成功正文'))
+  try { await store.ask('保存失败') } finally { restore() }
+  assert.equal(tab.getItem(marker), '1')
+  assert.equal(store.state.unsaved[setup.id], true)
+  assert.equal(store.curSession().messages.at(-1).disposition, 'confirmed')
+  assert.deepEqual((await setup.open()).curSession().messages, legacyPair)
+  await store.retrySessionSave(setup.id)
+  assert.equal(tab.getItem(marker), null)
+  assert.equal(setup.requests.length, 1)
+  const saved = (await setup.open()).curSession().messages.at(-1)
+  assert.equal(saved.disposition, 'confirmed')
+  assert.equal(saved.content, '成功正文')
+  assert.equal(saved.progress, undefined)
+})
+
+test('combined delayed confirmation needs no replay in the live page and cannot clear a newer uncertain request', async () => {
+  let nextStarted, releaseNext
+  const next = new Promise(resolve => { releaseNext = resolve })
+  const started = new Promise(resolve => { nextStarted = resolve })
+  const { open, requests, tab, marker } = recoveryStore([() => done('旧正文'), () => {
+    nextStarted()
+    return next.then(() => sse({ error: '未知', outcome: 'unknown' }))
+  }])
+  const store = await open()
+  const held = holdWriteAcknowledgement(record => record.data?.includes('旧正文'))
+  const first = store.ask('旧请求')
+  let newer
+  try {
+    await held.nativeCommit
+    while (store.state.streaming) await new Promise(resolve => setTimeout(resolve, 5))
+    newer = store.ask('更晚的请求')
+    await started
+    assert.equal('history' in requests[1], false)
+    held.release()
+    await first
+    assert.equal(tab.getItem(marker), '1')
+  } finally {
+    held.restore()
+    held.release()
+    releaseNext()
+    await Promise.all([first, newer])
+  }
+  assert.equal(tab.getItem(marker), '1')
+  assert.equal((await open()).curSession().messages.at(-1).disposition, 'unresolved')
+})
+
+function abortWritesMatching(matches) {
+  const put = IDBObjectStore.prototype.put
+  IDBObjectStore.prototype.put = function (record, ...args) {
+    const request = put.call(this, record, ...args)
+    if (matches(record)) request.addEventListener('success', () => this.transaction.abort(), { once: true })
+    return request
+  }
+  return () => { IDBObjectStore.prototype.put = put }
 }
 
 test('automatic title persists, respects manual names and becomes stale after editing the question', async () => {
   const question = '我最近开始对天文感兴趣，请介绍木星的卫星'
-  const store = makeStore({ async *askStream() {
+  const local = storage()
+  const tab = storage()
+  const store = await makeStore({ async *askStream() {
     yield { done: true, answer: '回答', title: '木星的卫星', title_source: question }
-  } })
+  } }, { local, tab })
   await store.ask(question)
   const session = store.curSession()
   assert.equal(store.sessionTitle(session), '木星的卫星')
-  const saved = JSON.parse(localStorage.getItem('starforge_sessions'))[0]
+  const saved = (await makeStore({}, { local, tab })).curSession()
   assert.equal(saved.autoTitle, '木星的卫星')
   assert.equal(saved.autoTitleSource, question)
-  store.renameSession(session.id, '我的观星笔记')
+  await store.renameSession(session.id, '我的观星笔记')
   assert.equal(store.sessionTitle(session), '我的观星笔记')
-  store.renameSession(session.id, '')
+  await store.renameSession(session.id, '')
   assert.equal(store.sessionTitle(session), '木星的卫星')
   session.messages[0].content = '改成询问火星'
   assert.equal(store.sessionTitle(session), '改成询问火星')
 })
 
 test('stale automatic titles and malformed title frames are ignored or rejected', async () => {
-  const store = makeStore({ async *askStream() {
+  const store = await makeStore({ async *askStream() {
     yield { done: true, answer: '回答', title: '旧问题标题', title_source: '旧问题' }
   } })
   await store.ask('新的问题')
@@ -157,7 +417,7 @@ test('stale automatic titles and malformed title frames are ignored or rejected'
 
 test('new question after failure sends only successful history pairs', async () => {
   const calls = []
-  const store = makeStore({ async *askStream(text, id, signal, history) {
+  const store = await makeStore({ async *askStream(text, id, signal, history) {
     calls.push(history)
     yield { done: true, answer: '完成' }
   } })
@@ -175,7 +435,7 @@ test('active session cannot be deleted before stopping generation', async () => 
   let resume
   const blocked = new Promise(resolve => { resume = resolve })
   let deletes = 0
-  const store = makeStore({
+  const store = await makeStore({
     deleteThread: async () => { deletes++ },
     async *askStream() {
       yield { delta: '正在回答' }
@@ -197,9 +457,10 @@ test('regeneration sends the history prefix and uses canonical done text', async
   const calls = []
   const types = load('types.ts')
   const store = load('store.ts', {
-    vue: { reactive: x => x, computed: fn => ({ get value() { return fn() } }) },
+    vue: { reactive, computed, toRaw },
     './types': types,
     './utils/progress': load('utils/progress.ts'),
+    './utils/session-storage': load('utils/session-storage.ts', { '../types': types }, { indexedDB: new IDBFactory() }),
     './api': {
       async *askStream(text, id, signal, history) {
         calls.push({ text, id, history })
@@ -209,6 +470,7 @@ test('regeneration sends the history prefix and uses canonical done text', async
       deleteThread: async () => {}, threadsExist: async () => ({}),
     },
   })
+  await store.sessionsReady
   const session = store.curSession()
   session.messages = [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧答案' },
     { role: 'user', content: '新问题' }, { role: 'assistant', content: '被替换' }]
@@ -218,266 +480,6 @@ test('regeneration sends the history prefix and uses canonical done text', async
   await store.editAndResend(0, '改写问题')
   assert.deepEqual(calls[1].history, [])
   assert.equal(store.state.streaming, false)
-})
-
-test('an oversized earlier answer is shortened in replay and stays intact locally', async () => {
-  const answer = '🌙'.repeat(40000)
-  let history
-  const store = makeStore({ async *askStream(_text, _id, _signal, prefix) {
-    history = prefix
-    yield { done: true, answer: '新版' }
-  } })
-  const session = store.curSession()
-  session.messages = [
-    { role: 'user', content: '较早问题' }, { role: 'assistant', content: answer },
-    { role: 'user', content: '当前问题' }, { role: 'assistant', content: '原回答' },
-  ]
-  await store.regenerate(3)
-  assert.equal(history[0].content, '较早问题')
-  assert.ok([...history[1].content].length <= 32000)
-  assert.match(history[1].content, /省略/)
-  assert.equal(session.messages[1].content, answer)
-})
-
-test('editing rejected by the server preserves the existing and persisted timeline', async () => {
-  const store = makeStore({ async *askStream() {
-    throw new Error('历史消息总长度超限')
-  } })
-  const session = store.curSession()
-  const original = [
-    { role: 'user', content: '原问题' }, { role: 'assistant', content: '原回答' },
-    { role: 'user', content: '后续问题' }, { role: 'assistant', content: '后续回答' },
-  ]
-  session.messages = original.slice()
-  localStorage.setItem('starforge_sessions', JSON.stringify([session]))
-  await store.editAndResend(0, '新问题')
-  assert.deepEqual(session.messages, original)
-  assert.deepEqual(JSON.parse(localStorage.getItem('starforge_sessions'))[0].messages, original)
-  assert.match(store.state.askError, /历史消息总长度超限/)
-})
-
-test('an incomplete edit replays the retained history on the next ordinary question', async () => {
-  const calls = []
-  const store = makeStore({ async *askStream(_text, _id, _signal, prefix) {
-    calls.push(prefix)
-    if (calls.length === 1) yield { error: '无法确认本轮是否已保存', outcome: 'unknown' }
-    else yield { done: true, answer: '新版' }
-  } })
-  const original = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: '旧回答' }]
-  store.curSession().messages = original.slice()
-  await store.editAndResend(0, '未确认的新问题')
-  await store.ask('继续')
-  assert.deepEqual(calls[1], original)
-})
-
-for (const status of [422, 409, 200]) {
-  test(`a definite rejection (${status}) keeps the old answer without forcing a history replay`, async () => {
-    const store = makeStore({ askStream: api.askStream })
-    const answer = '原始长回答'.repeat(7000)
-    const original = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: answer }]
-    store.curSession().messages = original.slice()
-    const fetch = globalThis.fetch
-    const requests = []
-    globalThis.fetch = async (_url, init) => {
-      requests.push(JSON.parse(init.body))
-      if (requests.length === 1) {
-        if (status === 200) return new Response('data: {"error":"明确拒绝","outcome":"uncommitted"}\n\n')
-        return Response.json({ message: '明确拒绝', detail: [
-          { loc: ['body', 'history'], type: 'history_too_long', msg: '明确拒绝历史' },
-        ] }, { status })
-      }
-      return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
-    }
-    try {
-      await store.editAndResend(0, '新提问')
-      assert.deepEqual(store.curSession().messages, original)
-      assert.match(store.state.askError, /明确拒绝/)
-      await store.ask('普通追问')
-      assert.equal('history' in requests[1], false)
-      assert.equal(store.curSession().messages[1].content, answer)
-    } finally { globalThis.fetch = fetch }
-  })
-}
-
-test('a typed uncommitted SSE preserves an earlier uncertain replay marker', async () => {
-  const store = makeStore({ askStream: api.askStream })
-  const answer = '原始长回答'.repeat(7000)
-  store.curSession().messages = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: answer }]
-  const fetch = globalThis.fetch
-  const requests = []
-  globalThis.fetch = async (_url, init) => {
-    requests.push(JSON.parse(init.body))
-    if (requests.length === 1) return new Response('data: {"error":"未知","outcome":"unknown"}\n\n')
-    if (requests.length === 2) return new Response('data: {"error":"未提交","outcome":"uncommitted"}\n\n')
-    return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
-  }
-  try {
-    await store.editAndResend(0, '未确认')
-    await store.editAndResend(0, '已拒绝')
-    await store.ask('普通追问')
-    assert.match(requests[2].history[1].content, /省略/)
-    assert.equal(store.curSession().messages[1].content, answer)
-  } finally { globalThis.fetch = fetch }
-})
-
-for (const rejection of ['uncommitted SSE', 'HTTP 422']) {
-  test(`ordinary ${rejection} keeps the old answer and omits history on every later follow-up`, async () => {
-    let store = makeStore({ askStream: api.askStream })
-    const longAnswer = '原始长回答'.repeat(7000)
-    store.curSession().messages = [
-      { role: 'user', content: '旧提问' }, { role: 'assistant', content: longAnswer },
-    ]
-    const fetch = globalThis.fetch
-    const requests = []
-    globalThis.fetch = async (_url, init) => {
-      requests.push(JSON.parse(init.body))
-      if (requests.length === 1) {
-        if (rejection === 'HTTP 422') return Response.json({ message: '明确拒绝' }, { status: 422 })
-        return new Response('data: {"delta":"部分正文"}\n\ndata: {"error":"明确拒绝","outcome":"uncommitted"}\n\n')
-      }
-      return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
-    }
-    try {
-      await store.ask('普通失败提问')
-      const failure = store.curSession().messages.at(-1)
-      assert.match(failure.error, /明确拒绝/)
-      if (rejection === 'uncommitted SSE') assert.equal(failure.content, '部分正文')
-      store = loadStore({ askStream: api.askStream })
-      await store.ask('第一次普通追问')
-      await store.ask('第二次普通追问')
-      assert.deepEqual(requests.map(req => 'history' in req), [false, false, false])
-      assert.equal(store.curSession().messages[1].content, longAnswer)
-      assert.match(store.curSession().messages[3].error, /明确拒绝/)
-    } finally { globalThis.fetch = fetch }
-  })
-}
-
-for (const interruption of ['unknown', 'disconnect']) {
-  test(`ordinary ${interruption} survives an uncommitted follow-up and clears on done across reload`, async () => {
-    let store = makeStore({ askStream: api.askStream })
-    const longAnswer = '原始长回答'.repeat(7000)
-    store.curSession().messages = [
-      { role: 'user', content: '旧提问' }, { role: 'assistant', content: longAnswer },
-    ]
-    const fetch = globalThis.fetch
-    const requests = []
-    globalThis.fetch = async (_url, init) => {
-      requests.push(JSON.parse(init.body))
-      if (requests.length === 1) {
-        return new Response(interruption === 'unknown'
-          ? 'data: {"error":"未知结果","outcome":"unknown"}\n\n'
-          : 'data: {"delta":"连接断开前的正文"}\n\n')
-      }
-      if (requests.length === 2) return new Response('data: {"error":"未提交","outcome":"uncommitted"}\n\n')
-      return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
-    }
-    try {
-      await store.ask('未确认的普通提问')
-      await store.ask('确定未提交的追问')
-      store = loadStore({ askStream: api.askStream })
-      await store.ask('恢复成功')
-      store = loadStore({ askStream: api.askStream })
-      await store.ask('恢复后追问')
-      assert.deepEqual(requests.map(req => 'history' in req), [false, true, true, false])
-      assert.deepEqual(requests[2].history, requests[1].history)
-      assert.match(requests[2].history[1].content, /省略/)
-      assert.equal(store.curSession().messages[1].content, longAnswer)
-      assert.ok(store.curSession().messages[3].error)
-      assert.equal(store.curSession().messages[5].error, '未提交')
-    } finally { globalThis.fetch = fetch }
-  })
-}
-
-test('a persisted legacy stopped turn is replayed once even though the stop bubble stays visible', async () => {
-  let store = makeStore({ askStream: api.askStream })
-  const old = store.curSession()
-  old.messages = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: '旧回答' },
-    { role: 'user', content: '中断提问' }, { role: 'assistant', content: '半份正文', stopped: true }]
-  localStorage.setItem('starforge_sessions', JSON.stringify([old]))
-  const fetch = globalThis.fetch
-  const requests = []
-  globalThis.fetch = async (_url, init) => {
-    requests.push(JSON.parse(init.body))
-    return new Response('data: {"done":true,"answer":"确认完成"}\n\n')
-  }
-  try {
-    store = loadStore({ askStream: api.askStream })
-    await store.ask('恢复旧会话')
-    store = loadStore({ askStream: api.askStream })
-    await store.ask('普通追问')
-    assert.deepEqual(requests[0].history, old.messages.slice(0, 2))
-    assert.equal('history' in requests[1], false)
-    assert.equal(store.curSession().messages[3].stopped, true)
-  } finally { globalThis.fetch = fetch }
-})
-
-test('an ordinary request marks its session before network dispatch for recovery during refresh', async () => {
-  const store = makeStore({ askStream: api.askStream })
-  const session = store.curSession()
-  session.messages = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: '旧回答' }]
-  const key = 'starforge_pending_history:' + session.id
-  const fetch = globalThis.fetch
-  let persisted
-  let markerAtDispatch
-  const requests = []
-  globalThis.fetch = async (_url, init) => {
-    requests.push(JSON.parse(init.body))
-    if (requests.length === 1) {
-      persisted = localStorage.getItem('starforge_sessions')
-      markerAtDispatch = sessionStorage.getItem(key)
-      return new Response('data: {"error":"已拒绝","outcome":"uncommitted"}\n\n')
-    }
-    return new Response('data: {"done":true,"answer":"确认完成"}\n\n')
-  }
-  try {
-    await store.ask('刷新时未确认的提问')
-    assert.equal(markerAtDispatch, '1')
-    assert.equal(sessionStorage.getItem(key), null)
-
-    // Reopen the snapshots the tab had before the rejection was received.
-    localStorage.setItem('starforge_sessions', persisted)
-    sessionStorage.setItem(key, markerAtDispatch)
-    const reloaded = loadStore({ askStream: api.askStream })
-    await reloaded.ask('刷新后的追问')
-    assert.deepEqual(requests[1].history, [
-      { role: 'user', content: '旧提问' }, { role: 'assistant', content: '旧回答' },
-    ])
-    assert.equal(sessionStorage.getItem(key), null)
-  } finally { globalThis.fetch = fetch }
-})
-
-for (const replacement of ['edit', 'regenerate']) {
-  test(`a confirmed ${replacement} clears recovery while earlier failed messages stay visible`, async () => {
-    const store = makeStore({ askStream: api.askStream })
-    store.curSession().messages = [
-      { role: 'user', content: '中断提问' }, { role: 'assistant', content: '半份正文', stopped: true },
-      { role: 'user', content: '最后提问' }, { role: 'assistant', content: '最后答复' },
-    ]
-    const fetch = globalThis.fetch
-    const requests = []
-    globalThis.fetch = async (_url, init) => {
-      requests.push(JSON.parse(init.body))
-      return new Response('data: {"done":true,"answer":"确认完成"}\n\n')
-    }
-    try {
-      if (replacement === 'edit') await store.editAndResend(2, '改写提问')
-      else await store.regenerate(3)
-      const reloaded = loadStore({ askStream: api.askStream })
-      await reloaded.ask('普通追问')
-      assert.deepEqual(requests[0].history, [])
-      assert.equal('history' in requests[1], false)
-      assert.equal(reloaded.curSession().messages[1].stopped, true)
-    } finally { globalThis.fetch = fetch }
-  })
-}
-
-test('preflight rejects an oversized legacy question without changing its timeline', async () => {
-  const store = makeStore({ async *askStream() { assert.fail('preflight made a request') } })
-  const original = [{ role: 'user', content: '🌙'.repeat(32001) }, { role: 'assistant', content: '旧回答' }]
-  store.curSession().messages = original.slice()
-  await store.regenerate(1)
-  assert.deepEqual(store.curSession().messages, original)
-  assert.match(store.state.askError, /32000/)
 })
 
 const progress = load('utils/progress.ts')
@@ -545,7 +547,9 @@ test('legacy result-only events work, reasoning is bounded, and interrupted call
 
 test('progress survives completion in its own message but never enters localStorage or API history', async () => {
   const histories = []
-  const store = makeStore({
+  const local = storage()
+  const tab = storage()
+  const store = await makeStore({
     async *askStream(_text, _id, _signal, history) {
       histories.push(history)
       yield startTool('a')
@@ -553,12 +557,12 @@ test('progress survives completion in its own message but never enters localStor
       yield { thinking: '本次思考' }
       yield { done: true, answer: '最终答案' }
     },
-  })
+  }, { local, tab })
   await store.ask('q')
   const message = store.curSession().messages.at(-1)
   assert.equal(message.progress.outcome, 'complete')
   assert.equal(message.progress.thinking, '本次思考')
-  const saved = localStorage.getItem('starforge_sessions')
+  const saved = JSON.stringify((await makeStore({}, { local, tab })).curSession())
   assert.equal(saved.includes('本次思考'), false)
   assert.equal(saved.includes('progress'), false)
   assert.equal(message.content, '最终答案')
@@ -576,7 +580,7 @@ test('tool start protocol validates IDs and required fields', () => {
 test('switching sessions during generation keeps progress attached to the original answer', async () => {
   let resume
   const blocked = new Promise(resolve => { resume = resolve })
-  const store = makeStore({
+  const store = await makeStore({
     async *askStream() {
       yield startTool('a')
       await blocked
@@ -594,4 +598,716 @@ test('switching sessions during generation keeps progress attached to the origin
   assert.equal(store.curSession().messages.length, 0)
   assert.equal(original.messages.at(-1).progress.outcome, 'complete')
   assert.equal(original.messages.at(-1).progress.tools.length, 1)
+})
+
+test('cross-tab distinct conversations survive concurrent saves and an edit', async () => {
+  const local = storage()
+  const firstTab = storage()
+  const secondTab = storage()
+  const stream = answer => ({ async *askStream() { yield { done: true, answer } } })
+  const first = await makeStore(stream('第一份回答'), { local, tab: firstTab })
+  const second = await makeStore(stream('第二份回答'), { local, tab: secondTab })
+  first.newSession()
+  second.newSession()
+  const firstId = first.state.curId
+  const secondId = second.state.curId
+  await Promise.all([first.ask('第一题'), second.ask('第二题')])
+  await first.renameSession(firstId, '独立会话')
+  await second.editAndResend(0, '改写第二题')
+
+  const reloadedFirst = await makeStore({}, { local, tab: firstTab })
+  const reloadedSecond = await makeStore({}, { local, tab: secondTab })
+  assert.equal(reloadedFirst.state.curId, firstId)
+  assert.equal(reloadedSecond.state.curId, secondId)
+  assert.equal(reloadedFirst.sessionTitle(reloadedFirst.curSession()), '独立会话')
+  assert.deepEqual(reloadedFirst.curSession().messages.map(m => m.content), ['第一题', '第一份回答'])
+  assert.deepEqual(reloadedSecond.curSession().messages.map(m => m.content), ['改写第二题', '第二份回答'])
+  assert.deepEqual(new Set(reloadedFirst.state.sessions.map(s => s.id)), new Set([firstId, secondId]))
+})
+
+test('cross-tab session IDs stay distinct without randomUUID on the same millisecond', async () => {
+  const local = storage()
+  const globals = { Date: { now: () => 1234 }, crypto: { getRandomValues: crypto.getRandomValues.bind(crypto) } }
+  const first = await makeStore({}, { local, ...globals })
+  const second = await makeStore({}, { local, ...globals })
+  assert.notEqual(first.state.curId, second.state.curId)
+})
+
+test('cross-tab legacy migration keeps existing titles, messages and usage across saves', async () => {
+  const local = storage()
+  const original = {
+    id: 'legacy', ts: 1234, title: '手动名', autoTitle: '自动名', autoTitleSource: '旧问题',
+    messages: [{ role: 'user', content: '旧问题', ts: 1234 }, {
+      role: 'assistant', content: '旧回答', notice: '旧说明', error: '旧错误', stopped: true,
+    }],
+    stats: { turns: 3 },
+  }
+  local.setItem('starforge_sessions', JSON.stringify([original]))
+  const firstTab = storage()
+  firstTab.setItem('starforge_thread', original.id)
+  const first = await makeStore({}, { local, tab: firstTab })
+  const second = await makeStore({}, { local })
+  assert.equal(first.sessionTitle(first.curSession()), '手动名')
+  await second.renameSession(second.state.curId, '另一会话')
+  await first.renameSession(original.id, '')
+
+  const reload = await makeStore({}, { local, tab: firstTab })
+  assert.equal(reload.state.curId, original.id)
+  assert.equal(reload.sessionTitle(reload.curSession()), '自动名')
+  assert.deepEqual(reload.curSession().messages, original.messages)
+  assert.equal(reload.curSession().ts, 1234)
+  assert.equal(reload.curSession().stats.turns, 3)
+  assert.equal(reload.curSession().stats.inTok, 0)
+  assert.equal(reload.state.sessions.find(s => s.id === second.state.curId)?.title, '另一会话')
+})
+
+test('cross-tab legacy snapshot updates only supersede unmodified records', async () => {
+  const local = storage()
+  const old = [
+    { id: 'legacy-a', title: '原名 A', messages: [] }, { id: 'legacy-b', title: '原名 B', messages: [] },
+  ]
+  local.setItem('starforge_sessions', JSON.stringify(old))
+  const updated = await makeStore({}, { local })
+  await updated.renameSession('legacy-a', '新版 A')
+  local.setItem('starforge_sessions', JSON.stringify(old.map(session => ({ ...session, title: '旧版修改' }))))
+
+  const reloaded = await makeStore({}, { local })
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-a')?.title, '新版 A')
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-b')?.title, '旧版修改')
+})
+
+test('cross-tab local deletion failure leaves the legacy record visible and can be retried', async () => {
+  const local = storage()
+  local.setItem('starforge_sessions', JSON.stringify([{ id: 'legacy-a', title: '旧名 A', messages: [] }]))
+  const first = await makeStore({}, { local })
+  const restore = abortWritesMatching(record => record.data === null)
+  try { await assert.rejects(first.removeSession('legacy-a'), /无法保存本地删除记录/) }
+  finally { restore() }
+  assert.equal(first.state.sessions.find(s => s.id === 'legacy-a')?.title, '旧名 A')
+  const beforeRetry = await makeStore({}, { local })
+  assert.equal(beforeRetry.state.sessions.some(s => s.id === 'legacy-a'), true)
+
+  await first.removeSession('legacy-a')
+  const reloaded = await makeStore({}, { local })
+  assert.equal(reloaded.state.sessions.some(s => s.id === 'legacy-a'), false)
+})
+
+test('cross-tab deletion survives a stale stream save and reload of its active tab', async () => {
+  const local = storage()
+  local.setItem('starforge_sessions', JSON.stringify([
+    { id: 'keep', messages: [{ role: 'user', content: '保留该会话' }] },
+    { id: 'deleted', messages: [{ role: 'user', content: '删除该会话' }] },
+  ]))
+  const tab = storage()
+  tab.setItem('starforge_thread', 'deleted')
+  let finish
+  const blocked = new Promise(resolve => { finish = resolve })
+  let started
+  const streaming = new Promise(resolve => { started = resolve })
+  const stale = await makeStore({ async *askStream() {
+    started()
+    await blocked
+    yield { done: true, answer: '延迟返回' }
+  } }, { local, tab })
+  const other = await makeStore({}, { local })
+  const running = stale.ask('追问旧会话')
+  await streaming
+  try {
+    await other.removeSession('deleted')
+  } finally {
+    finish()
+    await running
+  }
+
+  const reload = await makeStore({}, { local, tab })
+  assert.equal(reload.state.sessions.some(s => s.id === 'deleted'), false)
+  assert.equal(reload.state.curId, 'keep')
+  assert.equal(reload.curSession().messages[0].content, '保留该会话')
+})
+
+test('cross-tab stale actions cannot recreate a deleted conversation', async () => {
+  const local = storage()
+  const first = await makeStore({ async *askStream() { yield { done: true, answer: '' } } }, { local })
+  await first.ask('待删除')
+  const id = first.state.curId
+  const staleTab = storage()
+  staleTab.setItem('starforge_thread', id)
+  let requests = 0
+  const stale = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '' }
+  } }, { local, tab: staleTab })
+
+  await first.removeSession(id)
+  await stale.ask('不应发送')
+  await stale.renameSession(id, '不应恢复')
+
+  assert.equal(requests, 0)
+  assert.equal((await makeStore({}, { local, tab: staleTab })).state.sessions.some(s => s.id === id), false)
+})
+
+test('cross-tab modern records can be saved and deleted with no Web Storage space', async () => {
+  const local = storageWithQuota(0)
+  const stream = { async *askStream() { yield { done: true, answer: '' } } }
+  const first = await makeStore(stream, { local })
+  await first.ask('占用剩余配额的会话')
+  const id = first.state.curId
+  const stale = await makeStore({}, { local })
+  assert.equal(stale.state.sessions.some(s => s.id === id), true)
+
+  await first.removeSession(id)
+  await stale.renameSession(id, '不应恢复')
+
+  assert.equal((await makeStore({}, { local })).state.sessions.some(s => s.id === id), false)
+})
+
+test('cross-tab full legacy snapshot deletion survives old and new stale writes', async () => {
+  const limit = 5 * 1024 * 1024
+  const local = storageWithQuota(limit)
+  const key = 'starforge_sessions'
+  const initial = JSON.stringify([{ id: 'legacy-a', title: 'OLD', messages: [{ role: 'user', content: '待删除' }] }, {
+    id: 'legacy-b', messages: [{ role: 'user', content: '' }],
+  }])
+  const snapshot = initial.replace('"content":""',
+    '"content":"' + 'x'.repeat(limit - Buffer.byteLength(key + initial)) + '"')
+  local.setItem(key, snapshot)
+  const owner = await makeStore({}, { local })
+  const stale = await makeStore({}, { local })
+
+  await owner.removeSession('legacy-a')
+  assert.equal(owner.state.sessions.some(s => s.id === 'legacy-a'), false)
+  local.setItem(key, snapshot.replace('"OLD"', '"BAD"'))
+  await stale.renameSession('legacy-a', 'STALE')
+
+  const reload = await makeStore({}, { local })
+  assert.equal(reload.state.sessions.some(s => s.id === 'legacy-a'), false)
+  assert.equal(reload.state.sessions.some(s => s.id === 'legacy-b'), true)
+})
+
+test('cross-tab title update of a 3 MiB legacy conversation still fits after upgrade', async () => {
+  const local = storageWithQuota(5 * 1024 * 1024)
+  local.setItem('starforge_sessions', JSON.stringify([
+    { id: 'legacy-a', title: 'OLD', messages: [] }, {
+      id: 'legacy-b', title: 'KEEP', messages: [{ role: 'user', content: 'x'.repeat(3 * 1024 * 1024) }],
+    },
+  ]))
+  const first = await makeStore({}, { local })
+  await first.renameSession('legacy-b', 'SAME')
+
+  const reloaded = await makeStore({}, { local })
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-b')?.title, 'SAME')
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-b')?.messages[0].content.length, 3 * 1024 * 1024)
+})
+
+test('cross-tab upgrade retains a distinct ID saved by an already-open legacy page', async () => {
+  const local = storage()
+  const key = 'starforge_sessions'
+  const first = { id: 'legacy-a', messages: [] }
+  const distinct = { id: 'legacy-new', title: '旧页面所建', messages: [] }
+  local.setItem(key, JSON.stringify([first]))
+  const getItem = local.getItem
+  let interleave = true
+  local.getItem = requestedKey => {
+    const value = getItem(requestedKey)
+    if (requestedKey === key && interleave) {
+      interleave = false
+      local.setItem(key, JSON.stringify([first, distinct]))
+    }
+    return value
+  }
+  const upgraded = await makeStore({}, { local })
+  await upgraded.renameSession('legacy-a', '新版修改')
+
+  const reloaded = await makeStore({}, { local })
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-new')?.title, '旧页面所建')
+  assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-a')?.title, '新版修改')
+})
+
+test('IndexedDB read failure cannot revive a deleted legacy session or send its draft', async () => {
+  const local = storage()
+  const tab = storage()
+  local.setItem('starforge_sessions', JSON.stringify([{ id: 'deleted', title: '已删历史', messages: [] }]))
+  const owner = await makeStore({}, { local })
+  await owner.removeSession('deleted')
+  tab.setItem('starforge_thread', 'deleted')
+  let unreadable = true
+  const indexedDB = { open(...args) {
+    if (unreadable) throw new DOMException('newer database version', 'VersionError')
+    return databaseFor(local).open(...args)
+  } }
+  let requests = 0
+  const reloaded = await makeStore({
+    deleteThread: async () => { requests++ },
+    async *askStream() {
+      requests++
+      yield { done: true, answer: '不应发送' }
+    },
+  }, { local, tab, indexedDB })
+  reloaded.state.draft = '保留这条草稿'
+  await reloaded.ask(reloaded.state.draft)
+  await assert.rejects(reloaded.removeSession('deleted'), /无法读取会话存储/)
+
+  assert.equal(requests, 0)
+  assert.equal(reloaded.state.sessions.some(s => s.title === '已删历史'), false)
+  assert.equal(reloaded.state.storageStatus, 'unavailable')
+  assert.equal(reloaded.state.draft, '保留这条草稿')
+  unreadable = false
+  await reloaded.reloadSessions()
+  assert.equal(reloaded.state.storageStatus, 'ready')
+  assert.notEqual(reloaded.state.curId, 'deleted')
+})
+
+test('IndexedDB aborted send gate preserves the draft and existing timeline without sending', async () => {
+  const local = storage()
+  const tab = storage()
+  tab.setItem('starforge_thread', 'legacy')
+  local.setItem('starforge_sessions', JSON.stringify([{
+    id: 'legacy', messages: [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧答案' }],
+  }]))
+  let requests = 0
+  const store = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '不应发送' }
+  } }, { local, tab })
+  const get = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function (...args) {
+    const request = get.apply(this, args)
+    if (this.transaction.mode === 'readonly') this.transaction.abort()
+    return request
+  }
+  try {
+    store.state.draft = '新草稿'
+    await store.ask(store.state.draft)
+  } finally { IDBObjectStore.prototype.get = get }
+
+  assert.equal(requests, 0)
+  assert.equal(store.state.draft, '新草稿')
+  assert.match(store.state.storageNotice, /未发送/)
+  assert.deepEqual(store.curSession().messages.map(m => m.content), ['旧问题', '旧答案'])
+})
+
+test('IndexedDB aborted send-boundary read preserves a replacement draft without sending', async () => {
+  const local = storage()
+  let requests = 0
+  const store = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '不应发送' }
+  } }, { local })
+  const original = [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧答案' }]
+  store.curSession().messages = original.slice()
+  const get = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function (...args) {
+    const request = get.apply(this, args)
+    if (this.transaction.mode === 'readonly') this.transaction.abort()
+    return request
+  }
+  let accepted = false
+  try { await store.editAndResend(0, '改写稿', () => { accepted = true }) }
+  finally { IDBObjectStore.prototype.get = get }
+
+  assert.equal(requests, 0)
+  assert.equal(accepted, false)
+  assert.match(store.state.storageNotice, /未发送/)
+  assert.deepEqual(store.curSession().messages, original)
+})
+
+test('IndexedDB aborted rename and answer stay visible and can be saved without sending again', async () => {
+  const local = storage()
+  const tab = storage()
+  let requests = 0
+  const store = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '完整回答' }
+  } }, { local, tab })
+  await store.ask('第一题')
+  const id = store.state.curId
+  const restore = abortWritesMatching(record => JSON.parse(record.data).messages.at(-1)?.role === 'assistant')
+  try {
+    await store.renameSession(id, '待保存标题')
+    assert.equal(store.state.unsaved?.[id], true)
+    await store.ask('第二题')
+    assert.equal(store.state.unsaved[id], true)
+  } finally { restore() }
+
+  assert.equal(store.curSession().title, '待保存标题')
+  assert.equal(store.curSession().messages.at(-1).content, '完整回答')
+  assert.deepEqual((await makeStore({}, { local, tab })).curSession().messages.map(m => m.content),
+    ['第一题', '完整回答'])
+  await store.retrySessionSave(id)
+  assert.equal(store.state.unsaved[id], undefined)
+  assert.equal(requests, 2)
+  const reloaded = await makeStore({}, { local, tab })
+  assert.equal(reloaded.curSession().title, '待保存标题')
+  assert.deepEqual(reloaded.curSession().messages.slice(-2).map(m => m.content), ['第二题', '完整回答'])
+})
+
+test('IndexedDB delayed startup has a bounded wait and retry reuses the native open', async () => {
+  const local = storage()
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let opens = 0
+  const indexedDB = { open(...args) {
+    opens++
+    const native = databaseFor(local).open(...args)
+    const delayed = {}
+    native.onupgradeneeded = () => {
+      delayed.result = native.result
+      delayed.onupgradeneeded()
+    }
+    native.onsuccess = () => { void gate.then(() => delayed.onsuccess()) }
+    return delayed
+  } }
+  const store = createStore({}, {
+    local, indexedDB, storageBindings: { setTimeout: (callback, ms) => setTimeout(callback, Math.min(ms, 10)) },
+  })
+  try {
+    const outcome = await Promise.race([store.sessionsReady.then(() => 'finished'),
+      new Promise(resolve => setTimeout(() => resolve('still waiting'), 100))])
+    assert.equal(outcome, 'finished')
+    assert.equal(store.state.storageStatus, 'unavailable')
+    await store.reloadSessions()
+    assert.equal(opens, 1)
+  } finally { release(); await store.sessionsReady }
+  await store.reloadSessions()
+  assert.equal(store.state.storageStatus, 'ready')
+  assert.equal(opens, 1)
+})
+
+test('IndexedDB aborted read does not fall back to the legacy snapshot', async () => {
+  const local = storage()
+  local.setItem('starforge_sessions', JSON.stringify([{ id: 'deleted', messages: [] }]))
+  const owner = await makeStore({}, { local })
+  await owner.removeSession('deleted')
+  const getAll = IDBObjectStore.prototype.getAll
+  IDBObjectStore.prototype.getAll = function (...args) {
+    const request = getAll.apply(this, args)
+    request.addEventListener('success', () => this.transaction.abort(), { once: true })
+    return request
+  }
+  let observer
+  try { observer = await makeStore({}, { local }) }
+  finally { IDBObjectStore.prototype.getAll = getAll }
+
+  assert.deepEqual(observer.state.sessions, [])
+  assert.equal(observer.state.storageStatus, 'unavailable')
+  await observer.reloadSessions()
+  assert.equal(observer.state.storageStatus, 'ready')
+  assert.equal(observer.state.sessions.some(s => s.id === 'deleted'), false)
+})
+
+test('IndexedDB versionchange releases the old page and prevents its next ask', async () => {
+  const local = storage()
+  let requests = 0
+  const oldPage = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '不应发送' }
+  } }, { local })
+  const result = await new Promise((resolve, reject) => {
+    const upgrade = databaseFor(local).open('starforge_conversations', 2)
+    upgrade.onblocked = () => resolve('blocked')
+    upgrade.onerror = () => reject(upgrade.error)
+    upgrade.onsuccess = () => { upgrade.result.close(); resolve('committed') }
+  })
+  assert.equal(result, 'committed')
+  await oldPage.ask('版本升级后的草稿')
+  assert.equal(requests, 0)
+  assert.match(oldPage.state.storageNotice, /刷新/)
+  assert.equal(oldPage.state.storageStatus, 'outdated')
+})
+
+function holdWriteAcknowledgement(matches) {
+  const put = IDBObjectStore.prototype.put
+  let committed
+  let release
+  const nativeCommit = new Promise(resolve => { committed = resolve })
+  const gate = new Promise(resolve => { release = resolve })
+  IDBObjectStore.prototype.put = function (record, ...args) {
+    const request = put.call(this, record, ...args)
+    if (matches(record)) {
+      const transaction = this.transaction
+      request.addEventListener('success', () => {
+        const complete = transaction.oncomplete
+        transaction.oncomplete = event => {
+          committed()
+          void gate.then(() => complete.call(transaction, event))
+        }
+      }, { once: true })
+    }
+    return request
+  }
+  return { nativeCommit, release, restore: () => { IDBObjectStore.prototype.put = put } }
+}
+
+test('IndexedDB cancelled replacement cannot prune the durable timeline on a late acknowledgement', async () => {
+  const local = storage()
+  const tab = storage()
+  const store = await makeStore({}, {
+    local, tab, storageBindings: { setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 45)) },
+  })
+  const id = store.state.curId
+  const history = [
+    { role: 'user', content: '原问题 A' }, { role: 'assistant', content: '原回答 A' },
+    { role: 'user', content: '原问题 B' }, { role: 'assistant', content: '原回答 B' },
+  ]
+  store.curSession().messages = history.slice()
+  await store.renameSession(id, '保留历史')
+  const held = holdWriteAcknowledgement(record => record.data?.includes('取消的编辑'))
+  try {
+    const edited = store.editAndResend(0, '取消的编辑')
+    store.stop()
+    await edited
+  } finally { held.release(); held.restore() }
+
+  const reloaded = await makeStore({}, { local, tab })
+  assert.deepEqual(reloaded.curSession().messages, history)
+})
+
+test('IndexedDB replacement keeps original timeline and usage until a successful final frame', async () => {
+  const local = storage()
+  const tab = storage()
+  let finish
+  let started
+  const streaming = new Promise(resolve => { started = resolve })
+  const gate = new Promise(resolve => { finish = resolve })
+  const store = await makeStore({ async *askStream() {
+    started()
+    await gate
+    throw new Error('替换请求被拒绝')
+  } }, { local, tab })
+  const history = [{ role: 'user', content: '原问题' }, { role: 'assistant', content: '原回答' }]
+  store.curSession().messages = history.slice()
+  await store.renameSession(store.state.curId, '保留历史')
+  const editing = store.editAndResend(0, '新问题')
+  await streaming
+  try {
+    assert.deepEqual(store.curSession().messages, history)
+    assert.deepEqual((await makeStore({}, { local, tab })).curSession().messages, history)
+    assert.equal(store.curSession().stats.turns, 0)
+  } finally { finish(); await editing }
+  assert.deepEqual(store.curSession().messages, history)
+  assert.match(store.state.askError, /替换请求被拒绝/)
+})
+
+test('IndexedDB older save confirmation cannot clear the latest failed rename', async () => {
+  const local = storage()
+  const tab = storage()
+  const store = await makeStore({}, { local, tab })
+  const id = store.state.curId
+  const held = holdWriteAcknowledgement(record => record.data?.includes('旧标题'))
+  const restoreAbortedWrites = abortWritesMatching(record => record.data?.includes('新标题'))
+  const first = store.renameSession(id, '旧标题')
+  try {
+    await held.nativeCommit
+    await store.renameSession(id, '新标题')
+    assert.equal(store.state.unsaved[id], true)
+  } finally {
+    held.release()
+    await first
+    restoreAbortedWrites()
+    held.restore()
+  }
+  assert.equal(store.state.unsaved[id], true)
+  await store.retrySessionSave(id)
+  assert.equal((await makeStore({}, { local, tab })).curSession().title, '新标题')
+})
+
+test('IndexedDB send gate observes deletion despite a delayed preceding write acknowledgement', async () => {
+  const local = storage()
+  const senderTab = storage()
+  let requests = 0
+  const sender = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '不应发出' }
+  } }, { local, tab: senderTab })
+  const id = sender.state.curId
+  const owner = await makeStore({}, { local })
+  sender.state.draft = '删除时仍待发送的草稿'
+  const held = holdWriteAcknowledgement(record => record.data?.includes('待确认的标题'))
+  const renaming = sender.renameSession(id, '待确认的标题')
+  try {
+    await held.nativeCommit
+    await owner.removeSession(id)
+    await sender.ask(sender.state.draft, true, undefined, () => { sender.state.draft = '' })
+  } finally {
+    held.release()
+    await renaming
+    held.restore()
+  }
+  assert.equal(requests, 0)
+  assert.equal(sender.state.draft, '删除时仍待发送的草稿')
+  assert.equal(sender.state.sessions.some(s => s.id === id), false)
+})
+
+test('IndexedDB verifies a timed-out save by its committed snapshot before clearing retry', async () => {
+  const local = storage()
+  const tab = storage()
+  const store = await makeStore({}, {
+    local, tab, storageBindings: { setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms, 60)) },
+  })
+  const id = store.state.curId
+  const held = holdWriteAcknowledgement(record => record.data?.includes('确认迟到的标题'))
+  try { await store.renameSession(id, '确认迟到的标题') }
+  finally { held.release(); held.restore() }
+
+  assert.equal(store.state.unsaved[id], undefined)
+  assert.equal((await makeStore({}, { local, tab })).curSession().title, '确认迟到的标题')
+})
+
+test('stopping type-out after a valid terminal frame preserves the confirmed edit and answer', async () => {
+  const local = storage()
+  const tab = storage()
+  const answer = '这段完整回答包含已经确认的内容。'.repeat(30)
+  const store = await makeStore({ async *askStream() {
+    yield { done: true, answer }
+  } }, { local, tab })
+  store.curSession().messages = [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧回答' }]
+  await store.renameSession(store.state.curId, '原会话')
+  let stoppedDuringPresentation = false
+  let publishedDuringPresentation
+  const unwatch = watch(() => store.displayedMessages().at(-1)?.content, content => {
+    if (!stoppedDuringPresentation && content && content !== answer && answer.startsWith(content)) {
+      stoppedDuringPresentation = true
+      publishedDuringPresentation = store.curSession().messages.at(-1)?.content
+      store.stop()
+    }
+  }, { flush: 'sync' })
+  const put = IDBObjectStore.prototype.put
+  let writes = 0
+  IDBObjectStore.prototype.put = function (...args) {
+    writes++
+    return put.apply(this, args)
+  }
+  try { await store.editAndResend(0, '已确认的新问题') }
+  finally {
+    unwatch()
+    IDBObjectStore.prototype.put = put
+  }
+
+  assert.equal(stoppedDuringPresentation, true)
+  assert.equal(publishedDuringPresentation, answer)
+  assert.equal(writes, 1)
+  assert.deepEqual(store.curSession().messages.map(m => m.content), ['已确认的新问题', answer])
+  assert.equal(store.curSession().messages.at(-1).progress.outcome, 'complete')
+  assert.equal(store.curSession().messages.at(-1).stopped, undefined)
+  const reloaded = await makeStore({}, { local, tab })
+  assert.deepEqual(reloaded.curSession().messages.map(m => m.content), ['已确认的新问题', answer])
+  assert.equal(reloaded.curSession().messages.at(-1).disposition, 'confirmed')
+  assert.equal(tab.getItem(`starforge_pending_history:${store.state.curId}`), null)
+})
+
+test('an edit intent follows its original message across reordering and cannot target another session', async () => {
+  const calls = []
+  const store = await makeStore({ async *askStream(text, id, _signal, history) {
+    calls.push({ text, id, history })
+    yield { done: true, answer: '修改后回答' }
+  } })
+  const first = store.curSession()
+  first.messages = [{ role: 'user', content: '会话 A 的目标' }, { role: 'assistant', content: 'A 的旧回答' }]
+  const target = { sessionId: first.id, message: first.messages[0] }
+  store.newSession()
+  const second = store.curSession()
+  second.messages = [{ role: 'user', content: '会话 B 的目标' }, { role: 'assistant', content: 'B 的旧回答' }]
+  await store.editAndResend(target, 'A 的修改')
+  assert.equal(calls.length, 0)
+  assert.equal(second.messages[0].content, '会话 B 的目标')
+
+  store.switchTo(first.id)
+  const pending = store.editAndResend(target, '离开 A 前待发送的修改')
+  store.switchTo(second.id)
+  await pending
+  assert.equal(calls.length, 0)
+
+  store.switchTo(first.id)
+  first.messages.unshift({ role: 'user', content: '前置问题' }, { role: 'assistant', content: '前置回答' })
+  await store.editAndResend(target, 'A 的修改')
+  assert.deepEqual(calls, [{
+    text: 'A 的修改', id: first.id, history: [
+      { role: 'user', content: '前置问题' }, { role: 'assistant', content: '前置回答' },
+    ],
+  }])
+  assert.deepEqual(first.messages.map(m => m.content), ['前置问题', '前置回答', 'A 的修改', '修改后回答'])
+})
+
+test('IndexedDB known no-send leaves all 50 stored messages and the composer draft intact', async () => {
+  const local = storage()
+  const tab = storage()
+  let requests = 0
+  const store = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '不应发送' }
+  } }, { local, tab })
+  const original = Array.from({ length: 25 }, (_, i) => [
+    { role: 'user', content: `原问题 ${i}` }, { role: 'assistant', content: `原回答 ${i}` },
+  ]).flat()
+  store.curSession().messages = original.slice()
+  await store.renameSession(store.state.curId, '满历史')
+  const get = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function (...args) {
+    const request = get.apply(this, args)
+    if (this.transaction.mode === 'readonly') this.transaction.abort()
+    return request
+  }
+  try {
+    store.state.draft = '未发送的草稿'
+    await store.ask(store.state.draft, true, undefined, () => { store.state.draft = '' })
+    const marker = `starforge_pending_history:${store.state.curId}`
+    assert.equal(tab.getItem(marker), null)
+    tab.setItem(marker, '1')
+    await store.ask(store.state.draft, true, undefined, () => { store.state.draft = '' })
+    assert.equal(tab.getItem(marker), '1')
+  } finally { IDBObjectStore.prototype.get = get }
+
+  assert.equal(requests, 0)
+  assert.equal(store.state.draft, '未发送的草稿')
+  assert.match(store.state.storageNotice, /未发送/)
+  assert.deepEqual(store.curSession().messages, original)
+  assert.deepEqual((await makeStore({}, { local, tab })).curSession().messages, original)
+})
+
+test('IndexedDB send gate never recreates a database removed after opening', async () => {
+  const local = storage()
+  let calls = 0
+  const store = await makeStore({ async *askStream() {
+    calls++
+    yield { done: true, answer: '不应发送' }
+  } }, { local })
+  const database = databaseFor(local)
+  await new Promise((resolve, reject) => {
+    const request = database.deleteDatabase('starforge_conversations')
+    request.onsuccess = resolve
+    request.onerror = () => reject(request.error)
+  })
+  store.state.draft = '存储已移除时保留的草稿'
+  await store.ask(store.state.draft, true, undefined, () => { store.state.draft = '' })
+
+  assert.equal(calls, 0)
+  assert.equal(store.state.draft, '存储已移除时保留的草稿')
+  assert.match(store.state.storageNotice, /未发送/)
+  assert.deepEqual(await database.databases(), [])
+})
+
+test('IndexedDB a delayed read callback cannot launch a request after its transaction finishes', async () => {
+  let calls = 0
+  const store = await makeStore({ async *askStream() {
+    calls++
+    yield { done: true, answer: '不应发送' }
+  } })
+  const get = IDBObjectStore.prototype.get
+  IDBObjectStore.prototype.get = function (...args) {
+    const request = get.apply(this, args)
+    if (this.transaction.mode === 'readonly') {
+      const tx = this.transaction
+      request.addEventListener('success', event => {
+        event.stopImmediatePropagation()
+        const complete = tx.oncomplete
+        tx.oncomplete = event => setTimeout(() => complete.call(tx, event), 40)
+        setTimeout(() => request.onsuccess.call(request, event), 15)
+      }, { once: true })
+    }
+    return request
+  }
+  try { await store.ask('读结果已过时的提问') }
+  finally { IDBObjectStore.prototype.get = get }
+  assert.equal(calls, 0)
+  assert.match(store.state.storageNotice, /未发送/)
 })

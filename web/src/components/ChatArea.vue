@@ -5,7 +5,7 @@ import MessageBubble from './MessageBubble.vue'
 import ResponseProgress from './ResponseProgress.vue'
 import { canAnimate } from '../shell'
 import {
-  curSession, editAndResend, questionFor, regenerate, sessionTitle, state,
+  curSession, displayedMessages, editAndResend, messageRowKey, questionFor, regenerate, sessionTitle, state,
 } from '../store'
 import { copyText } from '../utils/clipboard'
 import { buildReportMarkdown, downloadText, exportFilename, printAnswer } from '../utils/export'
@@ -15,13 +15,18 @@ const emit = defineEmits<{ (e: 'toggle-sidebar'): void }>()
 
 const scroller = ref<HTMLElement | null>(null)
 
-const messages = computed<Message[]>(() => state.replacement?.threadId === curSession().id
-  ? state.replacement.messages : curSession().messages)
+const messages = computed<Message[]>(displayedMessages)
 const streamingHere = computed(() => state.streaming && state.streamingThreadId === curSession().id)
 const shortId = computed(() => curSession().id.slice(0, 8))
 
-// 保留真实下标；进度与正文属于同一条助手消息。
-const rows = computed(() => messages.value.map((m, i) => ({ m, i })))
+// 编辑器跟随会话内的消息身份，下标只用于定位当前显示的正文。
+const rows = computed(() => {
+  const sessionId = curSession().id
+  return messages.value.map((m, i) => {
+    const target = { sessionId, message: m }
+    return { m, i, target, key: messageRowKey(target) }
+  })
+})
 
 const showWelcome = computed(() => messages.value.length === 0)
 
@@ -214,7 +219,7 @@ function fill(q: string): void {
       </div>
 
       <template v-else>
-        <template v-for="row in rows" :key="row.i">
+        <template v-for="row in rows" :key="row.key">
           <ResponseProgress
             v-if="row.m.role === 'assistant' && row.m.progress"
             :progress="row.m.progress"
@@ -223,6 +228,7 @@ function fill(q: string): void {
           <MessageBubble
             v-if="row.m.role === 'user' || row.m.content || row.m.notice || row.m.error || row.m.stopped"
             :message="row.m"
+            :target="row.target"
             :index="row.i"
             :print-target="state.printIdx === row.i"
             :streaming="streamingHere && row.m.role === 'assistant' && row.i === messages.length - 1"

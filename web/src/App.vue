@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import ChatArea from './components/ChatArea.vue'
 import ConversationList from './components/ConversationList.vue'
 import MemoryModal from './components/MemoryModal.vue'
 import MotionNotice from './components/MotionNotice.vue'
 import Starfield from './components/Starfield.vue'
 import { initMotion } from './motion'
-import { refreshExpiry } from './store'
+import { refreshExpiry, state } from './store'
 
 const showMemory = ref(false)
 const showAuth = ref(false)
@@ -29,7 +29,9 @@ initMotion()
 
 // 启动时问一次"哪些会话的后端上下文已经没了"（检查点被 TTL 清掉），列表里标出来。
 // **不 await**：这是锦上添花的提示，不该拖慢首帧；查不出来时 store 那边什么都不标。
-void refreshExpiry()
+watch(() => state.storageStatus, status => {
+  if (status === 'ready') void refreshExpiry()
+}, { immediate: true })
 </script>
 
 <template>

@@ -6,6 +6,7 @@
 
 - [上下文工程](context-engineering.md)说明历史压缩、预算、专家交接和观测事件。
 - [记忆系统](memory-system.md)说明知识、画像、主题来源与会话检查点。
+- [浏览器会话存储](browser-conversation-storage.md)说明保存恢复与旧版快照退役条件。
 - [Redis 缓存与恢复](changes/2026-11-10-Redis缓存与恢复改造.md)记录实例配置、兼容性、恢复和指标口径。
 - [原生评测指南](agent-eval-native.md)说明运行、评分、结果归档、重评和配对比较。
 - [评测集 v2](agent-eval-v2.md)记录 57 道题的来源与设计。

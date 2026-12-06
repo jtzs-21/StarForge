@@ -85,7 +85,7 @@ from starforge.core.textutil import harvest_sources
 from starforge.sources.memory import (
     load_profiles,
     memory_generation,
-    save_profile,
+    save_profiles,
     save_topic_sources,
     search_research,
     try_memory_generation,
@@ -157,7 +157,7 @@ def begin_turn_node(state: AgentState) -> dict:
     try:
         revision = memory_generation()
     except Exception:
-        logger.warning("知识版本不可用，本轮后台沉淀不做删除校验", exc_info=True)
+        logger.warning("知识版本不可用，本轮跳过后台沉淀", exc_info=True)
     return {
         "next": "",
         "answer": "",
@@ -600,10 +600,20 @@ async def _jev_probe(state: AgentState) -> dict:
         return {}
 
 
+async def _load_optional_memory(state: AgentState) -> dict:
+    try:
+        return await asyncio.to_thread(load_memory_node, state)
+    except Exception:
+        logger.warning("%s 记忆加载失败，本轮降级为无记忆",
+                       timing_prefix(*state_ids(state)), exc_info=True)
+        return {"memory_text": "", "old_memory": "", "old_topic": "",
+                "memory_hits": 0, "memory_high": False}
+
+
 async def safety_gate_node(state: AgentState) -> dict:
     """前置安全门 **+ 记忆加载 + JEV 分诊**（三路并行）：首字前的固定开销是三者的 max。"""
     t0 = time.monotonic()
-    mem_task = asyncio.ensure_future(asyncio.to_thread(load_memory_node, state))
+    mem_task = asyncio.ensure_future(_load_optional_memory(state))
     gate_task = asyncio.ensure_future(_gate_verdict(state))
     jev_task = asyncio.ensure_future(_jev_probe(state))
     try:
@@ -788,9 +798,9 @@ def memory_creator_node(state: AgentState) -> dict:
 
 
 def _write_generation_of(state: dict) -> int | None:
-    """本轮允许写入基于的删除版本；<0 或缺失 = 没拿到版本，不做校验。"""
+    """本轮允许写入基于的删除版本；缺失仅用于脚本直调，负数表示读取失败。"""
     revision = state.get("memory_revision")
-    return revision if isinstance(revision, int) and revision >= 0 else None
+    return revision if isinstance(revision, int) else None
 
 
 def _run_memory_agent(agent, instruction: str, topic: str, answer: str,
@@ -812,7 +822,7 @@ def _run_memory_agent(agent, instruction: str, topic: str, answer: str,
     sources = harvest_sources(answer)
     if sources:
         try:
-            save_topic_sources(topic, sources)
+            save_topic_sources(topic, sources, expected_generation=expected_generation)
         except Exception as exc:
             logger.warning("主题来源写入失败（记忆已存，仅来源缺失）: %s", exc)
 
@@ -910,9 +920,13 @@ def profile_updater_node(state: AgentState) -> dict:
     """用户画像（L3）：每轮末尾落库。"""
     if is_evaluating() or not _MEMORY_PERSIST:
         return {}
-    for p in state.profiles:
-        if isinstance(p, dict) and p.get("key") and p.get("value"):
-            save_profile(p["key"], p["value"], user_id=state.user_id)
+    fields = [(p["key"], p["value"]) for p in state.profiles
+              if isinstance(p, dict) and p.get("key") and p.get("value")]
+    try:
+        save_profiles(fields, user_id=state.user_id)
+    except Exception:
+        logger.warning("%s 用户画像写入失败（%d 个字段），保留本轮回答",
+                       timing_prefix(*state_ids(state)), len(fields), exc_info=True)
     return {}
 
 

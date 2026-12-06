@@ -86,13 +86,13 @@ def test_memory_save_reports_zero_without_raising(monkeypatch):
     assert "观星" in str(out), f"返回值不对: {out}"
 
 def test_profile_updater_skips_when_off(monkeypatch):
-    """关闭时 profile_updater_node 不写画像（save_profile 不被调用）。"""
+    """关闭时 profile_updater_node 不写画像。"""
     calls = {"n": 0}
 
-    def fake_save(key, value):
+    def fake_save(fields, user_id):
         calls["n"] += 1
 
-    monkeypatch.setattr(ma, "save_profile", fake_save)
+    monkeypatch.setattr(ma, "save_profiles", fake_save)
     ma._MEMORY_PERSIST = False
     try:
         ma.profile_updater_node({"profiles": [{"key": "家乡", "value": "武汉"}]})

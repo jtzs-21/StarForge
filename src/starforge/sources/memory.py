@@ -35,8 +35,7 @@ USER_ID = settings.user_id
 
 _mem: Memory | None = None
 _mem_lock = threading.Lock()
-# 写入与删除共用一把锁：两个后台记忆线程同时写同一主题时不会交错，
-# 删除也不会和写入并发（否则会出现"删到一半又写回来"）。
+# 进程内锁避免线程排队时争用 SQLite；跨进程由共享库的写事务串行化。
 _mutation_lock = threading.RLock()
 
 
@@ -181,13 +180,33 @@ def memory_cache_generation() -> int:
 
 def _advance_generation(scope: str | None = None) -> None:
     """在同一个事务里原子 +1，不做跨连接的先读后写。"""
-    conn = _get_profile_db()
+    with _memory_transaction() as conn:
+        _increment_generation(conn, scope or COLLECTION)
+
+
+def _increment_generation(conn: sqlite3.Connection, scope: str) -> None:
+    conn.execute("""INSERT INTO memory_revision (scope, version) VALUES (?, 1)
+                    ON CONFLICT(scope) DO UPDATE SET version = version + 1""", (scope,))
+
+
+def _recover_generation(scope: str) -> None:
+    """远端操作开始后本地事务失败，尽力持久推进版本，调用者仍收到原错误。"""
+    try:
+        _advance_generation(scope)
+    except Exception:
+        logger.exception("记忆版本补偿失败（作用域 %s），需要恢复 SQLite 后重试", scope)
+
+
+@contextmanager
+def _memory_transaction():
+    """预留共享 SQLite 的唯一写事务，覆盖版本检查、Milvus 操作及来源提交。"""
+    conn = sqlite3.connect(str(DB_PATH))
     try:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("""INSERT INTO memory_revision (scope, version) VALUES (?, 1)
-                            ON CONFLICT(scope) DO UPDATE SET version = version + 1""",
-                         (scope or COLLECTION,))
+            _revision_table(conn)
+            _topic_table(conn)
+            yield conn
     finally:
         conn.close()
 
@@ -208,11 +227,12 @@ def write_guard(generation: int | None):
         _write_generation.reset(token)
 
 
-def _stale(expected: int | None) -> bool:
+def _stale(conn: sqlite3.Connection, expected: int | None, scope: str) -> bool:
     """这次写入是否已经过期 —— 捕获版本之后主题被删过。"""
     if expected is None:
         return False
-    return expected != memory_generation()
+    row = conn.execute("SELECT version FROM memory_revision WHERE scope = ?", (scope,)).fetchone()
+    return expected != (int(row[0]) if row else 0)
 
 
 @traceable("memory.save", run_type="tool")
@@ -227,18 +247,47 @@ def save_research(topic: str, content: str | list[str], sources: list[str] | Non
     if expected_generation is None:
         expected_generation = _write_generation.get()
     with _mutation_lock:
-        if _stale(expected_generation):
-            logger.info("记忆沉淀放弃：主题已删除（捕获版本 %s，当前 %s，主题「%s」）",
-                        expected_generation, memory_generation(), topic)
-            return 0
-        written = _save_research(topic, content, sources, infer, user_id)
-        if written:
-            _advance_generation(COLLECTION + ":cache")
-        return written
+        failure = None
+        attempted = False
+        committed = False
+        try:
+            with _memory_transaction() as conn:
+                if _stale(conn, expected_generation, COLLECTION):
+                    logger.info("记忆沉淀放弃：删除版本已变化（主题「%s」）", topic)
+                    return 0
+                # 提前验证缓存版本可写。远端写入异常时保留推进，覆盖可能的部分写入。
+                conn.execute("SAVEPOINT cache_update")
+                _increment_generation(conn, COLLECTION + ":cache")
+                attempted = True
+                try:
+                    written = _save_research(topic, content, infer, user_id)
+                except Exception as exc:
+                    failure = exc
+                else:
+                    if not written:
+                        conn.execute("ROLLBACK TO cache_update")
+                    if sources:
+                        try:
+                            _merge_topic_sources(conn, topic, sources, COLLECTION)
+                        except Exception:
+                            logger.warning("主题来源写入失败（记忆已存，仅来源缺失）", exc_info=True)
+                conn.execute("RELEASE cache_update")
+            committed = True
+            if failure is not None:
+                raise failure
+            return written
+        except Exception:
+            if attempted and not committed:
+                _recover_generation(COLLECTION + ":cache")
+            logger.exception("记忆保存未完成（主题「%s」）", topic)
+            raise
+        finally:
+            if attempted:
+                invalidate_qa_for_topic(topic)
 
 
-def _save_research(topic: str, content: str | list[str], sources: list[str] | None = None,
-                   infer: bool = True, user_id: str = USER_ID) -> int:
+def _save_research(topic: str, content: str | list[str], infer: bool = True,
+                   user_id: str = USER_ID) -> int:
     """存研究结论（L2 场景块），返回实际写入条数。"""
     texts = content if isinstance(content, list) else split_text(content)
     mem = _get_memory()
@@ -289,13 +338,6 @@ def _save_research(topic: str, content: str | list[str], sources: list[str] | No
     except Exception as exc:
         logger.warning("记忆 flush 失败（数据已写入，不影响正确性）: %s", exc)
 
-    if sources:
-        try:
-            save_topic_sources(topic, sources)
-        except Exception as exc:
-            logger.warning("主题来源写入失败（记忆已存，仅来源缺失）: %s", exc)
-
-    invalidate_qa_for_topic(topic)
     return written
 
 
@@ -428,76 +470,141 @@ def _topic_filter(topic: str) -> str:
 def delete_research(topic: str) -> int:
     """删除指定主题的记忆与它的来源，返回删除条数。
 
-    顺序不能反：先删记忆、再推进版本、再删来源与缓存。
-    先删来源的话，Milvus 那步一旦失败就留下"有记忆、无来源"的主题。
+    先在事务内准备版本和来源删除，Milvus 确认后才提交 SQLite。
+    Milvus 失败时保留来源，但仍推进版本，因为远端可能部分成功。
     """
     with _mutation_lock:
-        client = store.get_client()
-        deleted = (store.delete_by_expr(client, COLLECTION, _topic_filter(topic))
-                   if client.has_collection(COLLECTION) else 0)
-        _advance_generation()
-        delete_topic_sources(topic)
-        invalidate_qa_for_topic(topic)
-        return deleted
+        attempted = False
+        failure = None
+        committed = False
+        try:
+            with _memory_transaction() as conn:
+                _increment_generation(conn, COLLECTION)
+                conn.execute("SAVEPOINT delete_sources")
+                conn.execute("DELETE FROM topic_sources WHERE scope = ? AND topic = ?",
+                             (COLLECTION, topic))
+                attempted = True
+                try:
+                    client = store.get_client()
+                    deleted = (store.delete_by_expr(client, COLLECTION, _topic_filter(topic))
+                               if client.has_collection(COLLECTION) else 0)
+                except Exception as exc:
+                    conn.execute("ROLLBACK TO delete_sources")
+                    failure = exc
+                conn.execute("RELEASE delete_sources")
+            committed = True
+            if failure is not None:
+                raise failure
+            return deleted
+        except Exception:
+            if attempted and not committed:
+                _recover_generation(COLLECTION)
+            logger.exception("记忆删除未完成（请重试，主题「%s」）", topic)
+            raise
+        finally:
+            if attempted:
+                invalidate_qa_for_topic(topic)
 
 
 
 def _get_profile_db() -> sqlite3.Connection:
     """获取画像库连接（user_profile 表）。"""
     conn = sqlite3.connect(str(DB_PATH))
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS user_profile (
-            user_id TEXT NOT NULL,
-            key TEXT NOT NULL,
-            value TEXT,
-            updated_at REAL,
-            PRIMARY KEY (user_id, key)
-        )
-    """)
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(user_profile)").fetchall()]
-    if "user_id" not in cols:
-        conn.execute("ALTER TABLE user_profile ADD COLUMN user_id TEXT DEFAULT 'starforge'")
-    _revision_table(conn)
-    return conn
+    try:
+        columns = conn.execute("PRAGMA table_info(user_profile)").fetchall()
+        if _profile_primary_key(columns) == ["user_id", "key"]:
+            return conn
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _profile_table(conn)
+            # 另一个进程可能已在等待写锁期间完成迁移。
+            columns = conn.execute("PRAGMA table_info(user_profile)").fetchall()
+            if _profile_primary_key(columns) != ["user_id", "key"]:
+                conn.execute("ALTER TABLE user_profile RENAME TO user_profile_legacy")
+                _profile_table(conn)
+                scope = ("COALESCE(user_id, 'starforge')" if any(r[1] == "user_id" for r in columns)
+                         else "'starforge'")
+                conn.execute(f"""INSERT INTO user_profile (user_id, key, value, updated_at)
+                                 SELECT {scope}, key, value, updated_at FROM user_profile_legacy""")
+                conn.execute("DROP TABLE user_profile_legacy")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _profile_primary_key(columns: list[tuple]) -> list[str]:
+    return [r[1] for r in sorted(columns, key=lambda r: r[5]) if r[5]]
+
+
+def _profile_table(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS user_profile (
+                        user_id TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        value TEXT,
+                        updated_at REAL,
+                        PRIMARY KEY (user_id, key))""")
 
 
 def save_profile(key: str, value: str, user_id: str = USER_ID) -> None:
     """存一条用户画像（如家乡/兴趣）。"""
+    save_profiles([(key, value)], user_id=user_id)
+
+
+def save_profiles(fields: list[tuple[str, str]], user_id: str = USER_ID) -> None:
+    """同一轮的画像字段在一个事务中提交。"""
+    if not fields:
+        return
     conn = _get_profile_db()
-    conn.execute(
-        "REPLACE INTO user_profile (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
-        (user_id, key, value, time.time()),
-    )
-    conn.commit()
-    conn.close()
+    try:
+        with conn:
+            updated_at = time.time()
+            conn.executemany(
+                "REPLACE INTO user_profile (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+                [(user_id, key, value, updated_at) for key, value in fields],
+            )
+    finally:
+        conn.close()
 
 
 def load_profiles(user_id: str = USER_ID) -> list[dict]:
     """返回全部用户画像，如 [{"key": "家乡", "value": "武汉"}, ...]。"""
     conn = _get_profile_db()
-    rows = conn.execute(
-        "SELECT key, value FROM user_profile WHERE user_id = ?", (user_id,)
-    ).fetchall()
-    conn.close()
+    try:
+        rows = conn.execute(
+            "SELECT key, value FROM user_profile WHERE user_id = ?", (user_id,)
+        ).fetchall()
+    finally:
+        conn.close()
     return [{"key": r[0], "value": r[1]} for r in rows]
 
 
 def delete_profile(key: str, user_id: str = USER_ID) -> int:
     """删掉一条用户画像，返回删除行数（0 = 这个 key 本来就不在）。"""
     conn = _get_profile_db()
-    cur = conn.execute(
-        "DELETE FROM user_profile WHERE user_id = ? AND key = ?", (user_id, key)
-    )
-    conn.commit()
-    n = cur.rowcount
-    conn.close()
-    return n
+    try:
+        with conn:
+            cur = conn.execute(
+                "DELETE FROM user_profile WHERE user_id = ? AND key = ?", (user_id, key)
+            )
+        return cur.rowcount
+    finally:
+        conn.close()
 
 
 
 def _get_topic_db() -> sqlite3.Connection:
     """主题来源表（与 user_profile 同库，避免再多一个 db 文件）。"""
     conn = sqlite3.connect(str(DB_PATH))
+    try:
+        _topic_table(conn)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _topic_table(conn: sqlite3.Connection) -> None:
     conn.execute("""
         CREATE TABLE IF NOT EXISTS topic_sources (
             scope      TEXT NOT NULL,
@@ -507,7 +614,6 @@ def _get_topic_db() -> sqlite3.Connection:
             PRIMARY KEY (scope, topic)
         )
     """)
-    return conn
 
 
 def save_topic_sources(topic: str, sources: list[str], scope: str | None = None,
@@ -521,27 +627,27 @@ def save_topic_sources(topic: str, sources: list[str], scope: str | None = None,
         return
     if expected_generation is None:
         expected_generation = _write_generation.get()
-    if _stale(expected_generation):
-        logger.info("主题来源放弃写入：主题已删除（主题「%s」）", topic)
-        return
-    conn = _get_topic_db()
+    scope = scope or COLLECTION
+    with _memory_transaction() as conn:
+        if _stale(conn, expected_generation, scope):
+            logger.info("主题来源放弃写入：删除版本已变化（主题「%s」）", topic)
+            return
+        _merge_topic_sources(conn, topic, sources, scope)
+
+
+def _merge_topic_sources(conn: sqlite3.Connection, topic: str, sources: list[str], scope: str) -> None:
+    row = conn.execute(
+        "SELECT sources FROM topic_sources WHERE scope = ? AND topic = ?",
+        (scope, topic)).fetchone()
     try:
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT sources FROM topic_sources WHERE scope = ? AND topic = ?",
-                (scope or COLLECTION, topic)).fetchone()
-            try:
-                old = json.loads(row[0]) if row else []
-            except (ValueError, TypeError):
-                old = []
-            combined = list(dict.fromkeys([*(old if isinstance(old, list) else []), *sources]))
-            conn.execute(
-                "REPLACE INTO topic_sources (scope, topic, sources, updated_at) VALUES (?, ?, ?, ?)",
-                (scope or COLLECTION, topic, json.dumps(combined, ensure_ascii=False), time.time()),
-            )
-    finally:
-        conn.close()
+        old = json.loads(row[0]) if row else []
+    except (ValueError, TypeError):
+        old = []
+    combined = list(dict.fromkeys([*(old if isinstance(old, list) else []), *sources]))
+    conn.execute(
+        "REPLACE INTO topic_sources (scope, topic, sources, updated_at) VALUES (?, ?, ?, ?)",
+        (scope, topic, json.dumps(combined, ensure_ascii=False), time.time()),
+    )
 
 
 def load_topic_sources(topic: str, scope: str | None = None) -> tuple[list[str], float]:

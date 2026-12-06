@@ -4,7 +4,13 @@ from datetime import datetime, timezone
 
 import pytest
 
+from starforge.core.cache import cache_set
+from starforge.sources import sky_online, sky_resolver
 from starforge.sources.astronomy import plan_observation
+from starforge.sources.sky_catalog import SkyCatalog
+from starforge.sources.sky_resolver import Target, UnknownTargetError
+from starforge.tools import observe_tools
+from starforge.tools.contract import is_failure
 
 _FIXED_NOW = datetime(2026, 2, 2, 12, 0, tzinfo=timezone.utc)
 
@@ -23,6 +29,72 @@ def frozen(monkeypatch):
     monkeypatch.setattr(A, "datetime", _FixedNow)
     monkeypatch.setattr(A, "_sun_times", lambda lat, lon, tz=None: (None, 0))
     return A
+
+
+def test_observe_tool_resolves_once_and_shares_plan_across_aliases(frozen, monkeypatch, redis_cache):
+    redis, _ = redis_cache
+    calls = []
+
+    def resolve_alias(name):
+        calls.append(name)
+        return Target("star", name, "Fixture Star", "Fixture Star", "", ra=81.3, dec=6.35)
+
+    monkeypatch.setattr(observe_tools, "resolve", resolve_alias)
+    monkeypatch.setattr(frozen, "resolve", resolve_alias)
+
+    out = observe_tools.observe_sky.invoke({"target": "fixture alias"})
+    assert "观测目标：Fixture Star" in out
+    assert calls == ["fixture alias"]
+    assert redis.set_calls == [("obs:Fixture Star:北京", 3600)]
+
+    assert observe_tools.observe_sky.invoke({"target": "another alias"}) == out
+    assert calls == ["fixture alias", "another alias"]
+    assert redis.set_calls == [("obs:Fixture Star:北京", 3600)]
+
+
+def test_observe_tool_retries_transient_lookup_on_next_invocation(frozen, monkeypatch, redis_cache, tmp_path):
+    redis, _ = redis_cache
+    (tmp_path / "stars.jsonl").touch()
+    (tmp_path / "dso.jsonl").touch()
+    (tmp_path / "solar.json").write_text('{"bodies": []}', encoding="utf-8")
+    catalog = SkyCatalog(tmp_path)
+    monkeypatch.setattr(sky_resolver, "get_catalog", lambda: catalog)
+    monkeypatch.setattr(sky_resolver, "_misses", {})
+    calls = []
+
+    def unavailable(name):
+        calls.append(name)
+        raise sky_online.LookupUnavailable("synthetic timeout")
+
+    monkeypatch.setattr(sky_online, "lookup", unavailable)
+    args = {"target": "Fixture Survey 123", "location": "北京"}
+    out = observe_tools.observe_sky.invoke(args)
+    assert is_failure(out) and "不认识「Fixture Survey 123」" in out
+    assert calls == ["Fixture Survey 123"]
+    assert not redis.set_calls
+
+    def recovered(name):
+        calls.append(name)
+        return {"canonical": "Fixture Recovered", "ra": 81.3, "dec": 6.35, "otype": "*"}
+
+    monkeypatch.setattr(sky_online, "lookup", recovered)
+    try:
+        out = observe_tools.observe_sky.invoke(args)
+        assert "观测目标：Fixture Recovered" in out
+        assert calls == ["Fixture Survey 123", "Fixture Survey 123"]
+        assert redis.set_calls[-1] == ("obs:Fixture Recovered:北京", 3600)
+    finally:
+        sky_resolver.resolve.cache_clear()
+
+
+def test_observe_tool_preserves_raw_query_cache_fallback(monkeypatch, redis_cache):
+    def unresolved(name):
+        raise UnknownTargetError(name)
+
+    monkeypatch.setattr(observe_tools, "resolve", unresolved)
+    cache_set("obs:fixture alias:北京", "cached observation", ttl=3600)
+
+    assert observe_tools.observe_sky.invoke({"target": "fixture alias"}) == "cached observation"
 
 
 def test_star_outside_old_hardcoded_list(frozen):

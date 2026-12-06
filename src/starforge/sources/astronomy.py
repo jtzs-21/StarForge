@@ -266,7 +266,13 @@ def _plan_smallbody(tgt: Target, location: str | tuple, hours_ahead: int) -> str
 
 def plan_observation(target: str, location: str | tuple = "北京", hours_ahead: int = 12) -> str:
     """生成观测计划：任意天体 + 任意地点（城市名/经纬度）。"""
-    tgt = resolve(target)
+    return plan_resolved_observation(resolve(target), location, hours_ahead, requested_name=target)
+
+
+def plan_resolved_observation(
+    tgt: Target, location: str | tuple, hours_ahead: int = 12, *, requested_name: str,
+) -> str:
+    """根据已解析的天体生成观测计划，保留用户输入用于不可见提示。"""
     if tgt.kind == "satellite":
         return _plan_satellite(tgt, location, hours_ahead)
     if tgt.kind == "smallbody":
@@ -309,7 +315,7 @@ def plan_observation(target: str, location: str | tuple = "北京", hours_ahead:
         return (
             f"观测地点：{location}（{lat:.2f}, {lon:.2f}）\n"
             f"观测目标：{label}\n"
-            f"未来 {hours_ahead} 小时内，{target} {reason}，无法观测。\n"
+            f"未来 {hours_ahead} 小时内，{requested_name} {reason}，无法观测。\n"
             f"{moon_txt}"
         )
 

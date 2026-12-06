@@ -127,16 +127,14 @@ def test_a_normal_cloud_failure_does_not_trip_the_breaker(monkeypatch):
         f"普通失败被误判成额度用尽、把服务端熔断了: {calls}"
 
 
-def test_observe_sky_returns_sentinel_on_failure(monkeypatch):
+def test_observe_sky_returns_sentinel_on_failure(monkeypatch, redis_cache):
+    from starforge.sources.sky_resolver import Target
     import starforge.tools.observe_tools as O
 
-    def boom(target, location):
-        raise ValueError("未知天体")
-
-    monkeypatch.setattr(O, "plan_observation", boom)
-    monkeypatch.setattr(O, "cache_get", lambda k: None)
-    out = O.observe_sky.invoke({"target": "不存在的星", "location": "上海"})
+    monkeypatch.setattr(O, "resolve", lambda name: Target("planet", name, "earth", "地球", ""))
+    out = O.observe_sky.invoke({"target": "地球", "location": "上海"})
     assert is_failure(out), f"观测失败未返回哨兵: {out!r}"
+    assert "地球本身" in out
 
 @pytest.mark.parametrize("name", ["nasa_apod", "nasa_neo"])
 def test_nasa_tools_return_sentinel_on_failure(monkeypatch, name):

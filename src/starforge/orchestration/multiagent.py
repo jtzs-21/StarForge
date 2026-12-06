@@ -46,7 +46,7 @@ from starforge.orchestration.redis_checkpoint import delete_checkpoints, is_dele
 from starforge.orchestration.runcontext import TeamContext
 from starforge.orchestration.chatbot_model import session_title, with_session_title
 from starforge.orchestration.context import (
-    ContextSelection, conversation_turns, excerpt, reference_block,
+    SEARCH_CACHE_HEADER, ContextSelection, conversation_turns, excerpt, reference_block,
     select_history, select_memory, select_profiles, summary_chunks,
 )
 from starforge.orchestration.agents import (
@@ -1143,8 +1143,7 @@ def load_memory_node(state: AgentState) -> dict:
     # 搜索资料按独立 TTL 查读，只拼入本轮上下文。
     if search_hit:
         memory_text = (memory_text + "\n\n" if memory_text else "") + (
-            "以下是此前搜索到的资料（含来源），可作参考：\n"
-            + wrap_untrusted(search_hit, "search_cache")
+            f"{SEARCH_CACHE_HEADER}\n" + wrap_untrusted(search_hit, "search_cache")
         )
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive

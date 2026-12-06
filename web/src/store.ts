@@ -25,23 +25,35 @@ export const state = reactive({
   hasContent: false,
   /** 输入框与欢迎页示例共用的草稿。 */
   draft: '',
+  storageStatus: 'loading' as 'loading' | 'ready' | 'unavailable',
+  storageNotice: '',
+  unsaved: {} as Record<string, boolean>,
   printIdx: null as number | null,
   /** 本地仍有消息但后端上下文已过期的会话 ID。 */
   expired: {} as Record<string, boolean>,
 })
 
 let abortC: AbortController | null = null
+let pendingQuestion: ReturnType<typeof saveSession> | undefined
 
-async function persist(s: Session): Promise<boolean> {
-  // 生成期间跳过裁剪，避免流式回调持有的消息下标失效。
-  if (s.messages.length > MAX_SESSION_MESSAGES && (!state.streaming || s.id !== state.streamingThreadId)) {
-    let excess = s.messages.length - MAX_SESSION_MESSAGES
-    while (excess < s.messages.length && s.messages[excess].role !== 'user') excess++
-    s.messages.splice(0, excess)
+function trimMessages(messages: Message[]): void {
+  if (messages.length > MAX_SESSION_MESSAGES) {
+    let excess = messages.length - MAX_SESSION_MESSAGES
+    while (excess < messages.length && messages[excess].role !== 'user') excess++
+    messages.splice(0, excess)
   }
-  if (await saveSession(s)) return true
-  discardSession(s.id)
-  return false
+}
+
+async function persist(s: Session): Promise<void> {
+  const result = await saveSession(s)
+  if (result === 'deleted') {
+    discardSession(s.id)
+    state.storageNotice = '此会话已在另一标签页删除。'
+  } else if (result === 'failed' && state.sessions.includes(s)) {
+    state.unsaved[s.id] = true
+  } else {
+    delete state.unsaved[s.id]
+  }
 }
 
 /** 在渲染读取前创建当前会话，避免计算属性更新响应式状态。 */
@@ -54,15 +66,17 @@ function ensureSession(): Session {
   return s
 }
 
+const emptyView: Session = { id: '', messages: [], stats: emptyStats() }
+
 export function curSession(): Session {
-  return ensureSession()
+  return state.sessions.find(s => s.id === state.curId) ?? emptyView
 }
 
 export const sortedSessions = computed(() =>
   state.sessions.slice().sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)))
 
 export const canRetry = computed(() =>
-  !state.streaming && curSession().messages.some(m => m.role === 'user'))
+  state.storageStatus === 'ready' && !state.streaming && curSession().messages.some(m => m.role === 'user'))
 
 function setCurrent(id: string): void {
   state.curId = id
@@ -70,25 +84,49 @@ function setCurrent(id: string): void {
   ensureSession()
 }
 
-export const sessionsReady = loadSessions().then(({ sessions, deletedIds }) => {
-  state.sessions = sessions
-  setCurrent(deletedIds.has(state.curId) ? sessions[0]?.id ?? mkId() : state.curId)
-})
+let loadingSessions: Promise<void> | undefined
+
+export function reloadSessions(): Promise<void> {
+  if (state.storageStatus === 'ready') return Promise.resolve()
+  if (!loadingSessions) {
+    state.storageStatus = 'loading'
+    state.storageNotice = ''
+    loadingSessions = loadSessions().then(({ sessions, deletedIds }) => {
+      state.sessions = sessions
+      setCurrent(deletedIds.has(state.curId) ? sessions[0]?.id ?? mkId() : state.curId)
+      state.storageStatus = 'ready'
+    }).catch(error => {
+      state.storageStatus = 'unavailable'
+      if (error?.name === 'VersionError') {
+        state.storageNotice = '会话数据库版本已更新，请保留草稿后刷新页面。'
+      }
+    }).finally(() => { loadingSessions = undefined })
+  }
+  return loadingSessions
+}
+
+export const sessionsReady = reloadSessions()
 
 export function switchTo(id: string): void {
+  if (state.storageStatus !== 'ready') return
   setCurrent(id)
-  void isSessionDeleted(id).then(deleted => {
-    if (deleted) discardSession(id)
-  })
+  state.storageNotice = ''
+  void isSessionDeleted(id).then(
+    deleted => { if (deleted) discardSession(id) },
+    () => { if (state.curId === id) state.storageNotice = '无法检查会话存储，请稍后重试。' },
+  )
 }
 
 export function newSession(): void {
+  if (state.storageStatus !== 'ready') return
   setCurrent(mkId())
+  state.storageNotice = ''
 }
 
 function discardSession(id: string): void {
   state.sessions = state.sessions.filter(x => x.id !== id)
   delete state.expired[id]
+  delete state.unsaved[id]
   if (id === state.curId) {
     setCurrent(state.sessions[0]?.id ?? mkId())
   }
@@ -98,6 +136,14 @@ export async function removeSession(id: string): Promise<void> {
   if (state.streaming && state.streamingThreadId === id) {
     throw new Error('请先停止该会话的生成，再删除会话')
   }
+  if (state.storageStatus !== 'ready') throw new Error('无法读取会话存储')
+  let deleted: boolean
+  try { deleted = await isSessionDeleted(id) }
+  catch { throw new Error('无法读取会话存储') }
+  if (deleted) {
+    discardSession(id)
+    return
+  }
   // 服务端确认后，等本地删除事务提交再移出列表。
   await deleteThread(id)
   try { await deleteStoredSession(id) }
@@ -106,27 +152,57 @@ export async function removeSession(id: string): Promise<void> {
 }
 
 /** 流式发问，重试时用 `appendUser=false` 复用原消息。 */
-export async function ask(text: string, appendUser = true, history?: Message[]): Promise<void> {
-  if (state.streaming) return
+export function ask(text: string, appendUser = true, history?: Message[], onCommitted?: () => void): Promise<void> {
   const s = curSession()
+  const messages = s.messages.slice()
+  if (appendUser) messages.push({ role: 'user', content: text, ts: Date.now() })
+  return runAsk(s, text, messages, history, onCommitted)
+}
 
-  if (appendUser) {
-    s.messages.push({ role: 'user', content: text, ts: Date.now() })
-    s.ts = Date.now()
-  }
-  const pendingSave = persist(s)
-
-  state.streaming = true
-  state.streamingThreadId = s.id
-  let completed = false
+function clearGeneration(): void {
+  state.streaming = false
+  state.streamingThreadId = ''
   state.stopped = false
   state.hasContent = false
+  abortC = null
+}
+
+async function runAsk(
+  s: Session, text: string, messages: Message[], history?: Message[], onCommitted?: () => void,
+): Promise<void> {
+  if (state.storageStatus !== 'ready' || state.streaming) return
+  state.streaming = true
+  state.streamingThreadId = s.id
+  state.storageNotice = ''
+  abortC = new AbortController()
+
+  // 先保存候选时间线。提交失败时原消息与输入草稿仍可重试。
+  trimMessages(messages)
+  const ts = Date.now()
+  pendingQuestion = saveSession({ ...s, messages, ts })
+  const result = await pendingQuestion
+  pendingQuestion = undefined
+  if (result !== 'committed') {
+    clearGeneration()
+    if (result === 'deleted') {
+      discardSession(s.id)
+      state.storageNotice = '此会话已在另一标签页删除，提问未发送。'
+    } else {
+      state.storageNotice = '无法保存会话，提问未发送。请重试。'
+    }
+    return
+  }
+  s.messages = messages
+  s.ts = ts
+  delete state.unsaved[s.id]
+  onCommitted?.()
+
+  let completed = false
 
   // 首字计时包含检索与路由。
   const st = s.stats
   const t0 = performance.now()
   let ttftSeen = false
-  let writable = false
   st.turns++
 
   // 从响应式会话读取占位消息，确保后续更新触发渲染。
@@ -159,10 +235,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
     }
   }
 
-  abortC = new AbortController()
   try {
-    writable = await pendingSave
-    if (!writable) return
     const prefix = history ?? s.messages.slice(0, idx - 1)
     if (history !== undefined || prefix.some(m => m.error || m.stopped)) {
       history = []
@@ -248,15 +321,12 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
   } finally {
     flushText()
     finishProgress(progress, state.stopped ? 'stopped' : s.messages[idx].error || !completed ? 'error' : 'complete')
-    state.streaming = false
-    state.streamingThreadId = ''
-    state.stopped = false
-    state.hasContent = false
-    abortC = null
     s.ts = Date.now()
     // 成功完成后才清除检查点过期标记。
     if (completed && !s.messages[idx]?.error) state.expired[s.id] = false
-    if (writable) await persist(s)
+    trimMessages(s.messages)
+    clearGeneration()
+    await persist(s)
   }
 }
 
@@ -316,9 +386,7 @@ export async function regenerate(idx: number): Promise<void> {
   if (ui < 0) return
   const text = s.messages[ui].content
   const history = s.messages.slice(0, ui)
-  s.messages.splice(ui + 1)   // 只保留到这条问题
-  s.ts = Date.now()
-  await ask(text, false, history)
+  await runAsk(s, text, s.messages.slice(0, ui + 1), history)
 }
 
 /**
@@ -327,15 +395,14 @@ export async function regenerate(idx: number): Promise<void> {
  * 同样是放弃这条时间线：`splice(idx)` 把这条问题和它后面的一切都丢掉，再用新文本重问。
  * 不去"原地替换内容然后重发第一轮之后的回答"——那会让中间几轮的问答对不上新问题。
  */
-export async function editAndResend(idx: number, text: string): Promise<void> {
+export async function editAndResend(idx: number, text: string, onCommitted?: () => void): Promise<void> {
   if (state.streaming) return
   const s = curSession()
   const at = Math.min(idx, s.messages.length - 1)
   if (at < 0 || s.messages[at]?.role !== 'user') return
   const history = s.messages.slice(0, at)
-  s.messages.splice(at)
-  s.ts = Date.now()
-  await ask(text, true, history)
+  const messages: Message[] = [...history, { role: 'user', content: text, ts: Date.now() }]
+  await runAsk(s, text, messages, history, onCommitted)
 }
 
 /**
@@ -345,12 +412,21 @@ export async function editAndResend(idx: number, text: string): Promise<void> {
  * 强行拒绝反而要他去猜怎么取消。
  */
 export async function renameSession(id: string, title: string): Promise<void> {
+  if (state.storageStatus !== 'ready') return
   const s = state.sessions.find(x => x.id === id)
   if (!s) return
   const t = title.trim()
   if (t) s.title = t
   else delete s.title
-  await persist(s)
+  // 等待提问提交，避免重命名写回提问前的消息。
+  if (state.streamingThreadId === id) await pendingQuestion
+  if (state.sessions.includes(s)) await persist(s)
+}
+
+export async function retrySessionSave(id: string): Promise<void> {
+  if (!state.unsaved[id] || state.storageStatus !== 'ready' || state.streamingThreadId === id) return
+  const s = state.sessions.find(x => x.id === id)
+  if (s) await persist(s)
 }
 
 /**
@@ -387,7 +463,7 @@ export function isExpired(s: Session): boolean {
 /**
  * 向后端问一遍"哪些会话的上下文已经没了"，标出来给用户看。
  *
- * **为什么需要**：会话**列表**存在浏览器 localStorage、会话**上下文**存在后端检查点。
+ * **为什么需要**：会话**列表**存在浏览器本地存储、会话**上下文**存在后端检查点。
  * 检查点超过 30 天没用过会被 TTL 清掉，而列表里那条记录还在 —— 这时界面上历史
  * 看着都在、agent 却完全不记得。不提示的话，用户要白问一句才发现。
  *
@@ -395,6 +471,7 @@ export function isExpired(s: Session): boolean {
  * 也不要误报"已过期"。
  */
 export async function refreshExpiry(): Promise<void> {
+  if (state.storageStatus !== 'ready') return
   const ids = state.sessions.map(s => s.id)
   if (!ids.length) return
   let exists: Record<string, boolean>

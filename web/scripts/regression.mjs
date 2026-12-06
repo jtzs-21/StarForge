@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import test from 'node:test'
 import ts from 'typescript'
 import { computed, reactive } from 'vue'
-import { IDBFactory } from 'fake-indexeddb'
+import { IDBFactory, IDBObjectStore } from 'fake-indexeddb'
 
 function load(path, imports = {}, bindings = {}) {
   const source = fs.readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
@@ -129,17 +129,35 @@ function databaseFor(local) {
   return databases.get(local)
 }
 
-async function makeStore(overrides = {}, { local = storage(), tab = storage(), indexedDB = databaseFor(local), ...bindings } = {}) {
+function createStore(overrides = {}, {
+  local = storage(), tab = storage(), indexedDB = databaseFor(local), storageBindings = {}, ...bindings
+} = {}) {
   const types = load('types.ts')
-  const store = load('store.ts', {
+  return load('store.ts', {
     vue: { reactive, computed },
     './types': types,
     './utils/progress': load('utils/progress.ts'),
-    './utils/session-storage': load('utils/session-storage.ts', { '../types': types }, { localStorage: local, indexedDB }),
+    './utils/session-storage': load('utils/session-storage.ts', { '../types': types }, {
+      localStorage: local, indexedDB, ...storageBindings,
+    }),
     './api': { deleteThread: async () => {}, threadsExist: async () => ({}), ...overrides },
   }, { sessionStorage: tab, ...bindings })
+}
+
+async function makeStore(overrides, options) {
+  const store = createStore(overrides, options)
   await store.sessionsReady
   return store
+}
+
+function abortWritesMatching(matches) {
+  const put = IDBObjectStore.prototype.put
+  IDBObjectStore.prototype.put = function (record, ...args) {
+    const request = put.call(this, record, ...args)
+    if (matches(record)) request.addEventListener('success', () => this.transaction.abort(), { once: true })
+    return request
+  }
+  return () => { IDBObjectStore.prototype.put = put }
 }
 
 test('automatic title persists, respects manual names and becomes stale after editing the question', async () => {
@@ -437,20 +455,14 @@ test('cross-tab legacy snapshot updates only supersede unmodified records', asyn
 test('cross-tab local deletion failure leaves the legacy record visible and can be retried', async () => {
   const local = storage()
   local.setItem('starforge_sessions', JSON.stringify([{ id: 'legacy-a', title: '旧名 A', messages: [] }]))
-  let blocked = true
-  const indexedDB = {
-    open(...args) {
-      if (blocked) throw new DOMException('quota exceeded', 'QuotaExceededError')
-      return databaseFor(local).open(...args)
-    },
-  }
-  const first = await makeStore({}, { local, indexedDB })
-  await assert.rejects(first.removeSession('legacy-a'), /无法保存本地删除记录/)
+  const first = await makeStore({}, { local })
+  const restore = abortWritesMatching(record => record.data === null)
+  try { await assert.rejects(first.removeSession('legacy-a'), /无法保存本地删除记录/) }
+  finally { restore() }
   assert.equal(first.state.sessions.find(s => s.id === 'legacy-a')?.title, '旧名 A')
   const beforeRetry = await makeStore({}, { local })
   assert.equal(beforeRetry.state.sessions.some(s => s.id === 'legacy-a'), true)
 
-  blocked = false
   await first.removeSession('legacy-a')
   const reloaded = await makeStore({}, { local })
   assert.equal(reloaded.state.sessions.some(s => s.id === 'legacy-a'), false)
@@ -585,4 +597,165 @@ test('cross-tab upgrade retains a distinct ID saved by an already-open legacy pa
   const reloaded = await makeStore({}, { local })
   assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-new')?.title, '旧页面所建')
   assert.equal(reloaded.state.sessions.find(s => s.id === 'legacy-a')?.title, '新版修改')
+})
+
+test('IndexedDB read failure cannot revive a deleted legacy session or send its draft', async () => {
+  const local = storage()
+  const tab = storage()
+  local.setItem('starforge_sessions', JSON.stringify([{ id: 'deleted', title: '已删历史', messages: [] }]))
+  const owner = await makeStore({}, { local })
+  await owner.removeSession('deleted')
+  tab.setItem('starforge_thread', 'deleted')
+  let unreadable = true
+  const indexedDB = { open(...args) {
+    if (unreadable) throw new DOMException('newer database version', 'VersionError')
+    return databaseFor(local).open(...args)
+  } }
+  let requests = 0
+  const reloaded = await makeStore({
+    deleteThread: async () => { requests++ },
+    async *askStream() {
+      requests++
+      yield { done: true, answer: '不应发送' }
+    },
+  }, { local, tab, indexedDB })
+  reloaded.state.draft = '保留这条草稿'
+  await reloaded.ask(reloaded.state.draft)
+  await assert.rejects(reloaded.removeSession('deleted'), /无法读取会话存储/)
+
+  assert.equal(requests, 0)
+  assert.equal(reloaded.state.sessions.some(s => s.title === '已删历史'), false)
+  assert.equal(reloaded.state.storageStatus, 'unavailable')
+  assert.equal(reloaded.state.draft, '保留这条草稿')
+  unreadable = false
+  await reloaded.reloadSessions()
+  assert.equal(reloaded.state.storageStatus, 'ready')
+  assert.notEqual(reloaded.state.curId, 'deleted')
+})
+
+test('IndexedDB aborted question commit preserves the draft and existing timeline without sending', async () => {
+  const local = storage()
+  const tab = storage()
+  tab.setItem('starforge_thread', 'legacy')
+  local.setItem('starforge_sessions', JSON.stringify([{
+    id: 'legacy', messages: [{ role: 'user', content: '旧问题' }, { role: 'assistant', content: '旧答案' }],
+  }]))
+  let requests = 0
+  const store = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '不应发送' }
+  } }, { local, tab })
+  const restore = abortWritesMatching(() => true)
+  try {
+    store.state.draft = '新草稿'
+    await store.ask(store.state.draft)
+    await store.editAndResend(0, '改写稿')
+  } finally { restore() }
+
+  assert.equal(requests, 0)
+  assert.equal(store.state.draft, '新草稿')
+  assert.match(store.state.storageNotice, /未发送/)
+  assert.deepEqual(store.curSession().messages.map(m => m.content), ['旧问题', '旧答案'])
+})
+
+test('IndexedDB aborted rename and answer stay visible and can be saved without sending again', async () => {
+  const local = storage()
+  const tab = storage()
+  let requests = 0
+  const store = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '完整回答' }
+  } }, { local, tab })
+  await store.ask('第一题')
+  const id = store.state.curId
+  const restore = abortWritesMatching(record => JSON.parse(record.data).messages.at(-1)?.role === 'assistant')
+  try {
+    await store.renameSession(id, '待保存标题')
+    assert.equal(store.state.unsaved?.[id], true)
+    await store.ask('第二题')
+    assert.equal(store.state.unsaved[id], true)
+  } finally { restore() }
+
+  assert.equal(store.curSession().title, '待保存标题')
+  assert.equal(store.curSession().messages.at(-1).content, '完整回答')
+  assert.equal((await makeStore({}, { local, tab })).curSession().messages.at(-1).content, '第二题')
+  await store.retrySessionSave(id)
+  assert.equal(store.state.unsaved[id], undefined)
+  assert.equal(requests, 2)
+  const reloaded = await makeStore({}, { local, tab })
+  assert.equal(reloaded.curSession().title, '待保存标题')
+  assert.deepEqual(reloaded.curSession().messages.slice(-2).map(m => m.content), ['第二题', '完整回答'])
+})
+
+test('IndexedDB delayed startup has a bounded wait and retry reuses the native open', async () => {
+  const local = storage()
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  let opens = 0
+  const indexedDB = { open(...args) {
+    opens++
+    const native = databaseFor(local).open(...args)
+    const delayed = {}
+    native.onupgradeneeded = () => {
+      delayed.result = native.result
+      delayed.onupgradeneeded()
+    }
+    native.onsuccess = () => { void gate.then(() => delayed.onsuccess()) }
+    return delayed
+  } }
+  const store = createStore({}, {
+    local, indexedDB, storageBindings: { setTimeout: (callback, ms) => setTimeout(callback, Math.min(ms, 10)) },
+  })
+  try {
+    const outcome = await Promise.race([store.sessionsReady.then(() => 'finished'),
+      new Promise(resolve => setTimeout(() => resolve('still waiting'), 100))])
+    assert.equal(outcome, 'finished')
+    assert.equal(store.state.storageStatus, 'unavailable')
+    await store.reloadSessions()
+    assert.equal(opens, 1)
+  } finally { release(); await store.sessionsReady }
+  await store.reloadSessions()
+  assert.equal(store.state.storageStatus, 'ready')
+  assert.equal(opens, 1)
+})
+
+test('IndexedDB aborted read does not fall back to the legacy snapshot', async () => {
+  const local = storage()
+  local.setItem('starforge_sessions', JSON.stringify([{ id: 'deleted', messages: [] }]))
+  const owner = await makeStore({}, { local })
+  await owner.removeSession('deleted')
+  const getAll = IDBObjectStore.prototype.getAll
+  IDBObjectStore.prototype.getAll = function (...args) {
+    const request = getAll.apply(this, args)
+    request.addEventListener('success', () => this.transaction.abort(), { once: true })
+    return request
+  }
+  let observer
+  try { observer = await makeStore({}, { local }) }
+  finally { IDBObjectStore.prototype.getAll = getAll }
+
+  assert.deepEqual(observer.state.sessions, [])
+  assert.equal(observer.state.storageStatus, 'unavailable')
+  await observer.reloadSessions()
+  assert.equal(observer.state.storageStatus, 'ready')
+  assert.equal(observer.state.sessions.some(s => s.id === 'deleted'), false)
+})
+
+test('IndexedDB versionchange releases the old page and prevents its next ask', async () => {
+  const local = storage()
+  let requests = 0
+  const oldPage = await makeStore({ async *askStream() {
+    requests++
+    yield { done: true, answer: '不应发送' }
+  } }, { local })
+  const result = await new Promise((resolve, reject) => {
+    const upgrade = databaseFor(local).open('starforge_conversations', 2)
+    upgrade.onblocked = () => resolve('blocked')
+    upgrade.onerror = () => reject(upgrade.error)
+    upgrade.onsuccess = () => { upgrade.result.close(); resolve('committed') }
+  })
+  assert.equal(result, 'committed')
+  await oldPage.ask('版本升级后的草稿')
+  assert.equal(requests, 0)
+  assert.match(oldPage.state.storageNotice, /未发送/)
 })

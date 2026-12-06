@@ -7,6 +7,10 @@ const MIGRATED_PREFIX = 'starforge_migrated_session:'
 const DELETED_PREFIX = 'starforge_deleted_session:'
 const DB_NAME = 'starforge_conversations'
 const STORE_NAME = 'sessions'
+const OPEN_TIMEOUT_MS = 1500
+const TRANSACTION_TIMEOUT_MS = 3000
+
+export type SaveResult = 'committed' | 'deleted' | 'failed'
 
 interface StoredSession {
   id: string
@@ -59,25 +63,65 @@ function wasDeletedInLegacyStorage(id: string): boolean {
   try { return localStorage.getItem(DELETED_PREFIX + id) !== null } catch { return false }
 }
 
-let connection: Promise<IDBDatabase> | undefined
+interface DatabaseOpen {
+  result: Promise<IDBDatabase>
+  blocked: boolean
+  database?: IDBDatabase
+}
 
-function openDatabase(): Promise<IDBDatabase> {
-  if (!connection) {
-    connection = new Promise((resolve, reject) => {
+let connection: DatabaseOpen | undefined
+
+function startOpen(): DatabaseOpen {
+  const attempt: DatabaseOpen = {
+    blocked: false,
+    result: new Promise((resolve, reject) => {
       const request = indexedDB.open(DB_NAME, 1)
       request.onupgradeneeded = () => request.result.createObjectStore(STORE_NAME, { keyPath: 'id' })
+      request.onblocked = () => { attempt.blocked = true }
       request.onerror = () => reject(request.error)
-      request.onsuccess = () => resolve(request.result)
-    })
-    void connection.catch(() => { connection = undefined })
+      request.onsuccess = () => {
+        const db = request.result
+        attempt.database = db
+        function release(): void {
+          if (connection === attempt) connection = undefined
+        }
+        db.onclose = release
+        db.onversionchange = () => {
+          db.close()
+          release()
+        }
+        resolve(db)
+      }
+    }),
   }
-  return connection
+  void attempt.result.catch(() => {
+    if (connection === attempt) connection = undefined
+  })
+  return attempt
+}
+
+async function openDatabase(): Promise<IDBDatabase> {
+  const attempt = connection ??= startOpen()
+  if (attempt.database) return attempt.database
+  if (attempt.blocked) throw new Error('会话数据库升级受阻')
+  // 原生 open 无法取消。重试共用同一个请求，其迟到的连接仍可用于下次读取。
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('打开会话数据库超时')), OPEN_TIMEOUT_MS)
+    void attempt.result.then(
+      db => { clearTimeout(timer); resolve(db) },
+      error => { clearTimeout(timer); reject(error) },
+    )
+  })
 }
 
 function transactionDone(transaction: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve()
-    transaction.onabort = () => reject(transaction.error)
+    const timer = setTimeout(() => {
+      try { transaction.abort() } catch { /* 提交状态尚未收到确认 */ }
+      reject(new Error('会话存储事务超时'))
+    }, TRANSACTION_TIMEOUT_MS)
+    transaction.oncomplete = () => { clearTimeout(timer); resolve() }
+    transaction.onabort = () => { clearTimeout(timer); reject(transaction.error) }
   })
 }
 
@@ -90,8 +134,8 @@ async function readRecords<T>(read: (store: IDBObjectStore) => IDBRequest<T>): P
 }
 
 export async function loadSessions(): Promise<{ sessions: Session[]; deletedIds: Set<string> }> {
-  let records: StoredSession[] = []
-  try { records = await readRecords(store => store.getAll()) } catch { /* 继续读取旧版记录 */ }
+  // 先确认新版记录和删除标记可读，再展示旧快照中的会话。
+  const records: StoredSession[] = await readRecords(store => store.getAll())
   const legacy = readLegacy()
   for (const { id, data } of records) {
     if (data === null) legacy.deletedIds.add(id)
@@ -109,18 +153,13 @@ export async function loadSessions(): Promise<{ sessions: Session[]; deletedIds:
 
 export async function isSessionDeleted(id: string): Promise<boolean> {
   if (wasDeletedInLegacyStorage(id)) return true
-  try {
-    const record: StoredSession | undefined = await readRecords(store => store.get(id))
-    return record?.data === null
-  } catch {
-    return false
-  }
+  const record: StoredSession | undefined = await readRecords(store => store.get(id))
+  return record?.data === null
 }
 
-/** 返回 false 表示此会话已在另一个标签页删除。 */
-export async function saveSession(session: Session): Promise<boolean> {
+export async function saveSession(session: Session): Promise<SaveResult> {
   const id = session.id
-  if (wasDeletedInLegacyStorage(id)) return false
+  if (wasDeletedInLegacyStorage(id)) return 'deleted'
   try {
     // 在等待数据库之前取快照。处理详情只保留在当前页面。
     const data = JSON.stringify({
@@ -138,10 +177,9 @@ export async function saveSession(session: Session): Promise<boolean> {
       if (!deleted) store.put({ id, data } satisfies StoredSession)
     }
     await transactionDone(transaction)
-    return !deleted
+    return deleted ? 'deleted' : 'committed'
   } catch {
-    // 存储不可用时仍可在当前标签页使用会话。
-    return true
+    return 'failed'
   }
 }
 

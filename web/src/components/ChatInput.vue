@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import StatsBar from './StatsBar.vue'
-import { ask, canRetry, retry, state, stop } from '../store'
+import { ask, canRetry, reloadSessions, retry, retrySessionSave, state, stop } from '../store'
 
 // 草稿存在 store 里（聊天区的示例问题要能写进来），这里只是一层读写代理
 const text = computed({
@@ -32,12 +32,15 @@ function autoGrow() {
 }
 
 async function submit() {
-  const v = text.value.trim()
-  if (!v || state.streaming) return
-  text.value = ''
-  await nextTick()
-  autoGrow()
-  await ask(v)
+  const draft = text.value
+  const v = draft.trim()
+  if (!v || state.streaming || state.storageStatus !== 'ready') return
+  await ask(v, true, undefined, () => {
+    if (text.value === draft) {
+      text.value = ''
+      void nextTick(autoGrow)
+    }
+  })
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -51,6 +54,20 @@ function onKeydown(e: KeyboardEvent) {
 
 <template>
   <footer class="composer">
+    <div v-if="state.storageStatus !== 'ready'" class="storage-feedback" role="status">
+      <span v-if="state.storageStatus === 'loading'">正在读取会话存储…</span>
+      <template v-else>
+        <span>无法读取会话存储，暂不能发送。</span>
+        <button class="ghost-btn" @click="reloadSessions()">重试读取</button>
+      </template>
+    </div>
+    <p v-if="state.storageNotice" class="storage-feedback" role="status">{{ state.storageNotice }}</p>
+    <div v-if="state.unsaved[state.curId]" class="storage-feedback" role="status">
+      <span>此会话有未保存的更改，刷新前请重试保存。</span>
+      <button class="ghost-btn" :disabled="state.streamingThreadId === state.curId" @click="retrySessionSave(state.curId)">
+        重试保存
+      </button>
+    </div>
     <div class="composer-box liquid-glass">
       <textarea
         ref="box"
@@ -66,7 +83,7 @@ function onKeydown(e: KeyboardEvent) {
           重试
         </button>
         <button v-if="state.streaming" class="ghost-btn" title="停止生成" @click="stop()">停止</button>
-        <button v-else class="send-btn" :disabled="!text.trim()" title="发送" @click="submit">
+        <button v-else class="send-btn" :disabled="!text.trim() || state.storageStatus !== 'ready'" title="发送" @click="submit">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
             <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z" />
           </svg>
@@ -79,6 +96,10 @@ function onKeydown(e: KeyboardEvent) {
 
 <style scoped>
 .composer { padding: 14px 32px 12px; background: transparent; flex-shrink: 0; }
+.storage-feedback {
+  display: flex; align-items: center; gap: 8px; margin: 0 0 8px;
+  color: var(--color-text-dim); font-size: 13px;
+}
 
 /* 基础来自全局 .liquid-glass（描边是一条上亮下亮的渐变环，不是一根灰线）。
    这里只覆盖底色：它的默认底色是近白的 1%，那是为"压在视频上"设计的；

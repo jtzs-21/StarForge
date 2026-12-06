@@ -92,7 +92,7 @@ async function onDelete(id: string, ev: Event) {
     <div class="side-body">
       <div class="list-head">
         <span class="list-label">会话</span>
-        <button class="icon-btn" title="新建会话" @click="newSession(); emit('picked')">
+        <button class="icon-btn" title="新建会话" :disabled="state.storageStatus !== 'ready'" @click="newSession(); emit('picked')">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
             <path d="M12 5v14M5 12h14" />
           </svg>
@@ -109,7 +109,7 @@ async function onDelete(id: string, ev: Event) {
       </div>
 
       <div class="items">
-        <p v-if="!shown.length" class="empty">
+        <p v-if="!shown.length && state.storageStatus === 'ready'" class="empty">
           {{ query ? '没有匹配的会话' : '还没有会话' }}
         </p>
         <div
@@ -143,6 +143,7 @@ async function onDelete(id: string, ev: Event) {
             </button>
             <span v-if="editingId !== s.id" class="item-meta">
               <span>{{ sessionTime(s) }}</span>
+              <span v-if="state.unsaved[s.id]" class="tag-expired">未保存</span>
               <!-- 后端上下文已被 TTL 清掉：界面上历史还在，但 agent 不记得了 ——
                    不标出来的话用户要白问一句才发现。 -->
               <span

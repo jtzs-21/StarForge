@@ -542,7 +542,7 @@ SAFETY_GATE_SYSTEM = (
 
 
 async def _gate_verdict(state: AgentState) -> dict:
-    """安全门判定本体：prompt → LLM → 结构化结果；unsafe 时顺带生成拒绝语。"""
+    """安全门只判定并选择路由，拒绝语由拒绝节点生成。"""
     prompt = SAFETY_GATE_SYSTEM + f"\n\n用户请求：{state.request}{_history_text(state)}"
     t0 = time.monotonic()
     verdict = await astructured(_build_llm(thinking=False), GateVerdict, prompt)
@@ -569,7 +569,7 @@ async def _gate_verdict(state: AgentState) -> dict:
               f"（unsafe，拒绝语另计）：{verdict.reason[:80]}",
               verdict="unsafe", ms=ms,
               request_id=rid, thread_id=event_thread(tid))
-    return {**(await refuse_node(state)), "next": "refuse", "safety_verdict": "unsafe"}
+    return {"next": "refuse", "safety_verdict": "unsafe"}
 
 
 async def _jev_probe(state: AgentState) -> dict:
@@ -653,7 +653,7 @@ async def refuse_node(state: AgentState) -> dict:
     logger.info("%s refuse %.2fs%s", timing_prefix(*state_ids(state)),
                 time.monotonic() - t0,
                 "（异常兜底）" if text == REFUSE_FALLBACK else "")
-    return {"answer": text, "conversation": [f"助手：{text}"]}
+    return {"answer": text, "conversation": [f"用户：{state.request}", f"助手：{text}"]}
 
 
 

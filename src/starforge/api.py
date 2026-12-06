@@ -73,12 +73,6 @@ async def close_jev() -> None:
     await jev_router.close_client()
 
 
-async def _warm_graph():
-    """建图（编译 + AsyncRedisSaver 连接）挪到启动：首个提问不再替我们等这一次。"""
-    from starforge.orchestration.multiagent import build_multiagent
-    return await build_multiagent()
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动自检：核心密钥缺失直接报错（uvicorn 启动失败并给出指引），可选能力缺失打印 warning。"""
@@ -92,7 +86,7 @@ async def lifespan(app: FastAPI):
     # 所有请求共享同一个建图任务。
     app.state.checkpoint_closing = False
     app.state.ask_gate = asyncio.Semaphore(settings.max_concurrent_asks)
-    app.state.graph_task = asyncio.create_task(_warm_graph())
+    ask.start_graph(app)
     _warm_task = asyncio.create_task(asyncio.to_thread(_warm_apod))
     _embed_warm = asyncio.create_task(asyncio.to_thread(_warm_embed))
     _jev_warm = asyncio.create_task(_warm_jev())

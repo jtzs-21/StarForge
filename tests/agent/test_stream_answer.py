@@ -39,17 +39,22 @@ class _FakeGraph:
         self._final = final or {}
         self.kwargs = None
 
-    async def astream(self, *a, **kw):
-        # 真图用 stream_mode=["messages","custom"] + version="v2"，产出
+    async def astream(self, turn, **kw):
+        # 真图用 messages/custom/checkpoints + version="v2"，产出
         # {"type","ns","data"}；假图照同样形状喂，否则测的不是真代码那条路。
         # 用例里仍允许写旧的 `(ns, mode, payload)` / `(ns, payload)` 元组，
         # 这里统一转成 v2 的 part —— 生产代码只见到 part。
         self.kwargs = kw
         for e in self._events:
             yield _to_part(e)
+        if self._final:
+            self._final = {"request_id": turn["request_id"], **self._final}
+            yield _part((), "checkpoints", {
+                "values": self._final, "next": (), "config": kw["config"],
+            })
 
     async def aget_state(self, config):
-        return type("S", (), {"values": self._final})()
+        return type("S", (), {"values": self._final, "next": ()})()
 
 def _to_part(e):
     """旧式事件元组 → v2 `StreamPart`；已是 part 就原样返回。"""

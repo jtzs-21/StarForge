@@ -4,30 +4,33 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.sse import EventSourceResponse
-from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
-
 from starforge.config import settings
 from starforge.core.security import require_token
-from starforge.core.coordination import ask_slot
+from starforge.core.coordination import ThreadBusy, ask_slot, thread_slot
 from starforge.core.errors import CheckpointUnavailable, is_storage_unavailable
 from starforge.middleware.logger import bind_context as bind_log_context
 from starforge.middleware.logger import reset_context as reset_log_context
 from starforge.schemas.ask import AskEvent, AskRequest, AskResponse, ThreadsExistRequest
+from starforge.orchestration.checkpoint import staged_turn
 from starforge.orchestration.multiagent import (
     DURABILITY,
     build_multiagent,
+    build_turn_input,
     stream_answer,
     delete_thread,
     format_review,
     schedule_prune,
+    shared_checkpoint,
     thread_exists,
 )
 
 logger = logging.getLogger("starforge")
 
 router = APIRouter(prefix="/api/ask", tags=["ask"], dependencies=[Depends(require_token)])
+_THREAD_BUSY = "此会话正在处理其他操作，请稍后重试"
 
 
 def _no_store(response: Response) -> None:
@@ -60,25 +63,18 @@ def _gate(request: Request) -> asyncio.Semaphore:
 @router.post("", response_model=AskResponse)
 async def ask(req: AskRequest, request: Request):
     """通用请求：总指挥自动路由（研究/观星/数据/闲聊）。异步 ainvoke + AsyncRedisSaver 持久化。"""
-    graph = await _get_multiagent(request)
     request_id = uuid.uuid4().hex
     # 为下游日志绑定本轮请求和会话 ID。
     token = bind_log_context(request_id, req.thread_id)
     try:
-        async with asyncio.timeout(settings.answer_deadline_seconds), _gate(request), ask_slot(request.app):
-            result = await graph.ainvoke(
-                {"request": req.request, "user_id": settings.user_id,
-                 "request_id": request_id, "thread_id": req.thread_id},
-                config={
-                    "configurable": {"thread_id": req.thread_id},
-                    "metadata": {
-                        "thread_id": req.thread_id,
-                        "user_id": settings.user_id,
-                        "request": req.request[:200],
-                    },
-                },
-                durability=DURABILITY,
-            )
+        async with asyncio.timeout(settings.answer_deadline_seconds), _gate(request):
+            graph = await _get_multiagent(request)
+            turn, config = build_turn_input(req.request, req.thread_id, request_id, req.history)
+            async with thread_slot(request.app, req.thread_id, shared=shared_checkpoint()):
+                async with ask_slot(request.app), staged_turn(graph):
+                    result = await graph.ainvoke(turn, config=config, durability=DURABILITY)
+    except ThreadBusy:
+        raise HTTPException(status_code=409, detail=_THREAD_BUSY) from None
     except TimeoutError:
         logger.warning("[ask] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
         raise HTTPException(status_code=504, detail="回答超时，已中止本轮") from None
@@ -88,7 +84,7 @@ async def ask(req: AskRequest, request: Request):
         raise
     finally:
         reset_log_context(token)
-        schedule_prune(req.thread_id)
+    schedule_prune(req.thread_id, request.app)
     return AskResponse(
         route=result["next"],
         answer=format_review(
@@ -100,48 +96,76 @@ async def ask(req: AskRequest, request: Request):
     )
 
 
-@router.post("/stream", response_class=EventSourceResponse,
-             response_model_exclude_none=True, dependencies=[Depends(_no_store)])
-async def ask_stream(req: AskRequest, request: Request) -> AsyncIterator[AskEvent]:
-    """SSE 流式：按 thread_id 挂上下文，逐字推送 agent 回答。
-
-    线格式、空档里补 `: ping` 的心跳、`/docs` 里的流式契约都交给框架，
-    这里只产出事件；每个事件按 `AskEvent` 校验后再发。
-    """
+async def _produce_events(req: AskRequest, request: Request, queue: asyncio.Queue):
+    token = bind_log_context(uuid.uuid4().hex, req.thread_id)
+    terminal = None
     try:
-        graph = await _get_multiagent(request)
-        request_id = uuid.uuid4().hex
-        token = bind_log_context(request_id, req.thread_id)
-        try:
-            async with asyncio.timeout(settings.answer_deadline_seconds), _gate(request), ask_slot(request.app):
-                async with aclosing(
-                    stream_answer(req.request, thread_id=req.thread_id, graph=graph)
-                ) as evs:
-                    async for ev in evs:
+        async with asyncio.timeout(settings.answer_deadline_seconds), _gate(request):
+            graph = await _get_multiagent(request)
+            history = {} if req.history is None else {"history": req.history}
+            async with thread_slot(request.app, req.thread_id, shared=shared_checkpoint()):
+                async with ask_slot(request.app), aclosing(
+                    stream_answer(req.request, thread_id=req.thread_id, graph=graph, **history)
+                ) as events:
+                    async for event in events:
                         if await request.is_disconnected():
-                            logger.info("[stream] 客户端断开，中断本轮（on_disconnect=cancel）")
-                            break
-                        yield ev
-        finally:
-            reset_log_context(token)
+                            return
+                        if event.get("done") or event.get("error"):
+                            terminal = event
+                        else:
+                            await queue.put(event)
+    except ThreadBusy:
+        await queue.put({"error": _THREAD_BUSY})
     except TimeoutError:
         logger.warning("[stream] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
-        yield {"error": "回答超时，已中止本轮"}
-    except (CheckpointUnavailable, RedisConnectionError, RedisTimeoutError):
-        yield {"error": "会话存储暂不可用，请稍后重试"}
+        await queue.put({"error": "回答超时，已中止本轮"})
     except Exception as exc:
         if is_storage_unavailable(exc):
-            yield {"error": "会话存储暂不可用，请稍后重试"}
+            await queue.put({"error": "会话存储暂不可用，请稍后重试"})
         else:
-            yield {"error": str(exc)}
+            await queue.put({"error": str(exc)})
+    else:
+        if terminal is not None:
+            if terminal.get("done"):
+                schedule_prune(req.thread_id, request.app)
+            await queue.put(terminal)
     finally:
-        schedule_prune(req.thread_id)
+        reset_log_context(token)
+
+
+async def _stream_queue(req: AskRequest, request: Request):
+    # Tie graph ownership to request teardown, even if FastAPI's SSE producer
+    # is cancelled while sending a frame and the iterator is suspended.
+    queue = asyncio.Queue(maxsize=1)
+
+    async def produce():
+        await _produce_events(req, request, queue)
+        await queue.put(None)
+
+    producer = asyncio.create_task(produce())
+    try:
+        yield queue
+    finally:
+        with CancelScope(shield=True):
+            producer.cancel()
+            await asyncio.gather(producer, return_exceptions=True)
+
+
+@router.post("/stream", response_class=EventSourceResponse,
+             response_model_exclude_none=True, dependencies=[Depends(_no_store)])
+async def ask_stream(events: asyncio.Queue = Depends(_stream_queue)) -> AsyncIterator[AskEvent]:
+    """逐字推送回答，线格式、心跳与事件校验由 FastAPI 处理。"""
+    while (event := await events.get()) is not None:
+        yield event
 
 
 @router.delete("/threads/{thread_id}")
-async def delete_session(thread_id: str):
+async def delete_session(thread_id: str, request: Request):
     """删除某会话：清掉 Redis checkpoint（前端删除会话时调用）。"""
-    ok = await delete_thread(thread_id)
+    try:
+        ok = await delete_thread(thread_id, app=request.app)
+    except ThreadBusy:
+        raise HTTPException(status_code=409, detail=_THREAD_BUSY) from None
     return {"ok": ok, "thread_id": thread_id}
 
 

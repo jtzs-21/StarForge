@@ -7,11 +7,15 @@ import math
 import threading
 import uuid
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 
+from anyio import CancelScope
+from langgraph.checkpoint.redis.util import to_storage_safe_id
 from redis.asyncio import Redis as AsyncRedis
 
 from starforge.config import settings
 from starforge.core.cache_metrics import observe
+from starforge.core.errors import CheckpointUnavailable
 from starforge.core.redis_runtime import coordination_error, connection_args, get_coordination_redis
 
 logger = logging.getLogger(__name__)
@@ -25,6 +29,109 @@ redis.call('ZADD', KEYS[1], now + tonumber(ARGV[2]), ARGV[3])
 redis.call('PEXPIRE', KEYS[1], ARGV[2])
 return 1
 """
+
+
+_RELEASE_THREAD = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+"""
+_RENEW_THREAD = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) end
+return 0
+"""
+_THREAD_LEASE_GRACE = 30
+_thread_renew = ContextVar("thread_renew", default=None)
+
+
+class ThreadBusy(RuntimeError):
+    """同一会话已有一个修改操作。"""
+
+
+def _async_coordination_client(app):
+    client = getattr(app.state, "coordination_redis", None)
+    if client is None:
+        client = app.state.coordination_redis = AsyncRedis.from_url(
+            settings.checkpoint_redis_url, **connection_args(),
+        )
+    return client
+
+
+@asynccontextmanager
+async def thread_slot(app, thread_id: str, *, shared: bool):
+    """互斥一条会话的回答、删除和压缩。Redis 不可用时拒绝写入。"""
+    if not shared:
+        active = getattr(app.state, "active_threads", None)
+        if active is None:
+            active = app.state.active_threads = set()
+        if thread_id in active:
+            raise ThreadBusy
+        active.add(thread_id)
+        try:
+            yield
+        finally:
+            active.remove(thread_id)
+        return
+
+    # 使用 checkpoint 实例和固定前缀，缓存命名空间与开关不影响会话互斥。
+    storage_id = to_storage_safe_id(thread_id)
+    key = "starforge:checkpoint:lease:thread:" + hashlib.sha256(storage_id.encode()).hexdigest()
+    token = uuid.uuid4().hex
+    lease_ms = math.ceil((settings.answer_deadline_seconds + _THREAD_LEASE_GRACE) * 1000)
+    client = _async_coordination_client(app)
+    lease_possible = True
+
+    async def renew():
+        if not await client.eval(_RENEW_THREAD, 1, key, token, lease_ms):
+            raise CheckpointUnavailable("会话修改租约已失效，请稍后重试")
+
+    try:
+        try:
+            lease_possible = bool(await client.set(key, token, nx=True, px=lease_ms))
+        except Exception as exc:
+            raise CheckpointUnavailable("无法取得会话修改租约，请稍后重试") from exc
+        if not lease_possible:
+            raise ThreadBusy
+        scope = _thread_renew.set(renew)
+        try:
+            yield
+        finally:
+            _thread_renew.reset(scope)
+    finally:
+        # 即使客户端在收到 SET 响应前被取消，也只清自己的租约。
+        if lease_possible:
+            with CancelScope(shield=True):
+                try:
+                    async with asyncio.timeout(settings.redis_cache_timeout):
+                        await client.eval(_RELEASE_THREAD, 1, key, token)
+                except Exception:
+                    logger.warning("释放会话租约失败，等待自动过期", exc_info=True)
+
+
+async def finish_thread_write(write):
+    """续租后执行有界写入。若此时断开，先等写入收尾再释放租约。"""
+    async def run():
+        async with asyncio.timeout(_THREAD_LEASE_GRACE - 5):
+            renew = _thread_renew.get()
+            if renew is not None:
+                await renew()
+            return await write()
+
+    task = asyncio.create_task(run())
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with CancelScope(shield=True):
+            # asyncio 任务可能被重复 cancel；写入仍由自己的上界控制。
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+        if not task.cancelled():
+            task.exception()
+        raise
 
 
 @contextmanager
@@ -87,11 +194,7 @@ async def ask_slot(app):
     if not settings.redis_coordination_enabled:
         yield
         return
-    client = getattr(app.state, "coordination_redis", None)
-    if client is None:
-        client = app.state.coordination_redis = AsyncRedis.from_url(
-            settings.checkpoint_redis_url, **connection_args(),
-        )
+    client = _async_coordination_client(app)
     key = settings.redis_cache_namespace + ":lease:asks"
     token = uuid.uuid4().hex
     # 比整轮总预算多 30 秒，活跃请求不会因排队/执行时间而提前丢失容量。

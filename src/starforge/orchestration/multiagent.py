@@ -6,6 +6,8 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import aclosing
+from functools import partial
 from typing import Annotated
 
 from starforge.config import settings
@@ -29,6 +31,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.runnables import RunnableConfig
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.errors import NodeError
@@ -38,6 +41,7 @@ from pydantic import BaseModel, Field
 from typing_extensions import NotRequired
 
 from starforge.orchestration import jev_router
+from starforge.orchestration.checkpoint import TurnCheckpointer, staged_turn
 from starforge.orchestration.runcontext import TeamContext
 from starforge.orchestration.chatbot_model import session_title, with_session_title
 from starforge.orchestration.context import (
@@ -62,6 +66,7 @@ from starforge.orchestration.agents import (
     science_teacher_prompt,
 )
 from starforge.core.cache import qa_get, qa_set, semantic_get_stats
+from starforge.core.coordination import ThreadBusy, finish_thread_write, thread_slot
 from starforge.core.errors import CheckpointUnavailable
 from starforge.core.redis_runtime import connection_args
 from starforge.middleware.logger import (
@@ -92,6 +97,7 @@ from starforge.core.structured import (
 )
 from starforge.tools.calendar_tools import get_date_info
 from starforge.tools.contract import is_failure, wrap_untrusted, UNTRUSTED_NOTE
+from starforge.schemas.ask import HistoryMessage
 
 
 class AgentState(BaseModel):
@@ -155,6 +161,8 @@ def begin_turn_node(state: AgentState) -> dict:
         "answer": "",
         "review_pass": False,
         "review_comment": "",
+        "memory_hits": 0,
+        "memory_high": False,
         "save_type": "skip",
         "topic": "",
         "profiles": [],
@@ -1688,6 +1696,7 @@ def route_after_compose(state: AgentState) -> str:
 _async_checkpointer = None
 _checkpointer_lock = asyncio.Lock()
 _checkpoint_retry_at = 0.0
+_redis_saver_type = AsyncRedisSaver
 
 
 async def _close_saver(cp) -> None:
@@ -1746,14 +1755,21 @@ async def _get_async_checkpointer():
     return _async_checkpointer
 
 
-async def delete_thread(thread_id: str) -> bool:
+def shared_checkpoint() -> bool:
+    return settings.redis_coordination_enabled or isinstance(_async_checkpointer, _redis_saver_type)
+
+
+async def delete_thread(thread_id: str, app) -> bool:
     """删除某会话的持久 checkpoint；失败明确返回 False。"""
     try:
         cp = await _get_async_checkpointer()
         if hasattr(cp, "adelete_thread"):
-            await cp.adelete_thread(thread_id)
+            async with thread_slot(app, thread_id, shared=shared_checkpoint()):
+                await finish_thread_write(partial(cp.adelete_thread, thread_id))
             logger.info("已删除会话 checkpoint: %s", thread_id)
             return True
+    except (ThreadBusy, CheckpointUnavailable):
+        raise
     except Exception as exc:
         logger.warning("删除会话 checkpoint 失败: %s", exc)
     return False
@@ -1776,28 +1792,33 @@ async def close_checkpointer() -> None:
 _prune_tasks: set = set()
 
 
-async def _prune_bg(thread_id: str) -> None:
+async def _prune_bg(thread_id: str, app) -> None:
     cp = await _get_async_checkpointer()
-    if hasattr(cp, "aprune"):
-        await cp.aprune(
-            [thread_id],
-            strategy="keep_latest",
-            keep_last=settings.checkpoint_keep_last,
-        )
+    if getattr(type(cp), "aprune", BaseCheckpointSaver.aprune) is not BaseCheckpointSaver.aprune:
+        async with thread_slot(app, thread_id, shared=shared_checkpoint()):
+            await finish_thread_write(partial(
+                cp.aprune,
+                [thread_id],
+                strategy="keep_latest",
+                keep_last=settings.checkpoint_keep_last,
+            ))
 
 
-def schedule_prune(thread_id: str) -> None:
+def schedule_prune(thread_id: str, app) -> None:
     """每轮结束后在**后台**压一次该会话的检查点。不阻塞回答 —— 它是维护动作。"""
     async def _run():
         try:
-            await _prune_bg(thread_id)
+            await _prune_bg(thread_id, app)
+        except ThreadBusy:
+            pass
         except Exception as exc:
             logger.warning("压缩会话检查点失败(%s): %s", thread_id, exc)
 
     try:
-        task = asyncio.create_task(_run())
+        loop = asyncio.get_running_loop()
     except RuntimeError:
         return
+    task = loop.create_task(_run())
     _prune_tasks.add(task)
     task.add_done_callback(_prune_tasks.discard)
 
@@ -1886,8 +1907,25 @@ def _build_graph() -> StateGraph:
 async def build_multiagent(checkpointer=None):
     """构建异步图；默认使用持久 saver，测试可显式传入内存 saver。"""
     if checkpointer is None:
-        checkpointer = await _get_async_checkpointer()
+        checkpointer = TurnCheckpointer(await _get_async_checkpointer())
     return _build_graph().compile(checkpointer=checkpointer)
+
+
+def build_turn_input(request: str, thread_id: str, request_id: str,
+                     history: list[HistoryMessage] | None = None):
+    user_id = settings.user_id
+    turn = {"request": request, "thread_id": thread_id, "user_id": user_id, "request_id": request_id}
+    if history is not None:
+        labels = {"user": "用户", "assistant": "助手"}
+        turn.update(
+            conversation=Overwrite([f"{labels[message.role]}：{message.content}" for message in history]),
+            summary="", session_title="", session_title_source="",
+        )
+    config = {
+        "configurable": {"thread_id": thread_id},
+        "metadata": {"thread_id": thread_id, "user_id": user_id, "request": request[:200]},
+    }
+    return turn, config
 
 
 _DELTA_CHUNK = 120
@@ -1975,7 +2013,42 @@ def _tool_summary(name: str, content: str, ok: bool) -> str:
     return "完成"
 
 
-async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
+async def _stream_turn(graph, turn, config):
+    final = None
+    try:
+        async with staged_turn(graph):
+            async with aclosing(graph.astream(
+                turn, config=config, stream_mode=["messages", "custom", "checkpoints"],
+                subgraphs=True, durability=DURABILITY, version="v2",
+            )) as parts:
+                async for part in parts:
+                    if part["type"] == "checkpoints":
+                        if not part["ns"]:
+                            final = part["data"]
+                    else:
+                        yield part
+            values = dict(final["values"]) if final else {}
+            if (final is None or final["next"] or values.get("request_id") != turn["request_id"]
+                    or not str(values.get("answer") or "").strip()):
+                raise CheckpointUnavailable("本轮回答的最终状态不可用")
+
+        # The iterator has exited and the write completed. Read back this run's
+        # specific checkpoint before exposing the final state from the stream.
+        try:
+            saved = await graph.aget_state(final["config"])
+        except Exception as exc:
+            raise CheckpointUnavailable("读取本轮最终检查点失败") from exc
+        if saved.next or dict(saved.values or {}).get("request_id") != turn["request_id"]:
+            raise CheckpointUnavailable("本轮最终检查点与当前请求不符")
+    except CheckpointUnavailable as exc:
+        logger.warning("[stream] 确认本轮最终状态失败: %s", exc, exc_info=exc.__cause__ is not None)
+        yield {"type": "error", "ns": (), "data": "会话存储暂不可用，请稍后重试"}
+        return
+    yield {"type": "final", "ns": (), "data": values}
+
+
+async def stream_answer(request: str, thread_id: str = "web-1", graph=None, *,
+                        history: list[HistoryMessage] | None = None):
     """流式输出各专家的最终回答（async generator，供 SSE 端点用）。
 
     `request_id` 由 HTTP 入口 `bind_context()` 绑进日志上下文，这里直接取 ——
@@ -1983,6 +2056,16 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     """
 
     t0 = time.monotonic()
+    graph = graph or await build_multiagent()
+    request_id = bound_context().get("request_id") or uuid.uuid4().hex
+    turn, config = build_turn_input(request, thread_id, request_id, history)
+    async with aclosing(_stream_turn(graph, turn, config)) as parts:
+        async with aclosing(_answer_frames(parts, request, request_id, thread_id, t0)) as frames:
+            async for frame in frames:
+                yield frame
+
+
+async def _answer_frames(parts, request: str, request_id: str, thread_id: str, t0: float):
     _ttft_ms: float | None = None
 
     def _mark_ttft() -> None:
@@ -1993,17 +2076,6 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
             logger.info("[stream][request=%s][thread=%s] 服务端首字 %.2fs（请求：%s）",
                         request_id, display_thread(thread_id),
                         _ttft_ms / 1000, (request or "")[:24])
-
-    graph = graph or await build_multiagent()
-    user_id = settings.user_id
-    config = {
-        "configurable": {"thread_id": thread_id},
-        "metadata": {
-            "thread_id": thread_id,
-            "user_id": user_id,
-            "request": request[:200],
-        },
-    }
 
     _lead_done: set[str] = set()
     # 首段正文的暂存区（路径 → 已收到的字）：衬词先攒着，别让前端以为正文开始了。
@@ -2041,20 +2113,20 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
     if len(_split_queries(request)) > 1:
         _parts_announced = True
         yield {"status": "这个请求包含多个部分，正在依次处理…"}
-    request_id = bound_context().get("request_id") or uuid.uuid4().hex
-    async for part in graph.astream(
-        {"request": request, "user_id": user_id,
-         "request_id": request_id, "thread_id": thread_id},
-        config=config,
-        stream_mode=["messages", "custom"],
-        subgraphs=True,
-        durability=DURABILITY,
-        version="v2",
-    ):
+    _final = None
+    _final_error = None
+    async for part in parts:
         try:
             mode = part["type"]
             path = part["ns"]
             payload = part["data"]
+
+            if mode == "error":
+                _final_error = payload
+                continue
+            if mode == "final":
+                _final = payload
+                continue
 
             if mode == "custom":
                 kind = (payload or {}).get("progress")
@@ -2187,11 +2259,9 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None):
         _span = _take_tool_span(_k)
         if _span:
             yield {"tool_time": _span}
-    try:
-        _final = (await graph.aget_state(config)).values or {}
-    except Exception as exc:
-        logger.warning("读取评审结果失败（评语将不展示）: %s", exc)
-        _final = {}
+    if _final_error:
+        yield {"error": _final_error}
+        return
 
     if _ttft_ms is None:
         _answer = str(_final.get("answer") or "").strip()

@@ -1,8 +1,11 @@
 """评审只出建议，不打回研究员（research/teach/person 三条路由）。"""
 import asyncio
+import os
+import uuid
 from types import SimpleNamespace
 from typing import TypedDict
 
+import pytest
 from langchain_core.messages import AIMessage
 from langgraph.graph import END, START, StateGraph
 
@@ -11,6 +14,7 @@ from starforge.orchestration.multiagent import AgentState, reviewer_node
 
 class _State(TypedDict):
     request: str
+    request_id: str
     user_id: str
     answer: str
     review_pass: bool
@@ -103,13 +107,11 @@ def _build_review_graph(checkpointer, passed: bool):
     return g.compile(checkpointer=checkpointer)
 
 
-async def _async_saver():
+async def _async_saver(url):
     """生产同款 checkpointer。同步 InMemorySaver 会掩盖真实 bug：用同步 get_state()"""
     from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 
-    from starforge.config import settings
-
-    cp = AsyncRedisSaver(redis_url=settings.redis_url)
+    cp = AsyncRedisSaver(redis_url=url)
     await cp.setup()
     return cp
 
@@ -118,33 +120,28 @@ def test_trailing_delta_only_when_review_failed():
     """端到端：评审未通过→附加建议；通过→尾巴干净。"""
     from starforge.orchestration.multiagent import stream_answer
 
-    async def run_case(cp, passed: bool, tag: str) -> str:
+    url = os.getenv("STARFORGE_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("requires isolated Redis")
+    thread_ids = [f"test-review-{uuid.uuid4().hex}" for _ in range(2)]
+
+    async def run_case(cp, passed: bool, thread_id: str) -> str:
         g = _build_review_graph(cp, passed)
-        acc = ""
-        async for ev in stream_answer("测试问题", thread_id=f"u:{tag}", graph=g):
-            if ev.get("delta"):
-                acc += ev["delta"]
-        return acc
+        frames = [event async for event in stream_answer("测试问题", thread_id=thread_id, graph=g)]
+        assert frames[-1].get("done") is True, frames[-1]
+        return "".join(event.get("delta", "") for event in frames)
 
     async def main():
+        cp = await _async_saver(url)
         try:
-            cp = await _async_saver()
-        except Exception as exc:
-            import pytest
-            pytest.skip(f"Redis 不可用，跳过生产路径测试: {exc}")
-        try:
-            return (await run_case(cp, False, "t-fail"),
-                    await run_case(cp, True, "t-pass"))
+            return (await run_case(cp, False, thread_ids[0]),
+                    await run_case(cp, True, thread_ids[1]))
         finally:
-            # **必须清掉**。这里用的是**真的** Redis saver（为了测生产路径），
-            # 不清理的话每跑一次 pytest 就往生产库多写约 164 个检查点键、永不回收 ——
-            # 2026-09-20 排查 Redis 时清掉的那 2.5 万个"测试残留"，源头就是这里
-            # 和同类的几个测试。会话 id 是 `u:<tag>`，与 run_case 里传的一致。
-            for tag in ("t-fail", "t-pass"):
-                try:
-                    await cp.adelete_thread(f"u:{tag}")
-                except Exception:
-                    pass          # 清理失败不该让测试变红
+            try:
+                for thread_id in thread_ids:
+                    await cp.adelete_thread(thread_id)
+            finally:
+                await cp.__aexit__(None, None, None)
 
     failed, ok = asyncio.run(main())
 

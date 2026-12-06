@@ -130,7 +130,7 @@ def test_native_checkpoint_survives_close_and_reconnect(native, monkeypatch):
             assert await M.thread_exists(thread_id)
         finally:
             if M._async_checkpointer is not None:
-                await M.delete_thread(thread_id)
+                await M._async_checkpointer.adelete_thread(thread_id)
                 await M.close_checkpointer()
 
     asyncio.run(run())

@@ -54,7 +54,7 @@ function onKeydown(e: KeyboardEvent) {
 
 <template>
   <footer class="composer">
-    <div v-if="state.storageStatus !== 'ready'" class="storage-feedback" role="status">
+    <div v-if="state.storageStatus === 'loading' || state.storageStatus === 'unavailable'" class="storage-feedback" role="status">
       <span v-if="state.storageStatus === 'loading'">正在读取会话存储…</span>
       <template v-else>
         <span>无法读取会话存储，暂不能发送。</span>
@@ -63,8 +63,11 @@ function onKeydown(e: KeyboardEvent) {
     </div>
     <p v-if="state.storageNotice" class="storage-feedback" role="status">{{ state.storageNotice }}</p>
     <div v-if="state.unsaved[state.curId]" class="storage-feedback" role="status">
-      <span>此会话有未保存的更改，刷新前请重试保存。</span>
-      <button class="ghost-btn" :disabled="state.streamingThreadId === state.curId" @click="retrySessionSave(state.curId)">
+      <span v-if="state.storageStatus === 'outdated'">此会话有未保存的更改，请在刷新前复制要保留的内容。</span>
+      <span v-else-if="state.unsaved[state.curId] === 'unconfirmed'">此会话的保存结果尚未确认，请重试保存。</span>
+      <span v-else>此会话有未保存的更改，刷新前请重试保存。</span>
+      <button v-if="state.storageStatus === 'ready'" class="ghost-btn"
+              :disabled="state.streamingThreadId === state.curId" @click="retrySessionSave(state.curId)">
         重试保存
       </button>
     </div>

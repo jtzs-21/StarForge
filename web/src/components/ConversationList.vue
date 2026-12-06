@@ -143,7 +143,9 @@ async function onDelete(id: string, ev: Event) {
             </button>
             <span v-if="editingId !== s.id" class="item-meta">
               <span>{{ sessionTime(s) }}</span>
-              <span v-if="state.unsaved[s.id]" class="tag-expired">未保存</span>
+              <span v-if="state.unsaved[s.id]" class="tag-expired">
+                {{ state.unsaved[s.id] === 'unconfirmed' ? '待确认' : '未保存' }}
+              </span>
               <!-- 后端上下文已被 TTL 清掉：界面上历史还在，但 agent 不记得了 ——
                    不标出来的话用户要白问一句才发现。 -->
               <span

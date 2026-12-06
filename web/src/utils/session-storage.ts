@@ -10,12 +10,15 @@ const STORE_NAME = 'sessions'
 const OPEN_TIMEOUT_MS = 1500
 const TRANSACTION_TIMEOUT_MS = 3000
 
-export type SaveResult = 'committed' | 'deleted' | 'failed'
+export type SaveResult = 'committed' | 'verified-late' | 'deleted' | 'failed' | 'unconfirmed' | 'outdated'
 
 interface StoredSession {
   id: string
   data: string | null
+  writeId?: string
 }
+
+class TransactionTimeout extends Error {}
 
 function parse(raw: string | null): unknown {
   if (raw === null) return undefined
@@ -70,6 +73,11 @@ interface DatabaseOpen {
 }
 
 let connection: DatabaseOpen | undefined
+let onUpgrade: (() => void) | undefined
+
+export function onSessionStorageUpgrade(callback: () => void): void {
+  onUpgrade = callback
+}
 
 function startOpen(): DatabaseOpen {
   const attempt: DatabaseOpen = {
@@ -86,9 +94,10 @@ function startOpen(): DatabaseOpen {
           if (connection === attempt) connection = undefined
         }
         db.onclose = release
-        db.onversionchange = () => {
+        db.onversionchange = event => {
           db.close()
           release()
+          if (event.newVersion !== null && event.newVersion > db.version) onUpgrade?.()
         }
         resolve(db)
       }
@@ -118,7 +127,7 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       try { transaction.abort() } catch { /* 提交状态尚未收到确认 */ }
-      reject(new Error('会话存储事务超时'))
+      reject(new TransactionTimeout('会话存储事务超时'))
     }, TRANSACTION_TIMEOUT_MS)
     transaction.oncomplete = () => { clearTimeout(timer); resolve() }
     transaction.onabort = () => { clearTimeout(timer); reject(transaction.error) }
@@ -157,14 +166,48 @@ export async function isSessionDeleted(id: string): Promise<boolean> {
   return record?.data === null
 }
 
+/** 在读取墓碑的事务释放前启动请求。start 必须同步发起请求。 */
+export async function startUnlessDeleted<T>(id: string, start: () => T): Promise<T | null> {
+  if (wasDeletedInLegacyStorage(id)) return null
+  const db = await openDatabase()
+  const transaction = db.transaction(STORE_NAME, 'readonly')
+  const request = transaction.objectStore(STORE_NAME).get(id)
+  return new Promise((resolve, reject) => {
+    // 读取失败或超时后，迟到的回调也不可发出请求。
+    let waiting = true
+    void transactionDone(transaction).then(
+      () => {
+        if (!waiting) return
+        waiting = false
+        reject(new Error('未收到会话读取结果'))
+      },
+      error => { waiting = false; reject(error) },
+    )
+    request.onsuccess = () => {
+      if (!waiting) return
+      waiting = false
+      const record: StoredSession | undefined = request.result
+      try {
+        resolve(record?.data === null || wasDeletedInLegacyStorage(id) ? null : start())
+      } catch (error) {
+        reject(error)
+      }
+    }
+  })
+}
+
 export async function saveSession(session: Session): Promise<SaveResult> {
   const id = session.id
   if (wasDeletedInLegacyStorage(id)) return 'deleted'
+  let snapshot: StoredSession | undefined
   try {
     // 在等待数据库之前取快照。处理详情只保留在当前页面。
     const data = JSON.stringify({
       ...session, messages: session.messages.map(({ progress: _progress, ...message }) => message),
     })
+    const writeId = crypto.getRandomValues(new Uint32Array(4)).join('-')
+    const stored = { id, data, writeId }
+    snapshot = stored
     const db = await openDatabase()
     const transaction = db.transaction(STORE_NAME, 'readwrite')
     const store = transaction.objectStore(STORE_NAME)
@@ -174,11 +217,23 @@ export async function saveSession(session: Session): Promise<SaveResult> {
       const existing: StoredSession | undefined = request.result
       deleted = existing?.data === null
       // 删除检查与保存参加同一事务，迟到的写入无法覆盖删除记录。
-      if (!deleted) store.put({ id, data } satisfies StoredSession)
+      if (!deleted) store.put(stored)
     }
     await transactionDone(transaction)
     return deleted ? 'deleted' : 'committed'
-  } catch {
+  } catch (error) {
+    if ((error as DOMException | null)?.name === 'VersionError') return 'outdated'
+    if (error instanceof TransactionTimeout && snapshot) {
+      // 请求取消后仍可能已提交。只有该次写入的标识与内容同时匹配，才确认保存。
+      try {
+        const record: StoredSession | undefined = await readRecords(store => store.get(id))
+        if (record?.data === null) return 'deleted'
+        if (record?.writeId === snapshot.writeId && record?.data === snapshot.data) return 'verified-late'
+      } catch (readError) {
+        if ((readError as DOMException | null)?.name === 'VersionError') return 'outdated'
+      }
+      return 'unconfirmed'
+    }
     return 'failed'
   }
 }

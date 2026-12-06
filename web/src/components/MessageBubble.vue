@@ -15,7 +15,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'copy', index: number): void
   (e: 'regen', index: number): void
-  (e: 'resend', index: number, text: string, onCommitted: () => void): void
+  (e: 'resend', index: number, text: string, onCommitted: () => void, canStart: () => boolean): void
   (e: 'export-md', index: number): void
   (e: 'print', index: number): void
 }>()
@@ -40,17 +40,27 @@ const canAct = computed(() =>
 
 const editing = ref(false)
 const editText = ref('')
+let editorVersion = 0
 
 function startEdit(): void {
+  editorVersion++
   editText.value = props.message.content
   editing.value = true
 }
 
 function commitEdit(): void {
-  const v = editText.value.trim()
+  const draft = editText.value
+  const v = draft.trim()
   // 空文本当作取消：重发一条空提问没有意义，而后端也会拒
-  if (v && v !== props.message.content) emit('resend', props.index, v, () => { editing.value = false })
-  else editing.value = false
+  if (v && v !== props.message.content) {
+    const version = editorVersion
+    const sameEditor = () => editing.value && editorVersion === version
+    emit('resend', props.index, v, () => {
+      if (sameEditor() && editText.value === draft) editing.value = false
+    }, sameEditor)
+  } else {
+    cancelEdit()
+  }
 }
 
 function cancelEdit(): void {

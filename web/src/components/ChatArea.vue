@@ -5,7 +5,7 @@ import MessageBubble from './MessageBubble.vue'
 import ResponseProgress from './ResponseProgress.vue'
 import { canAnimate } from '../shell'
 import {
-  curSession, editAndResend, questionFor, regenerate, sessionTitle, state,
+  curSession, displayedMessages, editAndResend, questionFor, regenerate, sessionTitle, state,
 } from '../store'
 import { copyText } from '../utils/clipboard'
 import { buildReportMarkdown, downloadText, exportFilename, printAnswer } from '../utils/export'
@@ -15,7 +15,7 @@ const emit = defineEmits<{ (e: 'toggle-sidebar'): void }>()
 
 const scroller = ref<HTMLElement | null>(null)
 
-const messages = computed<Message[]>(() => curSession().messages)
+const messages = computed<Message[]>(displayedMessages)
 const streamingHere = computed(() => state.streaming && state.streamingThreadId === curSession().id)
 const shortId = computed(() => curSession().id.slice(0, 8))
 

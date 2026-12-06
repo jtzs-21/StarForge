@@ -1,9 +1,12 @@
 import { computed, reactive } from 'vue'
 import { askStream, deleteThread, threadsExist } from './api'
 import { emptyStats } from './types'
-import type { Message, Session } from './types'
+import type { Message, Session, StreamFrame } from './types'
 import { createProgress, finishProgress, updateProgress } from './utils/progress'
-import { deleteStoredSession, isSessionDeleted, loadSessions, saveSession } from './utils/session-storage'
+import {
+  deleteStoredSession, isSessionDeleted, loadSessions, onSessionStorageUpgrade, saveSession, startUnlessDeleted,
+} from './utils/session-storage'
+import type { SaveResult } from './utils/session-storage'
 
 const THREAD_KEY = 'starforge_thread'
 const MAX_SESSION_MESSAGES = 50
@@ -20,21 +23,30 @@ export const state = reactive({
   curId: sessionStorage.getItem(THREAD_KEY) || mkId(),
   streaming: false,
   streamingThreadId: '',
+  replacement: null as { threadId: string; messages: Message[] } | null,
   stopped: false,
   /** 当前这一轮是否已经收到过正文（没收够之前显示状态行而不是空气泡） */
   hasContent: false,
   /** 输入框与欢迎页示例共用的草稿。 */
   draft: '',
-  storageStatus: 'loading' as 'loading' | 'ready' | 'unavailable',
+  storageStatus: 'loading' as 'loading' | 'ready' | 'unavailable' | 'outdated',
   storageNotice: '',
-  unsaved: {} as Record<string, boolean>,
+  unsaved: {} as Record<string, true | 'unconfirmed'>,
   printIdx: null as number | null,
   /** 本地仍有消息但后端上下文已过期的会话 ID。 */
   expired: {} as Record<string, boolean>,
 })
 
 let abortC: AbortController | null = null
-let pendingQuestion: ReturnType<typeof saveSession> | undefined
+let pendingQuestion: Promise<unknown> | undefined
+const latestSaves = new Map<string, symbol>()
+
+function markStorageOutdated(): void {
+  state.storageStatus = 'outdated'
+  state.storageNotice = '会话数据库版本已更新，请保留草稿和未保存的内容后刷新页面。'
+}
+
+onSessionStorageUpgrade(markStorageOutdated)
 
 function trimMessages(messages: Message[]): void {
   if (messages.length > MAX_SESSION_MESSAGES) {
@@ -44,15 +56,22 @@ function trimMessages(messages: Message[]): void {
   }
 }
 
-async function persist(s: Session): Promise<void> {
+async function persist(s: Session, after?: Promise<unknown>): Promise<void> {
+  const save = Symbol()
+  latestSaves.set(s.id, save)
+  if (after) await after
+  if (latestSaves.get(s.id) !== save) return
   const result = await saveSession(s)
+  if (result === 'outdated') markStorageOutdated()
+  if (latestSaves.get(s.id) !== save) return
+  latestSaves.delete(s.id)
   if (result === 'deleted') {
     discardSession(s.id)
     state.storageNotice = '此会话已在另一标签页删除。'
-  } else if (result === 'failed' && state.sessions.includes(s)) {
-    state.unsaved[s.id] = true
-  } else {
+  } else if (result === 'committed' || result === 'verified-late') {
     delete state.unsaved[s.id]
+  } else {
+    state.unsaved[s.id] = result === 'unconfirmed' ? 'unconfirmed' : true
   }
 }
 
@@ -72,6 +91,11 @@ export function curSession(): Session {
   return state.sessions.find(s => s.id === state.curId) ?? emptyView
 }
 
+export function displayedMessages(): Message[] {
+  const s = curSession()
+  return state.replacement?.threadId === s.id ? state.replacement.messages : s.messages
+}
+
 export const sortedSessions = computed(() =>
   state.sessions.slice().sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)))
 
@@ -87,15 +111,17 @@ function setCurrent(id: string): void {
 let loadingSessions: Promise<void> | undefined
 
 export function reloadSessions(): Promise<void> {
-  if (state.storageStatus === 'ready') return Promise.resolve()
+  if (state.storageStatus === 'ready' || state.storageStatus === 'outdated') return Promise.resolve()
   if (!loadingSessions) {
     state.storageStatus = 'loading'
     state.storageNotice = ''
     loadingSessions = loadSessions().then(({ sessions, deletedIds }) => {
+      if (state.storageStatus === 'outdated') return
       state.sessions = sessions
       setCurrent(deletedIds.has(state.curId) ? sessions[0]?.id ?? mkId() : state.curId)
       state.storageStatus = 'ready'
     }).catch(error => {
+      if (state.storageStatus === 'outdated') return
       state.storageStatus = 'unavailable'
       if (error?.name === 'VersionError') {
         state.storageNotice = '会话数据库版本已更新，请保留草稿后刷新页面。'
@@ -124,6 +150,7 @@ export function newSession(): void {
 }
 
 function discardSession(id: string): void {
+  latestSaves.delete(id)
   state.sessions = state.sessions.filter(x => x.id !== id)
   delete state.expired[id]
   delete state.unsaved[id]
@@ -156,7 +183,7 @@ export function ask(text: string, appendUser = true, history?: Message[], onComm
   const s = curSession()
   const messages = s.messages.slice()
   if (appendUser) messages.push({ role: 'user', content: text, ts: Date.now() })
-  return runAsk(s, text, messages, history, onCommitted)
+  return runAsk(s, text, messages, { history, onAccepted: onCommitted })
 }
 
 function clearGeneration(): void {
@@ -167,54 +194,110 @@ function clearGeneration(): void {
   abortC = null
 }
 
+async function* startedFrames<T>(stream: AsyncGenerator<T>, first: Promise<IteratorResult<T>>): AsyncGenerator<T> {
+  const frame = await first
+  if (frame.done) return
+  try {
+    yield frame.value
+    yield* stream
+  } finally {
+    await stream.return(undefined)
+  }
+}
+
 async function runAsk(
-  s: Session, text: string, messages: Message[], history?: Message[], onCommitted?: () => void,
+  s: Session, text: string, messages: Message[],
+  options: { history?: Message[]; replacement?: boolean; onAccepted?: () => void; canStart?: () => boolean },
 ): Promise<void> {
   if (state.storageStatus !== 'ready' || state.streaming) return
   state.streaming = true
   state.streamingThreadId = s.id
   state.storageNotice = ''
-  abortC = new AbortController()
+  const controller = new AbortController()
+  abortC = controller
 
-  // 先保存候选时间线。提交失败时原消息与输入草稿仍可重试。
   trimMessages(messages)
   const ts = Date.now()
-  pendingQuestion = saveSession({ ...s, messages, ts })
-  const result = await pendingQuestion
+  let history = options.history
+  const prefix = history ?? messages.slice(0, -1)
+  if (history !== undefined || prefix.some(m => m.error || m.stopped)) {
+    history = []
+    for (let i = 0; i + 1 < prefix.length; i++) {
+      const user = prefix[i], assistant = prefix[i + 1]
+      if (user.role === 'user' && assistant.role === 'assistant' && !assistant.error && !assistant.stopped) {
+        history.push(user, assistant)
+        i++
+      }
+    }
+  }
+  async function prepare(): Promise<AsyncGenerator<StreamFrame> | SaveResult | 'unreadable' | undefined> {
+    // 普通追加先保存问题。编辑和重生成只在成功收尾后替换原时间线。
+    if (!options.replacement) {
+      const result = await saveSession({ ...s, messages, ts })
+      if (result !== 'committed') return result
+    }
+    try {
+      const frames = await startUnlessDeleted(s.id, () => {
+        if (state.storageStatus !== 'ready' || controller.signal.aborted || options.canStart?.() === false) {
+          return undefined
+        }
+        const stream = askStream(text, s.id, controller.signal, history?.map(({ role, content }) => ({ role, content })))
+        return startedFrames(stream, stream.next())
+      })
+      return frames === null ? 'deleted' : frames
+    } catch (error) {
+      return (error as DOMException | null)?.name === 'VersionError' ? 'outdated' : 'unreadable'
+    }
+  }
+  const preparation = prepare()
+  if (!options.replacement) pendingQuestion = preparation
+  const frames = await preparation
   pendingQuestion = undefined
-  if (result !== 'committed') {
+  if (!frames || typeof frames === 'string') {
     clearGeneration()
-    if (result === 'deleted') {
+    if (frames === 'deleted') {
       discardSession(s.id)
       state.storageNotice = '此会话已在另一标签页删除，提问未发送。'
-    } else {
-      state.storageNotice = '无法保存会话，提问未发送。请重试。'
+    } else if (frames === 'outdated') {
+      markStorageOutdated()
+    } else if (state.storageStatus === 'ready') {
+      if (frames === 'failed') state.storageNotice = '无法保存会话，提问未发送。请重试。'
+      if (frames === 'unreadable') state.storageNotice = '无法核验会话，提问未发送。请重试。'
+      if (frames === 'unconfirmed' || frames === 'verified-late') {
+        state.storageNotice = '保存确认超时，提问未发送。请重试。'
+      }
     }
     return
   }
-  s.messages = messages
-  s.ts = ts
-  delete state.unsaved[s.id]
-  onCommitted?.()
 
+  const timeline = reactive(messages)
+  if (options.replacement) state.replacement = { threadId: s.id, messages: timeline }
+  else {
+    s.messages = timeline
+    s.ts = ts
+    options.onAccepted?.()
+  }
   let completed = false
+  let autoTitle: string | undefined
+  let autoTitleSource: string | undefined
 
   // 首字计时包含检索与路由。
-  const st = s.stats
+  const st = options.replacement ? { ...s.stats } : s.stats
   const t0 = performance.now()
   let ttftSeen = false
   st.turns++
 
   // 从响应式会话读取占位消息，确保后续更新触发渲染。
-  const idx = s.messages.length
-  s.messages.push({ role: 'assistant', content: '', ts: Date.now(), progress: createProgress() })
-  const progress = s.messages[idx].progress!
+  const idx = timeline.length
+  timeline.push({ role: 'assistant', content: '', ts: Date.now(), progress: createProgress() })
+  const answer = timeline[idx]
+  const progress = answer.progress!
   let pendingText = ''
   let renderTimer: ReturnType<typeof setTimeout> | undefined
   function flushText(): void {
     if (renderTimer !== undefined) clearTimeout(renderTimer)
     renderTimer = undefined
-    if (pendingText) s.messages[idx].content += pendingText
+    if (pendingText) answer.content += pendingText
     pendingText = ''
   }
 
@@ -230,25 +313,13 @@ async function runAsk(
     const step = Math.max(4, Math.ceil(rest.length / 40))
     for (let i = 0; i < rest.length; i += step) {
       if (abortC?.signal.aborted || state.stopped) break
-      s.messages[idx].content += rest.slice(i, i + step)
+      answer.content += rest.slice(i, i + step)
       await new Promise(r => setTimeout(r, 16))
     }
   }
 
   try {
-    const prefix = history ?? s.messages.slice(0, idx - 1)
-    if (history !== undefined || prefix.some(m => m.error || m.stopped)) {
-      history = []
-      for (let i = 0; i + 1 < prefix.length; i++) {
-        const user = prefix[i], assistant = prefix[i + 1]
-        if (user.role === 'user' && assistant.role === 'assistant' && !assistant.error && !assistant.stopped) {
-          history.push(user, assistant)
-          i++
-        }
-      }
-    }
-    for await (const f of askStream(text, s.id, abortC.signal,
-      history?.map(({ role, content }) => ({ role, content })))) {
+    for await (const f of frames) {
       updateProgress(progress, f)
       if (f.done) {
         flushText()
@@ -256,18 +327,18 @@ async function runAsk(
         state.hasContent = true
         // 以最终帧校正文案，剩余增量继续逐字显示。
         const target = f.answer
-        const shown = s.messages[idx].content
+        const shown = answer.content
         if (target.startsWith(shown)) {
           await typeOut(target.slice(shown.length))     // 常见：流了一半/全没流
         } else if (shown.length < target.length * 0.6) {
-          s.messages[idx].content = ''                   // 流的是中间稿：从头打
+          answer.content = ''                            // 流的是中间稿：从头打
           await typeOut(target)
         }
-        s.messages[idx].content = target                 // 兜底：最终一定一致
-        const first = s.messages.find(m => m.role === 'user')?.content
+        answer.content = target                          // 兜底：最终一定一致
+        const first = timeline.find(m => m.role === 'user')?.content
         if (f.title?.trim() && f.title.length <= 80 && f.title_source === first) {
-          s.autoTitle = f.title.trim()
-          s.autoTitleSource = first
+          autoTitle = f.title.trim()
+          autoTitleSource = first
         }
         state.hasContent = true
         completed = true
@@ -284,7 +355,7 @@ async function runAsk(
       if (f.reset) {
         flushText()
         // 正文重来，已执行的工具仍保留在处理详情中。
-        s.messages[idx].content = ''
+        answer.content = ''
         state.hasContent = false
       } else if (f.delta) {
         if (!ttftSeen) {          // 只记首个正文帧：均值要的是"多久见到第一个字"
@@ -297,7 +368,7 @@ async function runAsk(
         if (renderTimer === undefined) renderTimer = setTimeout(flushText, 32)
       } else if (f.notice) {
         state.hasContent = true
-        s.messages[idx].notice = f.notice
+        answer.notice = f.notice
       } else if (f.tool_time !== undefined) {
         st.toolMs += f.tool_time
       } else if (f.tool_result) {
@@ -305,28 +376,44 @@ async function runAsk(
         st.toolCalls++
       } else if (f.error) {
         state.hasContent = true
-        s.messages[idx].error = f.error
+        answer.error = f.error
       }
     }
     if (!state.hasContent) {
-      s.messages[idx].content = s.messages[idx].content || '（无返回内容）'
+      answer.content = answer.content || '（无返回内容）'
     }
   } catch (e) {
     // 在消息上记录中止或失败状态，切换会话时仍能对应原消息。
     if (state.stopped) {
-      s.messages[idx].stopped = true
+      answer.stopped = true
     } else {
-      s.messages[idx].error = (e as Error).message
+      answer.error = (e as Error).message
     }
   } finally {
     flushText()
-    finishProgress(progress, state.stopped ? 'stopped' : s.messages[idx].error || !completed ? 'error' : 'complete')
-    s.ts = Date.now()
-    // 成功完成后才清除检查点过期标记。
-    if (completed && !s.messages[idx]?.error) state.expired[s.id] = false
-    trimMessages(s.messages)
+    const successful = completed && !answer.error && !state.stopped
+    finishProgress(progress, state.stopped ? 'stopped' : successful ? 'complete' : 'error')
+    if (successful) {
+      if (options.replacement) {
+        s.messages = timeline
+        s.stats = st
+        options.onAccepted?.()
+      }
+      if (autoTitle) {
+        s.autoTitle = autoTitle
+        s.autoTitleSource = autoTitleSource
+      }
+      state.expired[s.id] = false
+    } else if (options.replacement && state.storageStatus === 'ready') {
+      state.storageNotice = answer.error || '本次修改未完成，原会话已保留。'
+    }
+    state.replacement = null
     clearGeneration()
-    await persist(s)
+    if (!options.replacement || successful) {
+      s.ts = Date.now()
+      trimMessages(s.messages)
+      await persist(s)
+    }
   }
 }
 
@@ -342,10 +429,10 @@ export function stop(): void {
  *
  * 编辑重发与重新生成都要先定位"这一轮问的是什么"，逻辑一样，只是起点不同。
  */
-function lastUserAtOrBefore(s: Session, at: number): number {
-  const from = Math.min(at, s.messages.length - 1)
+function lastUserAtOrBefore(messages: Message[], at: number): number {
+  const from = Math.min(at, messages.length - 1)
   for (let k = from; k >= 0; k--) {
-    if (s.messages[k].role === 'user') return k
+    if (messages[k].role === 'user') return k
   }
   return -1
 }
@@ -357,16 +444,16 @@ function lastUserAtOrBefore(s: Session, at: number): number {
  * 与 regenerate/editAndResend 是同一套，散成两份迟早会有一份改漏。
  */
 export function questionFor(idx: number): string {
-  const s = curSession()
-  const ui = lastUserAtOrBefore(s, idx)
-  return ui >= 0 ? s.messages[ui].content : ''
+  const messages = displayedMessages()
+  const ui = lastUserAtOrBefore(messages, idx)
+  return ui >= 0 ? messages[ui].content : ''
 }
 
 /** 重试最后一条问题：丢掉该轮已生成的回答，重发同一条问题。 */
 export async function retry(): Promise<void> {
   if (state.streaming) return
   const s = curSession()
-  const ui = lastUserAtOrBefore(s, s.messages.length - 1)
+  const ui = lastUserAtOrBefore(s.messages, s.messages.length - 1)
   if (ui < 0) return
   await regenerate(ui + 1)
 }
@@ -382,11 +469,11 @@ export async function retry(): Promise<void> {
 export async function regenerate(idx: number): Promise<void> {
   if (state.streaming) return
   const s = curSession()
-  const ui = lastUserAtOrBefore(s, idx)
+  const ui = lastUserAtOrBefore(s.messages, idx)
   if (ui < 0) return
   const text = s.messages[ui].content
   const history = s.messages.slice(0, ui)
-  await runAsk(s, text, s.messages.slice(0, ui + 1), history)
+  await runAsk(s, text, s.messages.slice(0, ui + 1), { history, replacement: true })
 }
 
 /**
@@ -395,14 +482,16 @@ export async function regenerate(idx: number): Promise<void> {
  * 同样是放弃这条时间线：`splice(idx)` 把这条问题和它后面的一切都丢掉，再用新文本重问。
  * 不去"原地替换内容然后重发第一轮之后的回答"——那会让中间几轮的问答对不上新问题。
  */
-export async function editAndResend(idx: number, text: string, onCommitted?: () => void): Promise<void> {
+export async function editAndResend(
+  idx: number, text: string, onCommitted?: () => void, canStart?: () => boolean,
+): Promise<void> {
   if (state.streaming) return
   const s = curSession()
   const at = Math.min(idx, s.messages.length - 1)
   if (at < 0 || s.messages[at]?.role !== 'user') return
   const history = s.messages.slice(0, at)
   const messages: Message[] = [...history, { role: 'user', content: text, ts: Date.now() }]
-  await runAsk(s, text, messages, history, onCommitted)
+  await runAsk(s, text, messages, { history, replacement: true, onAccepted: onCommitted, canStart })
 }
 
 /**
@@ -419,8 +508,7 @@ export async function renameSession(id: string, title: string): Promise<void> {
   if (t) s.title = t
   else delete s.title
   // 等待提问提交，避免重命名写回提问前的消息。
-  if (state.streamingThreadId === id) await pendingQuestion
-  if (state.sessions.includes(s)) await persist(s)
+  await persist(s, state.streamingThreadId === id ? pendingQuestion : undefined)
 }
 
 export async function retrySessionSave(id: string): Promise<void> {

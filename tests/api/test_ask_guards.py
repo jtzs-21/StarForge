@@ -55,7 +55,7 @@ class _Overlap:
 def _fake_stream(overlap=None, *, step=0.0, n=2, first_delay=0.0, hang_after=None):
     """造一个假的 `stream_answer`（异步生成器，形状与真的一致）。"""
 
-    async def _gen(request, thread_id="web-1", graph=None):
+    async def _gen(request, thread_id="web-1", graph=None, *, on_commit=None):
         if overlap is not None:
             overlap.enter()
         try:
@@ -81,7 +81,7 @@ def test_stream_passes_the_cached_graph_instead_of_rebuilding(monkeypatch, _stub
     """**回归闸**：流式端点必须复用进程级图单例，不能让它自己建图。"""
     seen = {}
 
-    async def _fake_stream(request, thread_id="web-1", graph=None):
+    async def _fake_stream(request, thread_id="web-1", graph=None, *, on_commit=None):
         seen["graph"] = graph
         yield {"delta": "块0"}
 
@@ -253,7 +253,7 @@ def test_client_cancel_closes_the_upstream_generator(monkeypatch):
     """客户端断开要真的把上游生成器收掉，否则这一轮会一直烧到墙钟上界。"""
     closed = []
 
-    async def _hanging(request, thread_id="web-1", graph=None):
+    async def _hanging(request, thread_id="web-1", graph=None, *, on_commit=None):
         try:
             await asyncio.sleep(30.0)   # 一直不产出，模拟模型卡住
             yield {"delta": "块0"}

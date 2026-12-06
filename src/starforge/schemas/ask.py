@@ -73,6 +73,7 @@ class AskEvent(BaseModel):
     reset: str | None = Field(None, description="作废已显示的正文，重来")
     notice: str | None = Field(None, description="附注")
     error: str | None = Field(None, description="本轮错误；前端收到即停止")
+    outcome: Literal["uncommitted", "unknown", "committed"] | None = Field(None, description="错误时的会话提交状态")
     answer: str | None = Field(None, description="最终回答（随 done 帧发出）")
     request_id: str | None = Field(None, description="本轮请求 id")
     title: str | None = Field(None, description="首次回答生成的会话标题")

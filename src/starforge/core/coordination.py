@@ -77,6 +77,24 @@ def _async_coordination_client(app):
     return client
 
 
+async def _settle_task(task):
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with CancelScope(shield=True):
+            # Repeated cancellation must not interrupt bounded Redis cleanup.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+        if not task.cancelled():
+            task.exception()
+        raise
+
+
 @asynccontextmanager
 async def thread_slot(app, thread_id: str, *, shared: bool, answer_timeout=None):
     """互斥一条会话的回答、删除和压缩。Redis 不可用时拒绝写入。"""
@@ -131,12 +149,14 @@ async def thread_slot(app, thread_id: str, *, shared: bool, answer_timeout=None)
     finally:
         # 即使客户端在收到 SET 响应前被取消，也只清自己的租约。
         if lease_possible:
-            with CancelScope(shield=True):
+            async def release():
                 try:
                     async with asyncio.timeout(settings.redis_cache_timeout):
                         await client.eval(_RELEASE_THREAD, 1, key, token)
                 except Exception:
                     logger.warning("释放会话租约失败，等待自动过期", exc_info=True)
+
+            await _settle_task(asyncio.create_task(release()))
 
 
 async def finish_thread_write(write, *, atomic=False):
@@ -162,21 +182,7 @@ async def finish_thread_write(write, *, atomic=False):
     task = asyncio.create_task(run())
     _thread_writes.add(task)
     task.add_done_callback(_thread_writes.discard)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        with CancelScope(shield=True):
-            # asyncio 任务可能被重复 cancel；写入仍由自己的上界控制。
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
-        if not task.cancelled():
-            task.exception()
-        raise
+    return await _settle_task(task)
 
 
 async def drain_thread_writes():
@@ -272,11 +278,14 @@ async def ask_slot(app):
     finally:
         # 超时/取消可能发生在服务端提交后、客户端收到回复前，仍要清自己的 token。
         if lease_possible:
-            try:
-                async with asyncio.timeout(settings.redis_cache_timeout):
-                    await client.zrem(key, token)
-            except Exception as exc:
-                coordination_error(exc)
+            async def release():
+                try:
+                    async with asyncio.timeout(settings.redis_cache_timeout):
+                        await client.zrem(key, token)
+                except Exception as exc:
+                    coordination_error(exc)
+
+            await _settle_task(asyncio.create_task(release()))
 
 
 async def close_coordination(app) -> None:

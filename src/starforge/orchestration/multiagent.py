@@ -5,6 +5,7 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing
 from functools import partial
@@ -2015,8 +2016,9 @@ def _tool_summary(name: str, content: str, ok: bool) -> str:
     return "完成"
 
 
-async def _stream_turn(graph, turn, config):
+async def _stream_turn(graph, turn, config, on_commit=None):
     final = None
+    unverified_publication = False
     try:
         async with staged_turn(graph) as stage:
             async with aclosing(graph.astream(
@@ -2029,6 +2031,7 @@ async def _stream_turn(graph, turn, config):
                             final = part["data"]
                     else:
                         yield part
+            unverified_publication = stage is None
             values = dict(final["values"]) if final else {}
             if (final is None or final["next"] or values.get("request_id") != turn["request_id"]
                     or not str(values.get("answer") or "").strip()):
@@ -2050,13 +2053,20 @@ async def _stream_turn(graph, turn, config):
         return
     except CheckpointUnavailable as exc:
         logger.warning("[stream] 确认本轮最终状态失败: %s", exc, exc_info=exc.__cause__ is not None)
-        yield {"type": "error", "ns": (), "data": {"error": "会话存储暂不可用，请稍后重试"}}
+        yield {"type": "error", "ns": (), "data": {
+            "error": "会话存储暂不可用，请稍后重试",
+            "outcome": "unknown" if unverified_publication else "uncommitted",
+            "request_id": turn["request_id"],
+        }}
         return
+    if on_commit is not None:
+        await on_commit()
     yield {"type": "final", "ns": (), "data": values}
 
 
 async def stream_answer(request: str, thread_id: str = "web-1", graph=None, *,
-                        history: list[HistoryMessage] | None = None):
+                        history: list[HistoryMessage] | None = None,
+                        on_commit: Callable[[], Awaitable[None]] | None = None):
     """流式输出各专家的最终回答（async generator，供 SSE 端点用）。
 
     `request_id` 由 HTTP 入口 `bind_context()` 绑进日志上下文，这里直接取 ——
@@ -2067,7 +2077,7 @@ async def stream_answer(request: str, thread_id: str = "web-1", graph=None, *,
     graph = graph or await build_multiagent()
     request_id = bound_context().get("request_id") or uuid.uuid4().hex
     turn, config = build_turn_input(request, thread_id, request_id, history)
-    async with aclosing(_stream_turn(graph, turn, config)) as parts:
+    async with aclosing(_stream_turn(graph, turn, config, on_commit)) as parts:
         async with aclosing(_answer_frames(parts, request, request_id, thread_id, t0)) as frames:
             async for frame in frames:
                 yield frame

@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue'
-import { askStream, deleteThread, threadsExist } from './api'
+import { AskRejected, askStream, deleteThread, threadsExist } from './api'
 import { emptyStats } from './types'
 import type { Message, Session } from './types'
 import { createProgress, finishProgress, updateProgress } from './utils/progress'
@@ -175,8 +175,9 @@ async function runAsk(text: string, options: {
   const prefix = explicitHistory ?? (replaceAt !== undefined
     ? s.messages.slice(0, replaceAt) : appendUser ? s.messages : s.messages.slice(0, -1))
   const replayKey = pendingReplayKey(s.id)
+  const replayWasPending = sessionStorage.getItem(replayKey) !== null
   const history = explicitHistory !== undefined || replaceAt !== undefined
-    || sessionStorage.getItem(replayKey) || prefix.some(m => m.error || m.stopped)
+    || replayWasPending || prefix.some(m => m.error || m.stopped)
     ? replayHistory(prefix) : undefined
   const question: Message = reuseQuestion && replaceAt !== undefined
     ? s.messages[replaceAt] : { role: 'user', content: text, ts: Date.now() }
@@ -190,13 +191,14 @@ async function runAsk(text: string, options: {
     state.replacement = { threadId: s.id, messages: [...prefix, question] }
     // A disconnect can lose the commit acknowledgement. The next request
     // should replay the retained timeline, including after a reload.
-    sessionStorage.setItem(replayKey, '1')
+    if (!replayWasPending) sessionStorage.setItem(replayKey, '1')
   }
   const messages = state.replacement?.messages ?? s.messages
 
   state.streaming = true
   state.streamingThreadId = s.id
   let completed = false
+  let definitelyRejected = false
   state.stopped = false
   state.hasContent = false
 
@@ -296,12 +298,14 @@ async function runAsk(text: string, options: {
       } else if (f.error) {
         state.hasContent = true
         messages[idx].error = f.error
+        definitelyRejected = f.outcome === 'uncommitted'
       }
     }
     if (!state.hasContent) {
       messages[idx].content = messages[idx].content || '（无返回内容）'
     }
   } catch (e) {
+    definitelyRejected = e instanceof AskRejected
     // 在消息上记录中止或失败状态，切换会话时仍能对应原消息。
     if (state.stopped) {
       messages[idx].stopped = true
@@ -317,6 +321,7 @@ async function runAsk(text: string, options: {
         s.messages.splice(0, s.messages.length, ...messages)
         s.stats = st
       } else {
+        if (definitelyRejected && !replayWasPending) sessionStorage.removeItem(replayKey)
         state.askError = answer.error || '本次修改未完成，已保留原会话'
         state.askErrorThreadId = s.id
         state.askPartial = answer.content

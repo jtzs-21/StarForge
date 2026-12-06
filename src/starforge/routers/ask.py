@@ -2,7 +2,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 
 from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -102,38 +102,57 @@ async def ask(req: AskRequest, request: Request):
 
 
 async def _produce_events(req: AskRequest, request: Request, queue: asyncio.Queue):
-    token = bind_log_context(uuid.uuid4().hex, req.thread_id)
+    request_id = uuid.uuid4().hex
+    token = bind_log_context(request_id, req.thread_id)
     terminal = None
+    committed = False
     try:
-        async with asyncio.timeout(settings.answer_deadline_seconds) as deadline, _gate(request):
+        async with AsyncExitStack() as execution:
+            deadline = await execution.enter_async_context(asyncio.timeout(settings.answer_deadline_seconds))
+            await execution.enter_async_context(_gate(request))
             graph = await _get_multiagent(request)
             history = {} if req.history is None else {"history": req.history}
-            async with thread_slot(request.app, req.thread_id, shared=shared_checkpoint(), answer_timeout=deadline):
-                async with ask_slot(request.app), aclosing(
-                    stream_answer(req.request, thread_id=req.thread_id, graph=graph, **history)
-                ) as events:
-                    async for event in events:
-                        if await request.is_disconnected():
-                            return
-                        if event.get("done") or event.get("error"):
-                            terminal = event
-                        else:
-                            await queue.put(event)
+            await execution.enter_async_context(thread_slot(
+                request.app, req.thread_id, shared=shared_checkpoint(), answer_timeout=deadline,
+            ))
+            await execution.enter_async_context(ask_slot(request.app))
+
+            async def on_commit():
+                nonlocal committed
+                committed = True
+                # The graph has published its checkpoint. Final body frames
+                # may wait on the client without holding any execution slots.
+                await execution.aclose()
+                schedule_prune(req.thread_id, request.app)
+
+            async with aclosing(stream_answer(
+                req.request, thread_id=req.thread_id, graph=graph, on_commit=on_commit, **history,
+            )) as events:
+                async for event in events:
+                    if await request.is_disconnected():
+                        return
+                    if event.get("done") or event.get("error"):
+                        terminal = event
+                    else:
+                        await queue.put(event)
     except ThreadBusy:
-        await queue.put({"error": _THREAD_BUSY})
-    except TimeoutError:
-        logger.warning("[stream] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
-        await queue.put({"error": "回答超时，已中止本轮"})
+        await queue.put({"error": _THREAD_BUSY, "outcome": "uncommitted"})
+    except CheckpointOutcomeUnknown as exc:
+        await queue.put({"error": str(exc), "outcome": "unknown", "request_id": exc.request_id})
     except Exception as exc:
-        if is_storage_unavailable(exc):
-            await queue.put({"error": "会话存储暂不可用，请稍后重试"})
+        if committed:
+            logger.exception("[stream] 已提交的本轮未完整发送")
+            await queue.put({"error": "本轮已保存，回答未完整送达", "outcome": "committed", "request_id": request_id})
+        elif isinstance(exc, TimeoutError):
+            logger.warning("[stream] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
+            await queue.put({"error": "回答超时，已中止本轮", "outcome": "uncommitted"})
+        elif is_storage_unavailable(exc):
+            await queue.put({"error": "会话存储暂不可用，请稍后重试", "outcome": "uncommitted"})
         else:
             logger.exception("[stream] 本轮执行失败")
             await queue.put({"error": "服务器内部错误，请稍后重试"})
     else:
         if terminal is not None:
-            if terminal.get("done"):
-                schedule_prune(req.thread_id, request.app)
             await queue.put(terminal)
     finally:
         reset_log_context(token)

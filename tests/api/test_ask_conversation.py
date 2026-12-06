@@ -6,6 +6,7 @@ from functools import partial
 
 import httpx
 import pytest
+from anyio import BrokenResourceError
 from fastapi import FastAPI
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langgraph.checkpoint.memory import InMemorySaver
@@ -51,7 +52,7 @@ def conversation_app(monkeypatch):
             if wait is not None:
                 await wait(state)
             return {
-                "answer": json.dumps({
+                "answer": "完整答复。" * 1200 if state.request == "慢发送" else json.dumps({
                     "history": state.conversation, "summary": state.summary,
                     "previous_answer": state.answer, "title": state.session_title,
                 }, ensure_ascii=False),
@@ -547,7 +548,9 @@ def test_native_commit_result_matches_durable_head(native_session, monkeypatch, 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mutation", ["publish", "publish_after_delete", "delete", "prune"])
+@pytest.mark.parametrize("mutation", [
+    "publish", "publish_after_delete", "publish_after_expiry", "publish_after_head_expiry", "delete", "prune",
+])
 def test_native_stale_mutation_cannot_overwrite_or_remove_a_new_commit(native_session, monkeypatch, mutation):
     setup, saver, thread_id = native_session
 
@@ -570,11 +573,12 @@ def test_native_stale_mutation_cannot_overwrite_or_remove_a_new_commit(native_se
 
             try:
                 async with _client() as first, _client(newer_app) as newer:
-                    for question in ("原问题", "第二轮", "第三轮"):
-                        seed = await first.post("/api/ask", json={"request": question, "thread_id": thread_id})
-                        assert seed.status_code == 200, seed.text
+                    if mutation != "publish_after_expiry":
+                        for question in ("原问题", "第二轮", "第三轮"):
+                            seed = await first.post("/api/ask", json={"request": question, "thread_id": thread_id})
+                            assert seed.status_code == 200, seed.text
                     monkeypatch.setattr(saver._redis, "eval", delay)
-                    if mutation in ("publish", "publish_after_delete"):
+                    if mutation.startswith("publish"):
                         stale = first.post("/api/ask", json={"request": "旧写入", "thread_id": thread_id, "history": []})
                     elif mutation == "delete":
                         stale = first.delete(f"/api/ask/threads/{thread_id}")
@@ -584,12 +588,30 @@ def test_native_stale_mutation_cannot_overwrite_or_remove_a_new_commit(native_se
                     async with asyncio.timeout(8):
                         try:
                             await entered.wait()
-                            if mutation != "prune":
+                            if mutation == "publish_after_head_expiry":
+                                assert await saver._redis.exists(R.thread_lease_key(thread_id))
+                                key = R.latest_key(saver, thread_id)
+                                previous = await saver.aget_tuple(_config(thread_id))
+                                assert await saver._redis.pexpire(key, 20)
+                                while await saver._redis.exists(key):
+                                    await asyncio.sleep(0.01)
+                            elif mutation != "prune":
                                 assert await saver._redis.delete(R.thread_lease_key(thread_id)) == 1
-                            if mutation == "publish_after_delete":
+                            if mutation == "publish_after_expiry":
+                                turn = await newer.post("/api/ask", json={"request": "新提交", "thread_id": thread_id})
+                                assert turn.status_code == 200, turn.text
+                            if mutation in ("publish_after_delete", "publish_after_expiry"):
                                 deleted = await newer.delete(f"/api/ask/threads/{thread_id}")
                                 assert deleted.json().get("ok"), deleted.text
-                            else:
+                                if mutation == "publish_after_expiry":
+                                    key = R.latest_key(saver, thread_id)
+                                    assert await saver._redis.pexpire(key, 20)
+                                    while await saver._redis.exists(key):
+                                        await asyncio.sleep(0.01)
+                                    # The original head was also absent. The
+                                    # old lease must still prevent publication.
+                                    assert not await M.thread_exists(thread_id)
+                            elif mutation != "publish_after_head_expiry":
                                 turn = await newer.post("/api/ask", json={"request": "新提交", "thread_id": thread_id})
                                 assert turn.status_code == 200, turn.text
                         finally:
@@ -597,10 +619,14 @@ def test_native_stale_mutation_cannot_overwrite_or_remove_a_new_commit(native_se
                         result = await pending
                     if mutation != "prune":
                         assert result.status_code == 503, result.text
-                    if mutation == "publish_after_delete":
+                    if mutation in ("publish_after_delete", "publish_after_expiry"):
                         assert not await M.thread_exists(thread_id)
                         fresh = await newer.post("/api/ask", json={"request": "重新开始", "thread_id": thread_id})
                         assert json.loads(fresh.json()["answer"])["history"] == []
+                    elif mutation == "publish_after_head_expiry":
+                        assert await R.read_head(saver, thread_id) == b""
+                        saved = await saver.aget_tuple(previous.config)
+                        assert saved.checkpoint["channel_values"]["request"] == "第三轮"
                     else:
                         state = (await saver.aget_tuple(_config(thread_id))).checkpoint["channel_values"]
                         assert state["request"] == "新提交"
@@ -687,5 +713,196 @@ def test_native_delete_reconciles_a_lost_acknowledgement(native_session, monkeyp
                 await saver._redis.delete(R.latest_key(saver, thread_id))
                 await saver.adelete_thread(thread_id)
                 await close_coordination(app)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_committed_sse_does_not_hold_capacity_while_asgi_send_is_blocked(native_session, monkeypatch, cancel):
+    setup, saver, thread_id = native_session
+
+    async def run():
+        async with saver:
+            await setup(saver=saver)
+            monkeypatch.setattr(settings, "max_concurrent_asks", 1)
+            monkeypatch.setattr(settings, "redis_coordination_enabled", True)
+            monkeypatch.setattr(settings, "answer_deadline_seconds", 0.75)
+            monkeypatch.setattr(settings, "redis_cache_namespace", thread_id)
+            stalled = asyncio.Event()
+            resume = asyncio.Event()
+            sent = bytearray()
+            request = json.dumps({"request": "慢发送", "thread_id": thread_id}).encode()
+            path = "/api/ask/stream"
+            scope = {
+                "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3" if cancel else "2.4"},
+                "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
+                "raw_path": path.encode(), "query_string": b"", "root_path": "",
+                "headers": [(b"content-type", b"application/json"), (b"host", b"test")],
+                "client": ("127.0.0.1", 12345), "server": ("test", 80),
+            }
+            receive_queue = asyncio.Queue()
+            receive_queue.put_nowait({"type": "http.request", "body": request, "more_body": False})
+
+            async def send(message):
+                if message["type"] == "http.response.body" and message.get("body"):
+                    stalled.set()
+                    await resume.wait()
+                    sent.extend(message["body"])
+
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            stream = asyncio.create_task(app(scope, receive_queue.get, send))
+            try:
+                async with _client() as client, asyncio.timeout(6):
+                    await stalled.wait()
+                    while (saved := await saver.aget_tuple(_config(thread_id))) is None:
+                        await asyncio.sleep(0.01)
+                    committed_id = saved.checkpoint["channel_values"]["request_id"]
+                    same = await client.post("/api/ask", json={"request": "同会话", "thread_id": thread_id})
+                    other = await client.post("/api/ask", json={"request": "另一会话", "thread_id": thread_id + "-other"})
+                    assert (same.status_code, other.status_code) == (200, 200), (same.text, other.text)
+                    assert not stream.done()
+                    assert not await saver._redis.exists(R.thread_lease_key(thread_id))
+                    assert not await saver._redis.zcard(thread_id + ":lease:asks")
+                    # Keep the transport paused beyond the generation deadline.
+                    await asyncio.sleep(max(started + settings.answer_deadline_seconds + 0.05 - loop.time(), 0))
+                    if cancel:
+                        receive_queue.put_nowait({"type": "http.disconnect"})
+                        try:
+                            await stream
+                        except* BrokenResourceError:
+                            # FastAPI may close the keepalive receiver before
+                            # its sender is cancelled when ASGI output stalls.
+                            pass
+                        assert not sent
+                        retry = await client.post("/api/ask", json={"request": "断开后继续", "thread_id": thread_id})
+                        assert json.loads(retry.json()["answer"])["history"][0] == "用户：慢发送"
+                    else:
+                        resume.set()
+                        await stream
+                        final = _frames(httpx.Response(200, content=bytes(sent)))[-1]
+                        assert final["done"] and final["request_id"] == committed_id
+                        assert "完整答复" in final["answer"]
+            finally:
+                resume.set()
+                if not stream.done():
+                    await asyncio.wait_for(stream, timeout=5)
+                for cleanup in (thread_id, thread_id + "-other"):
+                    await saver.adelete_thread(cleanup)
+                await close_coordination(app)
+
+    asyncio.run(run())
+
+
+def test_native_delete_does_not_hide_a_truncated_cleanup_plan(native_session, monkeypatch):
+    setup, saver, thread_id = native_session
+
+    async def run():
+        async with saver:
+            await setup(saver=saver)
+            search = saver.checkpoints_index.search
+
+            async def truncated(query):
+                result = await search(query)
+                result.total = len(result.docs) + 1
+                return result
+
+            try:
+                async with _client() as client:
+                    seed = await client.post("/api/ask", json={"request": "保留内容", "thread_id": thread_id})
+                    assert seed.status_code == 200, seed.text
+                    prior = await R.read_head(saver, thread_id)
+                    with monkeypatch.context() as patch:
+                        patch.setattr(saver.checkpoints_index, "search", truncated)
+                        deletion = await client.delete(f"/api/ask/threads/{thread_id}")
+                    assert deletion.status_code == 503, deletion.text
+                    assert await R.read_head(saver, thread_id) == prior
+                    assert await M.thread_exists(thread_id)
+            finally:
+                await saver.adelete_thread(thread_id)
+                await close_coordination(app)
+
+    asyncio.run(run())
+
+
+def test_native_delete_expires_receipt_and_does_not_make_one_for_nonexistent_threads(native_session):
+    setup, saver, thread_id = native_session
+
+    async def run():
+        async with saver:
+            await setup(saver=saver)
+            key = R.latest_key(saver, thread_id)
+            try:
+                async with _client() as client, asyncio.timeout(5):
+                    for _ in range(2):
+                        assert (await client.delete(f"/api/ask/threads/{thread_id}")).json().get("ok")
+                        assert await saver._redis.ttl(key) == -2
+                    seed = await client.post("/api/ask", json={"request": "待删除", "thread_id": thread_id})
+                    assert seed.status_code == 200
+                    assert (await client.delete(f"/api/ask/threads/{thread_id}")).json().get("ok")
+                    assert 0 < await saver._redis.pttl(key) <= 60_000
+                    receipt = await R.read_head(saver, thread_id)
+                    assert R.is_deleted_head(receipt)
+                    await saver._redis.pexpire(key, 100)
+                    assert (await client.delete(f"/api/ask/threads/{thread_id}")).json().get("ok")
+                    assert await saver._redis.pttl(key) <= 100
+                    while await saver._redis.exists(key):
+                        await asyncio.sleep(0.01)
+                    assert not await M.thread_exists(thread_id)
+                    assert (await client.delete(f"/api/ask/threads/{thread_id}")).json().get("ok")
+                    assert not await saver._redis.exists(key)
+                    fresh = await client.post("/api/ask", json={"request": "重新开始", "thread_id": thread_id})
+                    assert json.loads(fresh.json()["answer"])["history"] == []
+            finally:
+                await saver.adelete_thread(thread_id)
+                await saver._redis.delete(key)
+                await close_coordination(app)
+
+    asyncio.run(run())
+
+
+def test_disconnect_during_committed_sse_release_cleans_the_native_capacity_lease(native_session, monkeypatch):
+    setup, saver, thread_id = native_session
+
+    async def run():
+        from starforge.core import coordination
+
+        async with saver:
+            await setup(saver=saver)
+            monkeypatch.setattr(settings, "redis_coordination_enabled", True)
+            monkeypatch.setattr(settings, "max_concurrent_asks", 1)
+            monkeypatch.setattr(settings, "redis_cache_namespace", thread_id)
+            redis = coordination._async_coordination_client(app)
+            releasing = asyncio.Event()
+            resume = asyncio.Event()
+            zrem = redis.zrem
+
+            async def delay_zrem(*args):
+                releasing.set()
+                await resume.wait()
+                return await zrem(*args)
+
+            monkeypatch.setattr(redis, "zrem", delay_zrem)
+            try:
+                async with _client() as client, asyncio.timeout(6):
+                    stream = asyncio.create_task(client.post("/api/ask/stream", json={
+                        "request": "先保存", "thread_id": thread_id,
+                    }))
+                    try:
+                        await releasing.wait()
+                        assert await M.thread_exists(thread_id)
+                        stream.cancel()
+                        await asyncio.sleep(0)
+                    finally:
+                        resume.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await stream
+                    assert not await redis.zcard(thread_id + ":lease:asks")
+                    assert not await redis.exists(R.thread_lease_key(thread_id))
+                    reply = await client.post("/api/ask", json={"request": "继续", "thread_id": thread_id})
+                    assert json.loads(reply.json()["answer"])["history"][0] == "用户：先保存"
+            finally:
+                await close_coordination(app)
+                await saver.adelete_thread(thread_id)
 
     asyncio.run(run())

@@ -11,6 +11,7 @@ from starforge.core.coordination import current_thread_lease, finish_thread_writ
 from starforge.core.errors import CheckpointOutcomeUnknown, CheckpointUnavailable
 
 _DELETED = b"starforge-deleted:"
+_DELETE_RECEIPT_SECONDS = 60
 _CONNECTION_ERRORS = (RedisConnectionError, RedisTimeoutError)
 
 # KEYS: lease, SDK latest pointer, immutable checkpoint document.
@@ -42,7 +43,14 @@ _DELETE = """
 local head = redis.call('GET', KEYS[2]) or ''
 if head == ARGV[3] then return 1 end
 if redis.call('GET', KEYS[1]) ~= ARGV[1] or head ~= ARGV[2] then return 0 end
-redis.call('SET', KEYS[2], ARGV[3])
+if #KEYS == 2 then
+    if head == '' then return 1 end
+    if string.sub(head, 1, #ARGV[5]) == ARGV[5] then
+        if redis.call('TTL', KEYS[2]) == -1 then redis.call('EXPIRE', KEYS[2], ARGV[4]) end
+        return 1
+    end
+end
+redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[4])
 for i = 3, #KEYS do
     if KEYS[i] ~= KEYS[2] then redis.call('UNLINK', KEYS[i]) end
 end
@@ -105,6 +113,19 @@ class _DeletionCommands:
         return []
 
 
+class _CompleteDeletionIndex:
+    """Reject a truncated SDK delete plan before a short-lived receipt can hide it."""
+
+    def __init__(self, index):
+        self.index = index
+
+    async def search(self, query):
+        result = await self.index.search(query)
+        if result.total > len(result.docs):
+            raise CheckpointUnavailable("会话检查点超出单次清理范围，未执行删除")
+        return result
+
+
 async def _mutate(client, script, keys, args, request_id):
     try:
         async with asyncio.timeout(10):
@@ -164,13 +185,19 @@ async def delete_checkpoints(saver, thread_id):
     plan = _DeletionCommands()
     prepare = copy(saver)
     prepare._redis = plan
+    prepare.checkpoints_index = _CompleteDeletionIndex(saver.checkpoints_index)
+    prepare.checkpoint_writes_index = _CompleteDeletionIndex(saver.checkpoint_writes_index)
     await prepare.adelete_thread(thread_id)
+    if expected and not is_deleted_head(expected):
+        keys = {key.encode() if isinstance(key, str) else key for key in plan.keys}
+        if expected not in keys and await saver._redis.exists(expected):
+            raise CheckpointUnavailable("会话索引尚未包含当前检查点，请稍后重试")
     request_id = uuid.uuid4().hex
     tombstone = _DELETED + request_id.encode()
 
     async def delete():
         await _mutate(saver._redis, _DELETE, [lease.key, latest_key(saver, thread_id), *plan.keys],
-                      [lease.token, expected, tombstone], request_id)
+                      [lease.token, expected, tombstone, _DELETE_RECEIPT_SECONDS, _DELETED], request_id)
 
     await finish_thread_write(delete, atomic=True)
 

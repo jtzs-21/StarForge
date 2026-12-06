@@ -118,7 +118,7 @@ function makeStore(overrides = {}) {
     vue: { reactive: x => x, computed: fn => ({ get value() { return fn() } }) },
     './types': load('types.ts'),
     './utils/progress': load('utils/progress.ts'),
-    './api': { deleteThread: async () => {}, threadsExist: async () => ({}), ...overrides },
+    './api': { AskRejected: api.AskRejected, deleteThread: async () => {}, threadsExist: async () => ({}), ...overrides },
   })
 }
 
@@ -264,6 +264,56 @@ test('an incomplete edit replays the retained history on the next ordinary quest
   await store.editAndResend(0, '未确认的新问题')
   await store.ask('继续')
   assert.deepEqual(calls[1], original)
+})
+
+for (const status of [422, 409, 200]) {
+  test(`a definite rejection (${status}) keeps the old answer without forcing a history replay`, async () => {
+    const store = makeStore({ askStream: api.askStream })
+    const answer = '原始长回答'.repeat(7000)
+    const original = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: answer }]
+    store.curSession().messages = original.slice()
+    const fetch = globalThis.fetch
+    const requests = []
+    globalThis.fetch = async (_url, init) => {
+      requests.push(JSON.parse(init.body))
+      if (requests.length === 1) {
+        if (status === 200) return new Response('data: {"error":"明确拒绝","outcome":"uncommitted"}\n\n')
+        return Response.json({ message: '明确拒绝', detail: [
+          { loc: ['body', 'history'], type: 'history_too_long', msg: '明确拒绝历史' },
+        ] }, { status })
+      }
+      return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
+    }
+    try {
+      await store.editAndResend(0, '新提问')
+      assert.deepEqual(store.curSession().messages, original)
+      assert.match(store.state.askError, /明确拒绝/)
+      await store.ask('普通追问')
+      assert.equal('history' in requests[1], false)
+      assert.equal(store.curSession().messages[1].content, answer)
+    } finally { globalThis.fetch = fetch }
+  })
+}
+
+test('a typed uncommitted SSE preserves an earlier uncertain replay marker', async () => {
+  const store = makeStore({ askStream: api.askStream })
+  const answer = '原始长回答'.repeat(7000)
+  store.curSession().messages = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: answer }]
+  const fetch = globalThis.fetch
+  const requests = []
+  globalThis.fetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body))
+    if (requests.length === 1) return new Response('data: {"error":"未知","outcome":"unknown"}\n\n')
+    if (requests.length === 2) return new Response('data: {"error":"未提交","outcome":"uncommitted"}\n\n')
+    return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
+  }
+  try {
+    await store.editAndResend(0, '未确认')
+    await store.editAndResend(0, '已拒绝')
+    await store.ask('普通追问')
+    assert.match(requests[2].history[1].content, /省略/)
+    assert.equal(store.curSession().messages[1].content, answer)
+  } finally { globalThis.fetch = fetch }
 })
 
 test('preflight rejects an oversized legacy question without changing its timeline', async () => {

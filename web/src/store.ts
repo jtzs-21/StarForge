@@ -1,5 +1,5 @@
 import { computed, reactive } from 'vue'
-import { askStream, deleteThread, threadsExist } from './api'
+import { AskRejected, askStream, deleteThread, threadsExist } from './api'
 import { emptyStats } from './types'
 import type { Message, Session } from './types'
 import { createProgress, finishProgress, updateProgress } from './utils/progress'
@@ -7,6 +7,14 @@ import { createProgress, finishProgress, updateProgress } from './utils/progress
 const LS_KEY = 'starforge_sessions'
 const THREAD_KEY = 'starforge_thread'
 const MAX_SESSION_MESSAGES = 50
+// Match the AskRequest limits. JavaScript's string length counts UTF-16 units.
+export const MAX_QUESTION_CHARS = 32000
+const MAX_HISTORY_MESSAGES = 200
+const MAX_HISTORY_CHARS = 128000
+
+function pendingReplayKey(id: string): string {
+  return 'starforge_pending_history:' + id
+}
 
 export function mkId(): string {
   return crypto.randomUUID?.() ?? 'web-' + Date.now()
@@ -37,6 +45,10 @@ export const state = reactive({
   printIdx: null as number | null,
   /** 本地仍有消息但后端上下文已过期的会话 ID。 */
   expired: {} as Record<string, boolean>,
+  replacement: null as { threadId: string, messages: Message[] } | null,
+  askError: '',
+  askErrorThreadId: '',
+  askPartial: '',
 })
 
 let abortC: AbortController | null = null
@@ -103,6 +115,7 @@ export async function removeSession(id: string): Promise<void> {
   }
   // 保留本地记录直到服务端确认删除。
   await deleteThread(id)
+  sessionStorage.removeItem(pendingReplayKey(id))
   state.sessions = state.sessions.filter(x => x.id !== id)
   persist()
   if (id === state.curId) {
@@ -110,39 +123,116 @@ export async function removeSession(id: string): Promise<void> {
   }
 }
 
-/** 流式发问，重试时用 `appendUser=false` 复用原消息。 */
-export async function ask(text: string, appendUser = true, history?: Message[]): Promise<void> {
+function hasUnresolvedTurn(messages: Message[]): boolean {
+  // Older clients could persist the question before receiving its answer.
+  if (messages.at(-1)?.role === 'user') return true
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.role !== 'assistant') continue
+    if (message.disposition === 'confirmed') return false
+    if (message.disposition === 'unresolved') return true
+    if (message.disposition === undefined && (message.error || message.stopped || !message.content)) return true
+  }
+  return false
+}
+
+function replayHistory(prefix: Message[]): Pick<Message, 'role' | 'content'>[] {
+  const pairs: Message[][] = []
+  for (let i = 0; i + 1 < prefix.length; i++) {
+    const user = prefix[i], assistant = prefix[i + 1]
+    const confirmed = assistant.disposition === 'confirmed'
+      || (assistant.disposition === undefined && !assistant.error && !assistant.stopped)
+    if (user.role === 'user' && assistant.role === 'assistant' && user.content && assistant.content && confirmed) {
+      pairs.push([user, assistant])
+      i++
+    }
+  }
+  const history: Pick<Message, 'role' | 'content'>[] = []
+  let remaining = MAX_HISTORY_CHARS
+  for (const pair of pairs.reverse()) {
+    if (history.length + 2 > MAX_HISTORY_MESSAGES) break
+    const bounded = pair.map(({ role, content }) => {
+      const chars = Array.from(content)
+      const marker = Array.from('【中间内容省略】')
+      const side = Math.floor((MAX_QUESTION_CHARS - marker.length) / 2)
+      const text = chars.length <= MAX_QUESTION_CHARS
+        ? chars : [...chars.slice(0, side), ...marker, ...chars.slice(-side)]
+      return { role, content: text.join(''), size: text.length }
+    })
+    const size = bounded[0].size + bounded[1].size
+    if (size > remaining) break
+    remaining -= size
+    history.unshift(...bounded.map(({ role, content }) => ({ role, content })))
+  }
+  return history
+}
+
+export function ask(text: string, appendUser = true, history?: Message[]): Promise<void> {
+  return runAsk(text, { appendUser, history })
+}
+
+/** 编辑和重试在收到完成帧后才将新分支写入会话。 */
+async function runAsk(text: string, options: {
+  replaceAt?: number; reuseQuestion?: boolean; appendUser?: boolean; history?: Message[]
+}): Promise<void> {
   if (state.streaming) return
   const s = curSession()
-
-  if (appendUser) {
-    s.messages.push({ role: 'user', content: text, ts: Date.now() })
-    s.ts = Date.now()
-    persist()
+  const { replaceAt, reuseQuestion, appendUser = true, history: explicitHistory } = options
+  state.askError = ''
+  state.askPartial = ''
+  state.askErrorThreadId = s.id
+  if (Array.from(text).length > MAX_QUESTION_CHARS) {
+    state.askError = `问题不能超过 ${MAX_QUESTION_CHARS} 字符，请缩短后再发`
+    return
   }
+
+  const prefix = explicitHistory ?? (replaceAt !== undefined
+    ? s.messages.slice(0, replaceAt) : appendUser ? s.messages : s.messages.slice(0, -1))
+  const replayKey = pendingReplayKey(s.id)
+  const markerWasPending = sessionStorage.getItem(replayKey) !== null
+  const replayWasPending = markerWasPending || hasUnresolvedTurn(s.messages)
+  const history = explicitHistory !== undefined || replaceAt !== undefined || replayWasPending
+    ? replayHistory(prefix) : undefined
+  const question: Message = reuseQuestion && replaceAt !== undefined
+    ? s.messages[replaceAt] : { role: 'user', content: text, ts: Date.now() }
+  // Keep in-flight uncertainty across reload, before any response can arrive.
+  if (!markerWasPending) sessionStorage.setItem(replayKey, '1')
+  if (replaceAt === undefined) {
+    if (appendUser) {
+      s.messages.push(question)
+      s.ts = Date.now()
+      persist()
+    }
+  } else {
+    state.replacement = { threadId: s.id, messages: [...prefix, question] }
+  }
+  const messages = state.replacement?.messages ?? s.messages
 
   state.streaming = true
   state.streamingThreadId = s.id
   let completed = false
+  let definitelyRejected = false
   state.stopped = false
   state.hasContent = false
 
   // 首字计时包含检索与路由。
-  const st = s.stats
+  const st = replaceAt === undefined ? s.stats : { ...s.stats }
   const t0 = performance.now()
   let ttftSeen = false
   st.turns++
 
   // 从响应式会话读取占位消息，确保后续更新触发渲染。
-  const idx = s.messages.length
-  s.messages.push({ role: 'assistant', content: '', ts: Date.now(), progress: createProgress() })
-  const progress = s.messages[idx].progress!
+  const idx = messages.length
+  messages.push({
+    role: 'assistant', content: '', ts: Date.now(), disposition: 'unresolved', progress: createProgress(),
+  })
+  const progress = messages[idx].progress!
   let pendingText = ''
   let renderTimer: ReturnType<typeof setTimeout> | undefined
   function flushText(): void {
     if (renderTimer !== undefined) clearTimeout(renderTimer)
     renderTimer = undefined
-    if (pendingText) s.messages[idx].content += pendingText
+    if (pendingText) messages[idx].content += pendingText
     pendingText = ''
   }
 
@@ -158,26 +248,14 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
     const step = Math.max(4, Math.ceil(rest.length / 40))
     for (let i = 0; i < rest.length; i += step) {
       if (abortC?.signal.aborted || state.stopped) break
-      s.messages[idx].content += rest.slice(i, i + step)
+      messages[idx].content += rest.slice(i, i + step)
       await new Promise(r => setTimeout(r, 16))
     }
   }
 
   abortC = new AbortController()
   try {
-    const prefix = history ?? s.messages.slice(0, idx - 1)
-    if (history !== undefined || prefix.some(m => m.error || m.stopped)) {
-      history = []
-      for (let i = 0; i + 1 < prefix.length; i++) {
-        const user = prefix[i], assistant = prefix[i + 1]
-        if (user.role === 'user' && assistant.role === 'assistant' && !assistant.error && !assistant.stopped) {
-          history.push(user, assistant)
-          i++
-        }
-      }
-    }
-    for await (const f of askStream(text, s.id, abortC.signal,
-      history?.map(({ role, content }) => ({ role, content })))) {
+    for await (const f of askStream(text, s.id, abortC.signal, history)) {
       updateProgress(progress, f)
       if (f.done) {
         flushText()
@@ -185,15 +263,15 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
         state.hasContent = true
         // 以最终帧校正文案，剩余增量继续逐字显示。
         const target = f.answer
-        const shown = s.messages[idx].content
+        const shown = messages[idx].content
         if (target.startsWith(shown)) {
           await typeOut(target.slice(shown.length))     // 常见：流了一半/全没流
         } else if (shown.length < target.length * 0.6) {
-          s.messages[idx].content = ''                   // 流的是中间稿：从头打
+          messages[idx].content = ''                   // 流的是中间稿：从头打
           await typeOut(target)
         }
-        s.messages[idx].content = target                 // 兜底：最终一定一致
-        const first = s.messages.find(m => m.role === 'user')?.content
+        messages[idx].content = target                 // 兜底：最终一定一致
+        const first = messages.find(m => m.role === 'user')?.content
         if (f.title?.trim() && f.title.length <= 80 && f.title_source === first) {
           s.autoTitle = f.title.trim()
           s.autoTitleSource = first
@@ -213,7 +291,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
       if (f.reset) {
         flushText()
         // 正文重来，已执行的工具仍保留在处理详情中。
-        s.messages[idx].content = ''
+        messages[idx].content = ''
         state.hasContent = false
       } else if (f.delta) {
         if (!ttftSeen) {          // 只记首个正文帧：均值要的是"多久见到第一个字"
@@ -226,7 +304,7 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
         if (renderTimer === undefined) renderTimer = setTimeout(flushText, 32)
       } else if (f.notice) {
         state.hasContent = true
-        s.messages[idx].notice = f.notice
+        messages[idx].notice = f.notice
       } else if (f.tool_time !== undefined) {
         st.toolMs += f.tool_time
       } else if (f.tool_result) {
@@ -234,31 +312,48 @@ export async function ask(text: string, appendUser = true, history?: Message[]):
         st.toolCalls++
       } else if (f.error) {
         state.hasContent = true
-        s.messages[idx].error = f.error
+        messages[idx].error = f.error
+        definitelyRejected = f.outcome === 'uncommitted'
       }
     }
     if (!state.hasContent) {
-      s.messages[idx].content = s.messages[idx].content || '（无返回内容）'
+      messages[idx].content = messages[idx].content || '（无返回内容）'
     }
   } catch (e) {
+    definitelyRejected = e instanceof AskRejected
     // 在消息上记录中止或失败状态，切换会话时仍能对应原消息。
     if (state.stopped) {
-      s.messages[idx].stopped = true
+      messages[idx].stopped = true
     } else {
-      s.messages[idx].error = (e as Error).message
+      messages[idx].error = (e as Error).message
     }
   } finally {
     flushText()
-    finishProgress(progress, state.stopped ? 'stopped' : s.messages[idx].error || !completed ? 'error' : 'complete')
+    const answer = messages[idx]
+    answer.disposition = completed ? 'confirmed' : definitelyRejected ? 'uncommitted' : 'unresolved'
+    finishProgress(progress, state.stopped ? 'stopped' : answer.error || !completed ? 'error' : 'complete')
+    if (replaceAt !== undefined) {
+      if (completed) {
+        s.messages.splice(0, s.messages.length, ...messages)
+        s.stats = st
+      } else {
+        state.askError = answer.error || '本次修改未完成，已保留原会话'
+        state.askErrorThreadId = s.id
+        state.askPartial = answer.content
+      }
+      state.replacement = null
+    }
     state.streaming = false
     state.streamingThreadId = ''
     state.stopped = false
     state.hasContent = false
     abortC = null
-    s.ts = Date.now()
-    // 成功完成后才清除检查点过期标记。
-    if (completed && !s.messages[idx]?.error) state.expired[s.id] = false
-    persist()
+    if (completed) state.expired[s.id] = false
+    if (replaceAt === undefined || completed) {
+      s.ts = Date.now()
+      persist()
+    }
+    if (completed || (definitelyRejected && !replayWasPending)) sessionStorage.removeItem(replayKey)
   }
 }
 
@@ -274,10 +369,10 @@ export function stop(): void {
  *
  * 编辑重发与重新生成都要先定位"这一轮问的是什么"，逻辑一样，只是起点不同。
  */
-function lastUserAtOrBefore(s: Session, at: number): number {
-  const from = Math.min(at, s.messages.length - 1)
+function lastUserAtOrBefore(messages: Message[], at: number): number {
+  const from = Math.min(at, messages.length - 1)
   for (let k = from; k >= 0; k--) {
-    if (s.messages[k].role === 'user') return k
+    if (messages[k].role === 'user') return k
   }
   return -1
 }
@@ -290,56 +385,41 @@ function lastUserAtOrBefore(s: Session, at: number): number {
  */
 export function questionFor(idx: number): string {
   const s = curSession()
-  const ui = lastUserAtOrBefore(s, idx)
-  return ui >= 0 ? s.messages[ui].content : ''
+  const displayed = state.replacement?.threadId === s.id ? state.replacement.messages : s.messages
+  const ui = lastUserAtOrBefore(displayed, idx)
+  return ui >= 0 ? displayed[ui].content : ''
 }
 
 /** 重试最后一条问题：丢掉该轮已生成的回答，重发同一条问题。 */
 export async function retry(): Promise<void> {
   if (state.streaming) return
   const s = curSession()
-  const ui = lastUserAtOrBefore(s, s.messages.length - 1)
+  const ui = lastUserAtOrBefore(s.messages, s.messages.length - 1)
   if (ui < 0) return
   await regenerate(ui + 1)
 }
 
 /**
- * 重新生成第 `idx` 条之后的那一轮回答。
- *
- * ⚠️ 它会**丢弃 `idx` 之后的全部消息** —— 这一点必须说清楚，否则模型看到的上下文
- * 与界面上显示的对不上（界面留着几条，而重新生成的回答是在"没有那几条"的前提下写的）。
- * 中途重新生成本质上就是放弃那条时间线，所以按"从这里重新开始"来实现，
- * 而不是偷偷保留后续消息。
+ * 重新回答这一轮。只有成功时才用新回答替换这一轮及后续消息。
  */
 export async function regenerate(idx: number): Promise<void> {
   if (state.streaming) return
   const s = curSession()
-  const ui = lastUserAtOrBefore(s, idx)
+  const ui = lastUserAtOrBefore(s.messages, idx)
   if (ui < 0) return
   const text = s.messages[ui].content
-  const history = s.messages.slice(0, ui)
-  s.messages.splice(ui + 1)   // 只保留到这条问题
-  s.ts = Date.now()
-  persist()
-  await ask(text, false, history)
+  await runAsk(text, { replaceAt: ui, reuseQuestion: true })
 }
 
 /**
- * 改写第 `idx` 条用户提问并重发。
- *
- * 同样是放弃这条时间线：`splice(idx)` 把这条问题和它后面的一切都丢掉，再用新文本重问。
- * 不去"原地替换内容然后重发第一轮之后的回答"——那会让中间几轮的问答对不上新问题。
+ * 改写提问并发起新一轮，成功后替换原提问及后续消息。
  */
 export async function editAndResend(idx: number, text: string): Promise<void> {
   if (state.streaming) return
   const s = curSession()
   const at = Math.min(idx, s.messages.length - 1)
   if (at < 0 || s.messages[at]?.role !== 'user') return
-  const history = s.messages.slice(0, at)
-  s.messages.splice(at)
-  s.ts = Date.now()
-  persist()
-  await ask(text, true, history)
+  await runAsk(text, { replaceAt: at })
 }
 
 /**

@@ -90,6 +90,7 @@ async def lifespan(app: FastAPI):
     configure_tracing()
     from starforge.sources.memory import COLLECTION
     # 所有请求共享同一个建图任务。
+    app.state.checkpoint_closing = False
     app.state.ask_gate = asyncio.Semaphore(settings.max_concurrent_asks)
     app.state.graph_task = asyncio.create_task(_warm_graph())
     _warm_task = asyncio.create_task(asyncio.to_thread(_warm_apod))
@@ -99,6 +100,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        app.state.checkpoint_closing = True
         try:
             graph_task = getattr(app.state, "graph_task", None)
             if graph_task is not None and not graph_task.done():

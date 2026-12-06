@@ -2,6 +2,8 @@ import type {
   MemoryCount, MemoryHit, MemoryProfiles, MemoryTopics, Message, StreamFrame, TopicDetail,
 } from './types'
 
+export class AskRejected extends Error {}
+
 export function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
   const token = sessionStorage.getItem('starforge_api_token') || ''
   return token ? { ...extra, Authorization: 'Bearer ' + token } : { ...extra }
@@ -10,9 +12,37 @@ export function authHeaders(extra: Record<string, string> = {}): Record<string, 
 async function checked(resp: Response): Promise<Response> {
   if (resp.status === 401) {
     window.dispatchEvent(new Event('starforge-auth-required'))
-    throw new Error('请先设置访问令牌，再重试')
+    throw new AskRejected('请先设置访问令牌，再重试')
   }
-  if (!resp.ok) throw new Error(`请求失败 ${resp.status}`)
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => null)
+    if (resp.status === 422 && Array.isArray(body?.detail)) {
+      const field = body.detail.find((issue: { loc?: unknown[] }) => issue.loc?.[1] === 'request'
+        || issue.loc?.[1] === 'history')
+      if (field?.type === 'string_too_long' && field.loc[1] === 'request') {
+        throw new AskRejected(`问题不能超过 ${field.ctx.max_length} 字符，请缩短后再发`)
+      }
+      if (field?.loc[1] === 'history') {
+        if (field.type === 'history_too_long' && typeof field.msg === 'string') {
+          throw new AskRejected(field.msg)
+        }
+        if (field.type === 'too_long') {
+          throw new AskRejected(`服务器最多接收 ${field.ctx.max_length} 条历史消息`)
+        }
+        if (field.type === 'string_too_long') {
+          throw new AskRejected(`每条历史消息不能超过 ${field.ctx.max_length} 字符`)
+        }
+        throw new AskRejected('对话历史格式不符')
+      }
+    }
+    const message = typeof body?.message === 'string' ? body.message : `请求失败 ${resp.status}`
+    const outcome = body?.detail?.outcome
+    if (outcome === 'uncommitted'
+        || (outcome == null && [400, 403, 409, 413, 422, 429].includes(resp.status))) {
+      throw new AskRejected(message)
+    }
+    throw new Error(message)
+  }
   return resp
 }
 
@@ -37,6 +67,9 @@ export function parseFrame(block: string): StreamFrame | null {
   }
   if ('done' in obj && (obj.done !== true || typeof obj.answer !== 'string')) {
     throw new Error('服务器缺少有效的最终回答')
+  }
+  if ('outcome' in obj && obj.outcome !== 'uncommitted' && obj.outcome !== 'unknown' && obj.outcome !== 'committed') {
+    throw new Error('流式事件提交状态无效')
   }
   const finiteNumber = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0
   if ('tool_time' in obj && !finiteNumber(obj.tool_time)) throw new Error('工具耗时字段无效')

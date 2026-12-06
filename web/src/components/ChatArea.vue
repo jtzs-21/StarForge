@@ -15,7 +15,8 @@ const emit = defineEmits<{ (e: 'toggle-sidebar'): void }>()
 
 const scroller = ref<HTMLElement | null>(null)
 
-const messages = computed<Message[]>(() => curSession().messages)
+const messages = computed<Message[]>(() => state.replacement?.threadId === curSession().id
+  ? state.replacement.messages : curSession().messages)
 const streamingHere = computed(() => state.streaming && state.streamingThreadId === curSession().id)
 const shortId = computed(() => curSession().id.slice(0, 8))
 
@@ -234,6 +235,14 @@ function fill(q: string): void {
         </template>
       </template>
 
+      <div v-if="state.askError && state.askErrorThreadId === curSession().id" class="ask-error" role="alert">
+        {{ state.askError }}
+        <details v-if="state.askPartial">
+          <summary>查看已收到的部分回答</summary>
+          <p>{{ state.askPartial }}</p>
+        </details>
+      </div>
+
       <!-- 「回到最新」：脱离跟随之后才出现。脱离的唯一原因是用户自己往上翻，
            所以这个按钮只做一件事 —— 把他送回去，并恢复跟随。 -->
       <Transition name="jump">
@@ -262,6 +271,9 @@ function fill(q: string): void {
 </template>
 
 <style scoped>
+.ask-error { margin: 1rem auto; max-width: 48rem; padding: 0 1rem; }
+.ask-error p { white-space: pre-wrap; overflow-wrap: anywhere; }
+
 /* 悬浮胶囊而不是通栏顶栏：这是欢迎页定下的语言（白色胶囊 CTA、玻璃面板）往聊天区
    的延续 —— 通栏 + 底边线是"面板里切了一刀"，悬浮胶囊才是"这块玻璃浮在星空上"。
    注意别把它做成 full pill（border-radius: 9999px）：胶囊里还有一个方形图标按钮，

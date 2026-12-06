@@ -76,6 +76,16 @@ test('EOF without explicit completion is an interrupted answer', async () => {
   } finally { globalThis.fetch = original }
 })
 
+test('history budget rejection reaches the Web caller as a budget error', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ detail: [
+    { loc: ['body', 'history'], type: 'history_too_long', msg: '历史消息总长度不能超过 128000 字符' },
+  ] }, { status: 422 })
+  try {
+    await assert.rejects(api.askStream('q', 't', new AbortController().signal, []).next(), /128000/)
+  } finally { globalThis.fetch = original }
+})
+
 test('delete failures and access token are checked explicitly', async () => {
   const original = globalThis.fetch
   globalThis.fetch = async () => Response.json({ ok: false })
@@ -104,11 +114,15 @@ test('memory service errors are not displayed as an empty library', async () => 
 function makeStore(overrides = {}) {
   globalThis.localStorage = storage()
   globalThis.sessionStorage = storage()
+  return loadStore(overrides)
+}
+
+function loadStore(overrides = {}) {
   return load('store.ts', {
     vue: { reactive: x => x, computed: fn => ({ get value() { return fn() } }) },
     './types': load('types.ts'),
     './utils/progress': load('utils/progress.ts'),
-    './api': { deleteThread: async () => {}, threadsExist: async () => ({}), ...overrides },
+    './api': { AskRejected: api.AskRejected, deleteThread: async () => {}, threadsExist: async () => ({}), ...overrides },
   })
 }
 
@@ -204,6 +218,266 @@ test('regeneration sends the history prefix and uses canonical done text', async
   await store.editAndResend(0, '改写问题')
   assert.deepEqual(calls[1].history, [])
   assert.equal(store.state.streaming, false)
+})
+
+test('an oversized earlier answer is shortened in replay and stays intact locally', async () => {
+  const answer = '🌙'.repeat(40000)
+  let history
+  const store = makeStore({ async *askStream(_text, _id, _signal, prefix) {
+    history = prefix
+    yield { done: true, answer: '新版' }
+  } })
+  const session = store.curSession()
+  session.messages = [
+    { role: 'user', content: '较早问题' }, { role: 'assistant', content: answer },
+    { role: 'user', content: '当前问题' }, { role: 'assistant', content: '原回答' },
+  ]
+  await store.regenerate(3)
+  assert.equal(history[0].content, '较早问题')
+  assert.ok([...history[1].content].length <= 32000)
+  assert.match(history[1].content, /省略/)
+  assert.equal(session.messages[1].content, answer)
+})
+
+test('editing rejected by the server preserves the existing and persisted timeline', async () => {
+  const store = makeStore({ async *askStream() {
+    throw new Error('历史消息总长度超限')
+  } })
+  const session = store.curSession()
+  const original = [
+    { role: 'user', content: '原问题' }, { role: 'assistant', content: '原回答' },
+    { role: 'user', content: '后续问题' }, { role: 'assistant', content: '后续回答' },
+  ]
+  session.messages = original.slice()
+  localStorage.setItem('starforge_sessions', JSON.stringify([session]))
+  await store.editAndResend(0, '新问题')
+  assert.deepEqual(session.messages, original)
+  assert.deepEqual(JSON.parse(localStorage.getItem('starforge_sessions'))[0].messages, original)
+  assert.match(store.state.askError, /历史消息总长度超限/)
+})
+
+test('an incomplete edit replays the retained history on the next ordinary question', async () => {
+  const calls = []
+  const store = makeStore({ async *askStream(_text, _id, _signal, prefix) {
+    calls.push(prefix)
+    if (calls.length === 1) yield { error: '无法确认本轮是否已保存', outcome: 'unknown' }
+    else yield { done: true, answer: '新版' }
+  } })
+  const original = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: '旧回答' }]
+  store.curSession().messages = original.slice()
+  await store.editAndResend(0, '未确认的新问题')
+  await store.ask('继续')
+  assert.deepEqual(calls[1], original)
+})
+
+for (const status of [422, 409, 200]) {
+  test(`a definite rejection (${status}) keeps the old answer without forcing a history replay`, async () => {
+    const store = makeStore({ askStream: api.askStream })
+    const answer = '原始长回答'.repeat(7000)
+    const original = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: answer }]
+    store.curSession().messages = original.slice()
+    const fetch = globalThis.fetch
+    const requests = []
+    globalThis.fetch = async (_url, init) => {
+      requests.push(JSON.parse(init.body))
+      if (requests.length === 1) {
+        if (status === 200) return new Response('data: {"error":"明确拒绝","outcome":"uncommitted"}\n\n')
+        return Response.json({ message: '明确拒绝', detail: [
+          { loc: ['body', 'history'], type: 'history_too_long', msg: '明确拒绝历史' },
+        ] }, { status })
+      }
+      return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
+    }
+    try {
+      await store.editAndResend(0, '新提问')
+      assert.deepEqual(store.curSession().messages, original)
+      assert.match(store.state.askError, /明确拒绝/)
+      await store.ask('普通追问')
+      assert.equal('history' in requests[1], false)
+      assert.equal(store.curSession().messages[1].content, answer)
+    } finally { globalThis.fetch = fetch }
+  })
+}
+
+test('a typed uncommitted SSE preserves an earlier uncertain replay marker', async () => {
+  const store = makeStore({ askStream: api.askStream })
+  const answer = '原始长回答'.repeat(7000)
+  store.curSession().messages = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: answer }]
+  const fetch = globalThis.fetch
+  const requests = []
+  globalThis.fetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body))
+    if (requests.length === 1) return new Response('data: {"error":"未知","outcome":"unknown"}\n\n')
+    if (requests.length === 2) return new Response('data: {"error":"未提交","outcome":"uncommitted"}\n\n')
+    return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
+  }
+  try {
+    await store.editAndResend(0, '未确认')
+    await store.editAndResend(0, '已拒绝')
+    await store.ask('普通追问')
+    assert.match(requests[2].history[1].content, /省略/)
+    assert.equal(store.curSession().messages[1].content, answer)
+  } finally { globalThis.fetch = fetch }
+})
+
+for (const rejection of ['uncommitted SSE', 'HTTP 422']) {
+  test(`ordinary ${rejection} keeps the old answer and omits history on every later follow-up`, async () => {
+    let store = makeStore({ askStream: api.askStream })
+    const longAnswer = '原始长回答'.repeat(7000)
+    store.curSession().messages = [
+      { role: 'user', content: '旧提问' }, { role: 'assistant', content: longAnswer },
+    ]
+    const fetch = globalThis.fetch
+    const requests = []
+    globalThis.fetch = async (_url, init) => {
+      requests.push(JSON.parse(init.body))
+      if (requests.length === 1) {
+        if (rejection === 'HTTP 422') return Response.json({ message: '明确拒绝' }, { status: 422 })
+        return new Response('data: {"delta":"部分正文"}\n\ndata: {"error":"明确拒绝","outcome":"uncommitted"}\n\n')
+      }
+      return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
+    }
+    try {
+      await store.ask('普通失败提问')
+      const failure = store.curSession().messages.at(-1)
+      assert.match(failure.error, /明确拒绝/)
+      if (rejection === 'uncommitted SSE') assert.equal(failure.content, '部分正文')
+      store = loadStore({ askStream: api.askStream })
+      await store.ask('第一次普通追问')
+      await store.ask('第二次普通追问')
+      assert.deepEqual(requests.map(req => 'history' in req), [false, false, false])
+      assert.equal(store.curSession().messages[1].content, longAnswer)
+      assert.match(store.curSession().messages[3].error, /明确拒绝/)
+    } finally { globalThis.fetch = fetch }
+  })
+}
+
+for (const interruption of ['unknown', 'disconnect']) {
+  test(`ordinary ${interruption} survives an uncommitted follow-up and clears on done across reload`, async () => {
+    let store = makeStore({ askStream: api.askStream })
+    const longAnswer = '原始长回答'.repeat(7000)
+    store.curSession().messages = [
+      { role: 'user', content: '旧提问' }, { role: 'assistant', content: longAnswer },
+    ]
+    const fetch = globalThis.fetch
+    const requests = []
+    globalThis.fetch = async (_url, init) => {
+      requests.push(JSON.parse(init.body))
+      if (requests.length === 1) {
+        return new Response(interruption === 'unknown'
+          ? 'data: {"error":"未知结果","outcome":"unknown"}\n\n'
+          : 'data: {"delta":"连接断开前的正文"}\n\n')
+      }
+      if (requests.length === 2) return new Response('data: {"error":"未提交","outcome":"uncommitted"}\n\n')
+      return new Response('data: {"done":true,"answer":"继续答复"}\n\n')
+    }
+    try {
+      await store.ask('未确认的普通提问')
+      await store.ask('确定未提交的追问')
+      store = loadStore({ askStream: api.askStream })
+      await store.ask('恢复成功')
+      store = loadStore({ askStream: api.askStream })
+      await store.ask('恢复后追问')
+      assert.deepEqual(requests.map(req => 'history' in req), [false, true, true, false])
+      assert.deepEqual(requests[2].history, requests[1].history)
+      assert.match(requests[2].history[1].content, /省略/)
+      assert.equal(store.curSession().messages[1].content, longAnswer)
+      assert.ok(store.curSession().messages[3].error)
+      assert.equal(store.curSession().messages[5].error, '未提交')
+    } finally { globalThis.fetch = fetch }
+  })
+}
+
+test('a persisted legacy stopped turn is replayed once even though the stop bubble stays visible', async () => {
+  let store = makeStore({ askStream: api.askStream })
+  const old = store.curSession()
+  old.messages = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: '旧回答' },
+    { role: 'user', content: '中断提问' }, { role: 'assistant', content: '半份正文', stopped: true }]
+  localStorage.setItem('starforge_sessions', JSON.stringify([old]))
+  const fetch = globalThis.fetch
+  const requests = []
+  globalThis.fetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body))
+    return new Response('data: {"done":true,"answer":"确认完成"}\n\n')
+  }
+  try {
+    store = loadStore({ askStream: api.askStream })
+    await store.ask('恢复旧会话')
+    store = loadStore({ askStream: api.askStream })
+    await store.ask('普通追问')
+    assert.deepEqual(requests[0].history, old.messages.slice(0, 2))
+    assert.equal('history' in requests[1], false)
+    assert.equal(store.curSession().messages[3].stopped, true)
+  } finally { globalThis.fetch = fetch }
+})
+
+test('an ordinary request marks its session before network dispatch for recovery during refresh', async () => {
+  const store = makeStore({ askStream: api.askStream })
+  const session = store.curSession()
+  session.messages = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: '旧回答' }]
+  const key = 'starforge_pending_history:' + session.id
+  const fetch = globalThis.fetch
+  let persisted
+  let markerAtDispatch
+  const requests = []
+  globalThis.fetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body))
+    if (requests.length === 1) {
+      persisted = localStorage.getItem('starforge_sessions')
+      markerAtDispatch = sessionStorage.getItem(key)
+      return new Response('data: {"error":"已拒绝","outcome":"uncommitted"}\n\n')
+    }
+    return new Response('data: {"done":true,"answer":"确认完成"}\n\n')
+  }
+  try {
+    await store.ask('刷新时未确认的提问')
+    assert.equal(markerAtDispatch, '1')
+    assert.equal(sessionStorage.getItem(key), null)
+
+    // Reopen the snapshots the tab had before the rejection was received.
+    localStorage.setItem('starforge_sessions', persisted)
+    sessionStorage.setItem(key, markerAtDispatch)
+    const reloaded = loadStore({ askStream: api.askStream })
+    await reloaded.ask('刷新后的追问')
+    assert.deepEqual(requests[1].history, [
+      { role: 'user', content: '旧提问' }, { role: 'assistant', content: '旧回答' },
+    ])
+    assert.equal(sessionStorage.getItem(key), null)
+  } finally { globalThis.fetch = fetch }
+})
+
+for (const replacement of ['edit', 'regenerate']) {
+  test(`a confirmed ${replacement} clears recovery while earlier failed messages stay visible`, async () => {
+    const store = makeStore({ askStream: api.askStream })
+    store.curSession().messages = [
+      { role: 'user', content: '中断提问' }, { role: 'assistant', content: '半份正文', stopped: true },
+      { role: 'user', content: '最后提问' }, { role: 'assistant', content: '最后答复' },
+    ]
+    const fetch = globalThis.fetch
+    const requests = []
+    globalThis.fetch = async (_url, init) => {
+      requests.push(JSON.parse(init.body))
+      return new Response('data: {"done":true,"answer":"确认完成"}\n\n')
+    }
+    try {
+      if (replacement === 'edit') await store.editAndResend(2, '改写提问')
+      else await store.regenerate(3)
+      const reloaded = loadStore({ askStream: api.askStream })
+      await reloaded.ask('普通追问')
+      assert.deepEqual(requests[0].history, [])
+      assert.equal('history' in requests[1], false)
+      assert.equal(reloaded.curSession().messages[1].stopped, true)
+    } finally { globalThis.fetch = fetch }
+  })
+}
+
+test('preflight rejects an oversized legacy question without changing its timeline', async () => {
+  const store = makeStore({ async *askStream() { assert.fail('preflight made a request') } })
+  const original = [{ role: 'user', content: '🌙'.repeat(32001) }, { role: 'assistant', content: '旧回答' }]
+  store.curSession().messages = original.slice()
+  await store.regenerate(1)
+  assert.deepEqual(store.curSession().messages, original)
+  assert.match(store.state.askError, /32000/)
 })
 
 const progress = load('utils/progress.ts')

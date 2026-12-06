@@ -91,7 +91,7 @@ def test_checkpoint_sdk_wrapped_write_failure_is_retryable_and_sanitized(monkeyp
 
     monkeypatch.setattr(A, "_get_multiagent", get_graph)
     monkeypatch.setattr(A, "stream_answer", stream)
-    monkeypatch.setattr(A, "schedule_prune", lambda _: None)
+    monkeypatch.setattr(A, "schedule_prune", lambda *_: None)
     monkeypatch.setattr(settings, "api_token", "")
 
     async def run():

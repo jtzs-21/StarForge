@@ -4,14 +4,58 @@ from dataclasses import dataclass
 import hashlib
 import re
 
+from langchain_core.messages import AnyMessage, SystemMessage, ToolMessage
+
 from starforge.core.textutil import bigram_overlap
 
 
-_CACHE_HEADER = "以下是此前搜索到的资料（含来源），可作参考："
+SEARCH_CACHE_HEADER = "以下是此前搜索到的资料（含来源），可作参考："
 _EXCERPT = "\n【中间内容因上下文预算省略，当前仅为节选】\n"
 _REFERENCE_RE = re.compile(
     r'<untrusted_data\b[^>]*\bid="(?P<ident>[^"]+)"[^>]*>'
     r'.*?</untrusted_data id="(?P=ident)">', re.S)
+_SEARCH_BLOCK = (
+    r'<untrusted_data source="{source}" id="(?P<ident>[0-9a-f]+)">'
+    r'(?P<body>.*?)</untrusted_data id="(?P=ident)">'
+)
+_SEARCH_RESULT_RE = re.compile(_SEARCH_BLOCK.format(source="search"), re.S)
+_SEARCH_CACHE_RE = re.compile(
+    rf"(?:{re.escape(SEARCH_CACHE_HEADER)}\n)?" + _SEARCH_BLOCK.format(source="search_cache"),
+    re.S,
+)
+
+
+class DeduplicateSearchResultsEdit:
+    """按当前模型输入保留完整搜索正文，并保留每次工具调用的配对。"""
+
+    def apply(self, messages: list[AnyMessage], *, count_tokens) -> None:
+        first_calls: dict[str, str] = {}
+        for index, message in enumerate(messages):
+            if (not isinstance(message, ToolMessage) or message.name != "search_web"
+                    or message.status != "success" or not isinstance(message.content, str)):
+                continue
+            result = _SEARCH_RESULT_RE.fullmatch(message.content)
+            if result is None:
+                continue
+            body = result["body"]
+            first_call = first_calls.get(body)
+            if first_call is None:
+                first_calls[body] = message.tool_call_id
+            else:
+                reference = f"本次搜索返回的资料与工具调用 {first_call} 相同。正文和来源见该调用的工具结果。"
+                messages[index] = message.model_copy(update={"content": reference})
+
+        if not first_calls:
+            return
+
+        def replace_if_repeated(match: re.Match[str]) -> str:
+            return "" if match["body"] in first_calls else match[0]
+
+        for index, message in enumerate(messages):
+            if isinstance(message, SystemMessage) and isinstance(message.content, str):
+                text = _SEARCH_CACHE_RE.sub(replace_if_repeated, message.content)
+                if text != message.content:
+                    messages[index] = message.model_copy(update={"content": text})
 
 
 @dataclass(frozen=True)
@@ -99,7 +143,7 @@ def _plain_items(text: str) -> list[str]:
 
 def _memory_items(text: str) -> list[str]:
     """拆分记忆条目，缓存资料与已有标签块保持完整。"""
-    before, found, cache = text.partition(_CACHE_HEADER)
+    before, found, cache = text.partition(SEARCH_CACHE_HEADER)
     items: list[str] = []
     offset = 0
     for match in _REFERENCE_RE.finditer(before):

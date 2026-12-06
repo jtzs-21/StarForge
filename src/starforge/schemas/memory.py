@@ -14,7 +14,7 @@ class MemoryHit(BaseModel):
     topic: str = ""
     text: str = ""
     sources: list[str] = []
-    semantic_score: float = 0.0
+    semantic_score: float | None = None
 
 
 class MemorySearchRequest(BaseModel):

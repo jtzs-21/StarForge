@@ -69,8 +69,10 @@ def _prefix() -> str:
 
 def _scope_tag(scope: str, deletion_revision: int | None = None) -> str:
     scope_hash = _key_hash(scope)
-    # 强一致检索生成的 QA 与旧格式隔离，复用现有 scope TAG 索引。
-    return scope_hash if deletion_revision is None else f"{scope_hash}_strong_{deletion_revision}"
+    if deletion_revision is None:
+        return scope_hash
+    # 旧 QA 缺少源分数，且正文可能含已过期的搜索资料。复用现有 scope TAG 索引，按格式和删除版本隔离。
+    return f"{scope_hash}_strong_evidence_{deletion_revision}"
 
 
 def _record_key(kind: str, scope: str, query: str, *, deletion_revision: int | None = None) -> str:
@@ -322,12 +324,14 @@ def qa_get(user_id: str, query: str, threshold: float = 0.7, *,
 
 def qa_set(user_id: str, query: str, memory_text: str, old_memory: str = "",
            old_topic: str = "", topics: list | None = None, *,
-           deletion_revision: int | None) -> None:
+           deletion_revision: int | None, memory_score: float = 0.0,
+           memory_hits: int = 0) -> None:
     if deletion_revision is None:
         return
-    _write("qa", user_id, query, {"memory_text": memory_text, "old_memory": old_memory,
-           "old_topic": old_topic, "topics": topics or []}, QA_TTL,
-           deletion_revision=deletion_revision)
+    payload = {"memory_text": memory_text, "old_memory": old_memory,
+               "old_topic": old_topic, "topics": topics or [],
+               "memory_score": memory_score, "memory_hits": memory_hits}
+    _write("qa", user_id, query, payload, QA_TTL, deletion_revision=deletion_revision)
 
 
 @traceable("cache.semantic", run_type="retriever")

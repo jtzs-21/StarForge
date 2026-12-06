@@ -181,7 +181,7 @@ export interface MemoryHit {
   topic: string
   text: string
   sources: string[]
-  semantic_score: number
+  semantic_score: number | null
 }
 
 /**

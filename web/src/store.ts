@@ -1,5 +1,5 @@
 import { computed, reactive, toRaw } from 'vue'
-import { AskRejected, askStream, deleteThread, threadsExist } from './api'
+import { AskRejected, askStream, authHeaders, deleteThread, notifyAuthRequired, THREADS_EXIST_BATCH_SIZE, threadsExist } from './api'
 import { emptyStats } from './types'
 import type { Message, Session, StreamFrame } from './types'
 import { createProgress, finishProgress, updateProgress } from './utils/progress'
@@ -32,7 +32,7 @@ export const state = reactive({
   curId: sessionStorage.getItem(THREAD_KEY) || mkId(),
   streaming: false,
   streamingThreadId: '',
-  preview: null as { threadId: string; messages: Message[]; stats: Session['stats'] } | null,
+  preview: null as { threadId: string; messages: Message[]; stats: Session['stats']; newQuestion: boolean } | null,
   /** 当前这一轮是否已经收到过正文（没收够之前显示状态行而不是空气泡） */
   hasContent: false,
   /** 输入框与欢迎页示例共用的草稿。 */
@@ -45,7 +45,7 @@ export const state = reactive({
   unsaved: {} as Record<string, true | 'unconfirmed'>,
   printIdx: null as number | null,
   /** 本地仍有消息但后端上下文已过期的会话 ID。 */
-  expired: {} as Record<string, boolean>,
+  expired: Object.create(null) as Record<string, boolean>,
 })
 
 interface AskAttempt {
@@ -57,6 +57,7 @@ interface AskAttempt {
 
 let activeAsk: AskAttempt | null = null
 const latestSaves = new Map<string, symbol>()
+let activeExpiryCheck: { invalidatedIds: Set<string> } | undefined
 interface ReplayState {
   pending?: number
   confirmed?: StartedAttempt
@@ -246,6 +247,7 @@ export function newSession(): void {
 
 function discardSession(id: string): void {
   latestSaves.delete(id)
+  activeExpiryCheck?.invalidatedIds.add(id)
   replayStates.delete(id)
   confirmedAttempts.delete(id)
   sessionStorage.removeItem(pendingReplayKey(id))
@@ -324,7 +326,7 @@ export function ask(text: string, appendUser = true, history?: Message[], onComm
   const s = curSession()
   const messages = s.messages.slice()
   if (appendUser) messages.push({ role: 'user', content: text, ts: Date.now() })
-  return runAsk(s, text, messages, { history, onAccepted: onCommitted })
+  return runAsk(s, text, messages, { history, newQuestion: appendUser, onAccepted: onCommitted })
 }
 
 function clearGeneration(): void {
@@ -348,7 +350,9 @@ async function* startedFrames<T>(stream: AsyncGenerator<T>, first: Promise<Itera
 
 async function runAsk(
   s: Session, text: string, messages: Message[],
-  options: { history?: Message[]; replacement?: boolean; onAccepted?: () => void; canStart?: () => boolean },
+  options: {
+    history?: Message[]; replacement?: boolean; newQuestion?: boolean; onAccepted?: () => void; canStart?: () => boolean
+  },
 ): Promise<void> {
   if (state.storageStatus !== 'ready' || state.streaming) return
   state.askError = ''
@@ -410,7 +414,7 @@ async function runAsk(
   // 首字计时包含检索与路由。
   const st = reactive({ ...s.stats })
   const timeline = reactive(messages)
-  state.preview = { threadId: s.id, messages: timeline, stats: st }
+  state.preview = { threadId: s.id, messages: timeline, stats: st, newQuestion: options.newQuestion === true }
   if (!options.replacement) options.onAccepted?.()
   const t0 = performance.now()
   let ttftSeen = false
@@ -473,6 +477,7 @@ async function runAsk(
           s.autoTitle = f.title.trim()
           s.autoTitleSource = first
         }
+        activeExpiryCheck?.invalidatedIds.add(s.id)
         state.expired[s.id] = false
         finishProgress(progress, 'complete')
         const finalAnswer: Message = { ...answer, content: target, disposition: 'confirmed' }
@@ -706,16 +711,34 @@ export function isExpired(s: Session): boolean {
  * 检查点超过 30 天没用过会被 TTL 清掉，而列表里那条记录还在 —— 这时界面上历史
  * 看着都在、agent 却完全不记得。不提示的话，用户要白问一句才发现。
  *
- * **查不出来就什么都不标**（`threadsExist` 失败时返回空对象）—— 宁可少提示，
- * 也不要误报"已过期"。
+ * 查询失败或缺少某个 ID 的结果时，保留之前的提示。
  */
 export async function refreshExpiry(): Promise<void> {
   if (state.storageStatus !== 'ready') return
   const ids = state.sessions.map(s => s.id)
-  if (!ids.length) return
-  let exists: Record<string, boolean>
-  try { exists = await threadsExist(ids) } catch { return }
-  for (const id of ids) {
-    if (id in exists) state.expired[id] = !exists[id]
+  const auth = authHeaders()
+  const check = { invalidatedIds: new Set<string>() }
+  activeExpiryCheck = check
+  const isCurrent = () => activeExpiryCheck === check && auth.Authorization === authHeaders().Authorization
+
+  try {
+    for (let i = 0; i < ids.length; i += THREADS_EXIST_BATCH_SIZE) {
+      if (!isCurrent()) return
+      const batch = ids.slice(i, i + THREADS_EXIST_BATCH_SIZE).filter(id => !check.invalidatedIds.has(id))
+      if (!batch.length) continue
+      const exists: Record<string, boolean> | null = await threadsExist(batch, auth).catch(() => ({}))
+      if (!isCurrent()) return
+      if (exists === null) {
+        notifyAuthRequired()
+        return
+      }
+      for (const id of batch) {
+        // 成功答复或删除可能在等待这一批时使单个会话的结果失效。
+        if (check.invalidatedIds.has(id)) continue
+        if (Object.hasOwn(exists, id) && typeof exists[id] === 'boolean') state.expired[id] = !exists[id]
+      }
+    }
+  } finally {
+    if (activeExpiryCheck === check) activeExpiryCheck = undefined
   }
 }

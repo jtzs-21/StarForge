@@ -169,6 +169,151 @@ const legacyPair = [
   { role: 'user', content: '旧提问' }, { role: 'assistant', content: '原始长回答'.repeat(7000) },
 ]
 
+async function expiryStore(ids, fetch, { tab = storage(), authEvents = new EventTarget() } = {}) {
+  const local = storage()
+  tab.setItem('starforge_thread', ids[0])
+  local.setItem('starforge_sessions', JSON.stringify(ids.map(id => ({ id, messages: legacyPair.slice(0, 1) }))))
+  const client = load('api.ts', {}, { fetch, sessionStorage: tab, window: authEvents })
+  return makeStore(client, { local, tab })
+}
+
+test('expiry checks all 101 session IDs without truncating or changing the IDs', async () => {
+  const ids = Array.from({ length: 100 }, (_, i) => `thread-${String(i).padStart(3, '0')}`)
+  ids.push('末尾/session?#')
+  const batches = []
+  const store = await expiryStore(ids, async (url, init) => {
+    assert.equal(url, '/api/ask/threads/exists')
+    assert.equal(init.method, 'POST')
+    const batch = JSON.parse(init.body).thread_ids
+    batches.push(batch)
+    if (batch.length > 100) return new Response(null, { status: 422 })
+    return Response.json({ exists: Object.fromEntries(batch.map(id => [id, id !== ids.at(-1)])) })
+  })
+
+  await store.refreshExpiry()
+  assert.deepEqual(batches.map(batch => batch.length), [100, 1])
+  assert.deepEqual(batches.flat(), ids)
+  assert.equal(store.state.expired[ids[0]], false)
+  assert.equal(store.state.expired[ids.at(-1)], true)
+})
+
+for (const failure of ['network', 'HTTP 503']) test(`expiry preserves flags and continues after a batch ${failure} failure`, async () => {
+  const ids = Array.from({ length: 203 }, (_, i) => `thread-${String(i).padStart(3, '0')}`)
+  const batches = []
+  const store = await expiryStore(ids, async (_url, init) => {
+    const batch = JSON.parse(init.body).thread_ids
+    batches.push(batch)
+    if (batch.includes(ids[100])) {
+      if (failure === 'network') throw new TypeError('Failed to fetch')
+      return new Response(null, { status: 503 })
+    }
+    return Response.json({ exists: Object.fromEntries(batch.filter(id => id !== ids[202])
+      .map(id => [id, id === ids[0]])) })
+  })
+  store.state.expired[ids[0]] = true
+  store.state.expired[ids[100]] = true
+  store.state.expired[ids[202]] = false
+
+  await store.refreshExpiry()
+  assert.deepEqual(batches.map(batch => batch.length), [100, 100, 3])
+  assert.equal(store.state.expired[ids[0]], false)
+  assert.equal(store.state.expired[ids[100]], true)
+  assert.equal(store.state.expired[ids[101]], undefined)
+  assert.equal(store.state.expired[ids[201]], true)
+  assert.equal(store.state.expired[ids[202]], false)
+})
+
+test('expiry ignores older responses once a newer check has started for the same IDs', async () => {
+  const responses = []
+  const store = await expiryStore(['a', 'b'], () => new Promise(resolve => { responses.push(resolve) }))
+  store.state.expired.b = false
+  const older = store.refreshExpiry()
+  const newer = store.refreshExpiry()
+  responses[1](Response.json({ exists: { a: true } }))
+  await newer
+  responses[0](Response.json({ exists: { a: false, b: false } }))
+  await older
+  assert.deepEqual({ ...store.state.expired }, { a: false, b: false })
+})
+
+test('expiry ignores a result that predates a confirmed answer or local deletion', async () => {
+  let finishCheck
+  const store = await expiryStore(['active', 'removed', 'unchanged'], (url, init) => {
+    if (url.endsWith('/stream')) return done('回答')
+    if (init.method === 'DELETE') return Response.json({ ok: true })
+    return new Promise(resolve => { finishCheck = resolve })
+  })
+  const checking = store.refreshExpiry()
+  await store.ask('新问题')
+  await store.removeSession('removed')
+  finishCheck(Response.json({ exists: { active: false, removed: false, unchanged: false } }))
+  await checking
+  assert.deepEqual({ ...store.state.expired }, { active: false, unchanged: true })
+})
+
+test('expiry ignores a delayed 401 after a new refresh succeeds with the same credential', async () => {
+  const authEvents = new EventTarget()
+  let prompts = 0
+  authEvents.addEventListener('starforge-auth-required', () => { prompts++ })
+  let resolveOld
+  const batches = []
+  const ids = Array.from({ length: 101 }, (_, i) => `thread-${String(i).padStart(3, '0')}`)
+  const store = await expiryStore(ids, (_url, init) => {
+    const batch = JSON.parse(init.body).thread_ids
+    batches.push(batch.length)
+    if (batches.length === 1) return new Promise(resolve => { resolveOld = resolve })
+    return Response.json({ exists: Object.fromEntries(batch.map(id => [id, false])) })
+  }, { authEvents })
+
+  const obsolete = store.refreshExpiry()
+  await store.refreshExpiry()
+  resolveOld(new Response(null, { status: 401 }))
+  await obsolete
+  assert.equal(prompts, 0)
+  assert.deepEqual(batches, [100, 100, 1])
+  assert.equal(store.state.expired[ids.at(-1)], true)
+})
+
+test('expiry ignores a delayed 401 after a credential change and skips the remaining batches', async () => {
+  const authEvents = new EventTarget()
+  let prompts = 0
+  authEvents.addEventListener('starforge-auth-required', () => { prompts++ })
+  const tab = storage()
+  let resolveOld
+  const requests = []
+  const ids = Array.from({ length: 101 }, (_, i) => `thread-${String(i).padStart(3, '0')}`)
+  const store = await expiryStore(ids, (_url, init) => {
+    requests.push([init.headers.Authorization, JSON.parse(init.body).thread_ids.length])
+    if (requests.length === 1) return new Promise(resolve => { resolveOld = resolve })
+    return new Response(null, { status: 401 })
+  }, { authEvents, tab })
+
+  const obsolete = store.refreshExpiry()
+  tab.setItem('starforge_api_token', 'synthetic-replacement')
+  resolveOld(new Response(null, { status: 401 }))
+  await obsolete
+  assert.equal(prompts, 0)
+  assert.deepEqual(requests, [[undefined, 100]])
+})
+
+test('expiry prompts once for the current credential’s 401 and stops subsequent batches', async () => {
+  const authEvents = new EventTarget()
+  let prompts = 0
+  authEvents.addEventListener('starforge-auth-required', () => { prompts++ })
+  const tab = storage()
+  tab.setItem('starforge_api_token', 'synthetic-rejected')
+  const requests = []
+  const ids = Array.from({ length: 101 }, (_, i) => `thread-${String(i).padStart(3, '0')}`)
+  const store = await expiryStore(ids, (_url, init) => {
+    requests.push([init.headers.Authorization, JSON.parse(init.body).thread_ids.length])
+    return new Response(null, { status: 401 })
+  }, { authEvents, tab })
+
+  await store.refreshExpiry()
+  assert.equal(prompts, 1)
+  assert.deepEqual(requests, [['Bearer synthetic-rejected', 100]])
+})
+
 function recoveryStore(responses, messages = legacyPair) {
   const local = storage()
   const tab = storage()

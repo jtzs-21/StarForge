@@ -75,14 +75,6 @@ async function onProgressResize(): Promise<void> {
 }
 
 /**
- * 用户自己发了新消息 → **强制**回到底部，不管他之前翻到哪儿。
- * 这是唯一该打断阅读的情形：他刚说了话，正在等回答。
- */
-watch(() => messages.value.length, (n, prev) => {
-  if (n > (prev ?? 0) && messages.value[n - 1]?.role === 'user') pinned.value = true
-})
-
-/**
  * 挂载时、以及**每次换会话之后**，都直接落到底部。
  *
  * 这一条是补两个真实的洞，不是顺手加的：
@@ -99,6 +91,11 @@ function jumpToBottomNow(): void {
   el.scrollTop = el.scrollHeight   // 不经 scrollTo 的平滑路径：这里的语义是"就位"
   pinned.value = true
 }
+
+// 发送通过本地检查、渲染了新提问后，只恢复该会话的滚动跟随。
+watch(() => state.preview, preview => {
+  if (preview?.newQuestion && preview.threadId === state.curId) jumpToBottomNow()
+}, { flush: 'post' })
 
 watch(() => curSession().id, async () => {
   await nextTick()

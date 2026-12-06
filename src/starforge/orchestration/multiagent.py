@@ -31,7 +31,6 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.runnables import RunnableConfig
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
-from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.channels.untracked_value import UntrackedValue
 from langgraph.errors import NodeError
@@ -42,6 +41,7 @@ from typing_extensions import NotRequired
 
 from starforge.orchestration import jev_router
 from starforge.orchestration.checkpoint import TurnCheckpointer, staged_turn
+from starforge.orchestration.redis_checkpoint import delete_checkpoints, is_deleted_head, prune_checkpoints, read_head
 from starforge.orchestration.runcontext import TeamContext
 from starforge.orchestration.chatbot_model import session_title, with_session_title
 from starforge.orchestration.context import (
@@ -66,8 +66,8 @@ from starforge.orchestration.agents import (
     science_teacher_prompt,
 )
 from starforge.core.cache import qa_get, qa_set, semantic_get_stats
-from starforge.core.coordination import ThreadBusy, finish_thread_write, thread_slot
-from starforge.core.errors import CheckpointUnavailable
+from starforge.core.coordination import ThreadBusy, drain_thread_writes, finish_thread_write, thread_slot
+from starforge.core.errors import CheckpointOutcomeUnknown, CheckpointUnavailable
 from starforge.core.redis_runtime import connection_args
 from starforge.middleware.logger import (
     bound_context,
@@ -1765,7 +1765,10 @@ async def delete_thread(thread_id: str, app) -> bool:
         cp = await _get_async_checkpointer()
         if hasattr(cp, "adelete_thread"):
             async with thread_slot(app, thread_id, shared=shared_checkpoint()):
-                await finish_thread_write(partial(cp.adelete_thread, thread_id))
+                if isinstance(cp, _redis_saver_type):
+                    await delete_checkpoints(cp, thread_id)
+                else:
+                    await finish_thread_write(partial(cp.adelete_thread, thread_id))
             logger.info("已删除会话 checkpoint: %s", thread_id)
             return True
     except (ThreadBusy, CheckpointUnavailable):
@@ -1783,6 +1786,7 @@ async def close_checkpointer() -> None:
         for task in pending:
             task.cancel()
         await asyncio.gather(*done, *pending, return_exceptions=True)
+    await drain_thread_writes()
     cp = _async_checkpointer
     _async_checkpointer = None
     _checkpoint_retry_at = 0.0
@@ -1793,15 +1797,11 @@ _prune_tasks: set = set()
 
 
 async def _prune_bg(thread_id: str, app) -> None:
+    if getattr(app.state, "checkpoint_closing", False):
+        return
     cp = await _get_async_checkpointer()
-    if getattr(type(cp), "aprune", BaseCheckpointSaver.aprune) is not BaseCheckpointSaver.aprune:
-        async with thread_slot(app, thread_id, shared=shared_checkpoint()):
-            await finish_thread_write(partial(
-                cp.aprune,
-                [thread_id],
-                strategy="keep_latest",
-                keep_last=settings.checkpoint_keep_last,
-            ))
+    if isinstance(cp, _redis_saver_type):
+        await prune_checkpoints(cp, thread_id, settings.checkpoint_keep_last)
 
 
 def schedule_prune(thread_id: str, app) -> None:
@@ -1829,6 +1829,8 @@ async def thread_exists(thread_id: str) -> bool:
         cp = await _get_async_checkpointer()
         if not hasattr(cp, "aget_tuple"):
             raise CheckpointUnavailable("会话存储不支持状态查询")
+        if isinstance(cp, _redis_saver_type) and is_deleted_head(await read_head(cp, thread_id)):
+            return False
         return (await cp.aget_tuple({"configurable": {"thread_id": thread_id}})) is not None
     except Exception as exc:
         logger.warning("查询会话是否存活失败(%s): %s", thread_id, exc)
@@ -2016,7 +2018,7 @@ def _tool_summary(name: str, content: str, ok: bool) -> str:
 async def _stream_turn(graph, turn, config):
     final = None
     try:
-        async with staged_turn(graph):
+        async with staged_turn(graph) as stage:
             async with aclosing(graph.astream(
                 turn, config=config, stream_mode=["messages", "custom", "checkpoints"],
                 subgraphs=True, durability=DURABILITY, version="v2",
@@ -2031,18 +2033,24 @@ async def _stream_turn(graph, turn, config):
             if (final is None or final["next"] or values.get("request_id") != turn["request_id"]
                     or not str(values.get("answer") or "").strip()):
                 raise CheckpointUnavailable("本轮回答的最终状态不可用")
-
-        # The iterator has exited and the write completed. Read back this run's
-        # specific checkpoint before exposing the final state from the stream.
-        try:
-            saved = await graph.aget_state(final["config"])
-        except Exception as exc:
-            raise CheckpointUnavailable("读取本轮最终检查点失败") from exc
-        if saved.next or dict(saved.values or {}).get("request_id") != turn["request_id"]:
-            raise CheckpointUnavailable("本轮最终检查点与当前请求不符")
+            if stage is not None:
+                stage.verify_final(final["config"], values)
+        if stage is None:
+            # Direct library callers can supply a saver without HTTP staging.
+            try:
+                saved = await graph.aget_state(final["config"])
+            except Exception as exc:
+                raise CheckpointUnavailable("读取本轮最终检查点失败") from exc
+            if saved.next or dict(saved.values or {}).get("request_id") != turn["request_id"]:
+                raise CheckpointUnavailable("本轮最终检查点与当前请求不符")
+    except CheckpointOutcomeUnknown as exc:
+        yield {"type": "error", "ns": (), "data": {
+            "error": str(exc), "outcome": "unknown", "request_id": exc.request_id,
+        }}
+        return
     except CheckpointUnavailable as exc:
         logger.warning("[stream] 确认本轮最终状态失败: %s", exc, exc_info=exc.__cause__ is not None)
-        yield {"type": "error", "ns": (), "data": "会话存储暂不可用，请稍后重试"}
+        yield {"type": "error", "ns": (), "data": {"error": "会话存储暂不可用，请稍后重试"}}
         return
     yield {"type": "final", "ns": (), "data": values}
 
@@ -2260,7 +2268,7 @@ async def _answer_frames(parts, request: str, request_id: str, thread_id: str, t
         if _span:
             yield {"tool_time": _span}
     if _final_error:
-        yield {"error": _final_error}
+        yield _final_error
         return
 
     if _ttft_ms is None:

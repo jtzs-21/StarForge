@@ -3,24 +3,28 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
 
+MAX_MESSAGE_CHARS = 32_000
+MAX_HISTORY_MESSAGES = 200
+MAX_HISTORY_CHARS = 128_000
+
 
 class HistoryMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=32_000)
+    content: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
 
 
 class AskRequest(BaseModel):
-    request: str = Field(..., description="用户问题")
+    request: str = Field(..., max_length=MAX_MESSAGE_CHARS, description="用户问题")
     thread_id: str = Field("web", description="会话 id（同 id 挂接历史上下文，换 id 开新会话）")
     history: list[HistoryMessage] | None = Field(
-        None, max_length=200, description="替换对话前缀，空列表清空历史，省略则沿用检查点"
+        None, max_length=MAX_HISTORY_MESSAGES, description="替换对话前缀，空列表清空历史，省略则沿用检查点"
     )
 
     @field_validator("history")
     @classmethod
     def _limit_history_size(cls, history: list[HistoryMessage] | None):
-        if history is not None and sum(len(message.content) for message in history) > 128_000:
-            raise PydanticCustomError("history_too_long", "历史消息总长度不能超过 128000 字符")
+        if history is not None and sum(len(message.content) for message in history) > MAX_HISTORY_CHARS:
+            raise PydanticCustomError("history_too_long", f"历史消息总长度不能超过 {MAX_HISTORY_CHARS} 字符")
         return history
 
 

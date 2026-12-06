@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import StatsBar from './StatsBar.vue'
-import { ask, canRetry, retry, state, stop } from '../store'
+import { ask, canRetry, MAX_QUESTION_CHARS, retry, state, stop } from '../store'
 
 // 草稿存在 store 里（聊天区的示例问题要能写进来），这里只是一层读写代理
 const text = computed({
@@ -34,6 +34,10 @@ function autoGrow() {
 async function submit() {
   const v = text.value.trim()
   if (!v || state.streaming) return
+  if (Array.from(v).length > MAX_QUESTION_CHARS) {
+    await ask(v)
+    return
+  }
   text.value = ''
   await nextTick()
   autoGrow()

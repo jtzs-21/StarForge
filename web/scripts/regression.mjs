@@ -76,6 +76,16 @@ test('EOF without explicit completion is an interrupted answer', async () => {
   } finally { globalThis.fetch = original }
 })
 
+test('history budget rejection reaches the Web caller as a budget error', async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ detail: [
+    { loc: ['body', 'history'], type: 'history_too_long', msg: '历史消息总长度不能超过 128000 字符' },
+  ] }, { status: 422 })
+  try {
+    await assert.rejects(api.askStream('q', 't', new AbortController().signal, []).next(), /128000/)
+  } finally { globalThis.fetch = original }
+})
+
 test('delete failures and access token are checked explicitly', async () => {
   const original = globalThis.fetch
   globalThis.fetch = async () => Response.json({ ok: false })
@@ -204,6 +214,65 @@ test('regeneration sends the history prefix and uses canonical done text', async
   await store.editAndResend(0, '改写问题')
   assert.deepEqual(calls[1].history, [])
   assert.equal(store.state.streaming, false)
+})
+
+test('an oversized earlier answer is shortened in replay and stays intact locally', async () => {
+  const answer = '🌙'.repeat(40000)
+  let history
+  const store = makeStore({ async *askStream(_text, _id, _signal, prefix) {
+    history = prefix
+    yield { done: true, answer: '新版' }
+  } })
+  const session = store.curSession()
+  session.messages = [
+    { role: 'user', content: '较早问题' }, { role: 'assistant', content: answer },
+    { role: 'user', content: '当前问题' }, { role: 'assistant', content: '原回答' },
+  ]
+  await store.regenerate(3)
+  assert.equal(history[0].content, '较早问题')
+  assert.ok([...history[1].content].length <= 32000)
+  assert.match(history[1].content, /省略/)
+  assert.equal(session.messages[1].content, answer)
+})
+
+test('editing rejected by the server preserves the existing and persisted timeline', async () => {
+  const store = makeStore({ async *askStream() {
+    throw new Error('历史消息总长度超限')
+  } })
+  const session = store.curSession()
+  const original = [
+    { role: 'user', content: '原问题' }, { role: 'assistant', content: '原回答' },
+    { role: 'user', content: '后续问题' }, { role: 'assistant', content: '后续回答' },
+  ]
+  session.messages = original.slice()
+  localStorage.setItem('starforge_sessions', JSON.stringify([session]))
+  await store.editAndResend(0, '新问题')
+  assert.deepEqual(session.messages, original)
+  assert.deepEqual(JSON.parse(localStorage.getItem('starforge_sessions'))[0].messages, original)
+  assert.match(store.state.askError, /历史消息总长度超限/)
+})
+
+test('an incomplete edit replays the retained history on the next ordinary question', async () => {
+  const calls = []
+  const store = makeStore({ async *askStream(_text, _id, _signal, prefix) {
+    calls.push(prefix)
+    if (calls.length === 1) yield { error: '无法确认本轮是否已保存', outcome: 'unknown' }
+    else yield { done: true, answer: '新版' }
+  } })
+  const original = [{ role: 'user', content: '旧提问' }, { role: 'assistant', content: '旧回答' }]
+  store.curSession().messages = original.slice()
+  await store.editAndResend(0, '未确认的新问题')
+  await store.ask('继续')
+  assert.deepEqual(calls[1], original)
+})
+
+test('preflight rejects an oversized legacy question without changing its timeline', async () => {
+  const store = makeStore({ async *askStream() { assert.fail('preflight made a request') } })
+  const original = [{ role: 'user', content: '🌙'.repeat(32001) }, { role: 'assistant', content: '旧回答' }]
+  store.curSession().messages = original.slice()
+  await store.regenerate(1)
+  assert.deepEqual(store.curSession().messages, original)
+  assert.match(store.state.askError, /32000/)
 })
 
 const progress = load('utils/progress.ts')

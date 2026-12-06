@@ -10,7 +10,7 @@ from fastapi.sse import EventSourceResponse
 from starforge.config import settings
 from starforge.core.security import require_token
 from starforge.core.coordination import ThreadBusy, ask_slot, thread_slot
-from starforge.core.errors import CheckpointUnavailable, is_storage_unavailable
+from starforge.core.errors import CheckpointOutcomeUnknown, CheckpointUnavailable, is_storage_unavailable
 from starforge.middleware.logger import bind_context as bind_log_context
 from starforge.middleware.logger import reset_context as reset_log_context
 from starforge.schemas.ask import AskEvent, AskRequest, AskResponse, ThreadsExistRequest
@@ -67,17 +67,30 @@ async def ask(req: AskRequest, request: Request):
     # 为下游日志绑定本轮请求和会话 ID。
     token = bind_log_context(request_id, req.thread_id)
     try:
-        async with asyncio.timeout(settings.answer_deadline_seconds), _gate(request):
+        async with asyncio.timeout(settings.answer_deadline_seconds) as deadline, _gate(request):
             graph = await _get_multiagent(request)
             turn, config = build_turn_input(req.request, req.thread_id, request_id, req.history)
-            async with thread_slot(request.app, req.thread_id, shared=shared_checkpoint()):
-                async with ask_slot(request.app), staged_turn(graph):
+            async with thread_slot(request.app, req.thread_id, shared=shared_checkpoint(), answer_timeout=deadline):
+                async with ask_slot(request.app), staged_turn(graph) as stage:
                     result = await graph.ainvoke(turn, config=config, durability=DURABILITY)
+                    if stage is not None:
+                        if result.get("request_id") != request_id or not result.get("answer", "").strip():
+                            raise CheckpointUnavailable("本轮回答的最终状态不可用")
+                        stage.verify_final(None, result)
+                    response = AskResponse(
+                        route=result["next"],
+                        answer=format_review(
+                            result["answer"], result.get("review_comment", ""), bool(result.get("review_pass")),
+                        ),
+                        memory_hits=result.get("memory_hits", 0),
+                    )
     except ThreadBusy:
         raise HTTPException(status_code=409, detail=_THREAD_BUSY) from None
     except TimeoutError:
         logger.warning("[ask] 超出每轮墙钟上界 %ss，中止", settings.answer_deadline_seconds)
         raise HTTPException(status_code=504, detail="回答超时，已中止本轮") from None
+    except CheckpointOutcomeUnknown:
+        raise
     except Exception as exc:
         if is_storage_unavailable(exc):
             raise CheckpointUnavailable("会话存储暂不可用，请稍后重试") from exc
@@ -85,25 +98,17 @@ async def ask(req: AskRequest, request: Request):
     finally:
         reset_log_context(token)
     schedule_prune(req.thread_id, request.app)
-    return AskResponse(
-        route=result["next"],
-        answer=format_review(
-            result["answer"],
-            result.get("review_comment", ""),
-            bool(result.get("review_pass")),
-        ),
-        memory_hits=result.get("memory_hits", 0),
-    )
+    return response
 
 
 async def _produce_events(req: AskRequest, request: Request, queue: asyncio.Queue):
     token = bind_log_context(uuid.uuid4().hex, req.thread_id)
     terminal = None
     try:
-        async with asyncio.timeout(settings.answer_deadline_seconds), _gate(request):
+        async with asyncio.timeout(settings.answer_deadline_seconds) as deadline, _gate(request):
             graph = await _get_multiagent(request)
             history = {} if req.history is None else {"history": req.history}
-            async with thread_slot(request.app, req.thread_id, shared=shared_checkpoint()):
+            async with thread_slot(request.app, req.thread_id, shared=shared_checkpoint(), answer_timeout=deadline):
                 async with ask_slot(request.app), aclosing(
                     stream_answer(req.request, thread_id=req.thread_id, graph=graph, **history)
                 ) as events:
@@ -123,7 +128,8 @@ async def _produce_events(req: AskRequest, request: Request, queue: asyncio.Queu
         if is_storage_unavailable(exc):
             await queue.put({"error": "会话存储暂不可用，请稍后重试"})
         else:
-            await queue.put({"error": str(exc)})
+            logger.exception("[stream] 本轮执行失败")
+            await queue.put({"error": "服务器内部错误，请稍后重试"})
     else:
         if terminal is not None:
             if terminal.get("done"):

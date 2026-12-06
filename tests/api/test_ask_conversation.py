@@ -12,6 +12,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.redis.aio import AsyncRedisSaver
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
+from redis.exceptions import ConnectionError
 
 from starforge.api import app
 from starforge.config import settings
@@ -19,6 +20,7 @@ from starforge.core.coordination import close_coordination
 from starforge.core.exception_handlers import register_exception_handlers
 from starforge.core.redis_runtime import connection_args
 from starforge.orchestration import multiagent as M
+from starforge.orchestration import redis_checkpoint as R
 from starforge.routers.ask import router
 
 
@@ -38,7 +40,7 @@ def _config(thread_id):
 
 @pytest.fixture
 def conversation_app(monkeypatch):
-    async def setup(*, saver=None, wait=None, stream_text=False):
+    async def setup(*, saver=None, wait=None, stream_text=False, corrupt_request_id=False):
         if saver is None:
             saver = InMemorySaver()
 
@@ -55,6 +57,7 @@ def conversation_app(monkeypatch):
                 }, ensure_ascii=False),
                 "next": "chat",
                 "conversation": ["用户：" + state.request, "助手：答复 " + state.request],
+                **({"request_id": "another-run"} if corrupt_request_id else {}),
                 **({"summary": "旧摘要", "session_title": "旧标题",
                     "session_title_source": "原问题", "memory_hits": 4}
                    if state.request == "原问题" else {}),
@@ -128,6 +131,22 @@ def test_invalid_history_is_rejected_at_the_http_boundary(conversation_app, hist
     assert response.status_code == 422, response.text
 
 
+def test_question_and_history_accept_the_same_message_length(conversation_app):
+    async def run():
+        await conversation_app()
+        async with _client() as client:
+            content = "🌙" * 32000
+            assert (await client.post("/api/ask", json={"request": content})).status_code == 200
+            too_long = await client.post("/api/ask", json={"request": content + "🌙"})
+            assert too_long.status_code == 422, too_long.text
+            replay = await client.post("/api/ask", json={"request": "继续", "history": [
+                {"role": "user", "content": content}, {"role": "assistant", "content": "答复"},
+            ]})
+            assert replay.status_code == 200, replay.text
+
+    asyncio.run(run())
+
+
 def test_turn_blocks_same_thread_stream_delete_and_prune_but_allows_another_thread(
     conversation_app,
 ):
@@ -195,6 +214,41 @@ def test_sse_reads_the_saved_checkpoint_for_this_run(conversation_app):
     asyncio.run(run())
 
 
+def test_sse_completion_does_not_depend_on_a_post_commit_read(conversation_app):
+    class ReadLost(InMemorySaver):
+        async def aget_tuple(self, config):
+            if config["configurable"].get("checkpoint_id"):
+                raise ConnectionError("synthetic exact state read outage")
+            return await super().aget_tuple(config)
+
+    async def run():
+        await conversation_app(saver=ReadLost())
+        async with _client() as client:
+            frames = _frames(await client.post("/api/ask/stream", json={"request": "当前轮"}))
+            assert frames[-1].get("done"), frames
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("endpoint", ["/api/ask", "/api/ask/stream"])
+def test_confirmed_commit_may_finish_after_generation_deadline(conversation_app, monkeypatch, endpoint):
+    class SlowSaver(InMemorySaver):
+        async def aput(self, config, checkpoint, metadata, versions):
+            await asyncio.sleep(0.3)
+            return await super().aput(config, checkpoint, metadata, versions)
+
+    async def run():
+        monkeypatch.setattr(settings, "answer_deadline_seconds", 0.15)
+        await conversation_app(saver=SlowSaver())
+        async with _client() as client:
+            reply = await client.post(endpoint, json={"request": "月亮"})
+            assert reply.status_code == 200, reply.text
+            if endpoint.endswith("stream"):
+                assert _frames(reply)[-1].get("done"), reply.text
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("abort", ["timeout", "cancel", "error"])
 def test_aborted_history_replacement_preserves_checkpoint(conversation_app, monkeypatch, abort):
     async def run():
@@ -239,25 +293,18 @@ def test_aborted_history_replacement_preserves_checkpoint(conversation_app, monk
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("fault", ["write", "read", "foreign"])
+@pytest.mark.parametrize("fault", ["write", "foreign", "programming"])
 def test_sse_finalization_failure_retains_streamed_text(conversation_app, fault):
     class FaultySaver(InMemorySaver):
         async def aput(self, config, checkpoint, metadata, new_versions):
             if fault == "write":
+                raise ConnectionError("内部持久化写入故障")
+            if fault == "programming":
                 raise RuntimeError("内部持久化写入故障")
             return await super().aput(config, checkpoint, metadata, new_versions)
 
-        async def aget_tuple(self, config):
-            saved = await super().aget_tuple(config)
-            if saved is None:
-                return None
-            if fault == "read":
-                raise RuntimeError("内部持久化读取故障")
-            saved.checkpoint["channel_values"].update(request_id="another-run", answer="其他轮的正文")
-            return saved
-
     async def run():
-        await conversation_app(saver=FaultySaver(), stream_text=True)
+        await conversation_app(saver=FaultySaver(), stream_text=True, corrupt_request_id=fault == "foreign")
         async with _client() as client:
             return _frames(await client.post("/api/ask/stream", json={"request": "当前轮"}))
 
@@ -265,6 +312,7 @@ def test_sse_finalization_failure_retains_streamed_text(conversation_app, fault)
     assert "已经流出的正文" in "".join(frame.get("delta", "") for frame in frames)
     assert not any(frame.get("done") or "answer" in frame for frame in frames)
     assert "请稍后重试" in frames[-1].get("error", "")
+    assert ("服务器内部错误" in frames[-1]["error"]) == (fault == "programming")
 
 
 def test_sse_holds_lease_through_checkpoint_write_on_disconnect(conversation_app):
@@ -298,6 +346,42 @@ def test_sse_holds_lease_through_checkpoint_write_on_disconnect(conversation_app
             assert saved.checkpoint["channel_values"]["request"] == "当前轮"
             deletion = await client.delete("/api/ask/threads/web")
             assert deletion.json()["ok"] is True
+
+    asyncio.run(run())
+
+
+def test_shutdown_drains_a_dispatched_commit_before_closing_saver(conversation_app, monkeypatch):
+    async def run():
+        writing = asyncio.Event()
+        resume = asyncio.Event()
+        closed = asyncio.Event()
+
+        class SlowSaver(InMemorySaver):
+            async def aput(self, config, checkpoint, metadata, new_versions):
+                writing.set()
+                await resume.wait()
+                assert not closed.is_set()
+                return await super().aput(config, checkpoint, metadata, new_versions)
+
+            async def __aexit__(self, *_):
+                closed.set()
+
+        await conversation_app(saver=SlowSaver())
+        async with _client() as client:
+            write = asyncio.create_task(client.post("/api/ask", json={"request": "进行中"}))
+            async with asyncio.timeout(5):
+                await writing.wait()
+                monkeypatch.setattr(app.state, "checkpoint_closing", True, raising=False)
+                shutdown = asyncio.create_task(M.close_checkpointer())
+                try:
+                    refused = await client.post("/api/ask", json={"request": "新会话", "thread_id": "other"})
+                    assert refused.status_code == 503, refused.text
+                    assert not closed.is_set()
+                finally:
+                    resume.set()
+                assert (await write).status_code == 200
+                await shutdown
+                assert closed.is_set()
 
     asyncio.run(run())
 
@@ -374,5 +458,234 @@ def test_native_workers_share_turn_lease_and_persist_sse_before_reconnect(
                 await close_coordination(worker)
                 for name in (saver.checkpoints_index.name, saver.checkpoint_writes_index.name):
                     await saver._redis.execute_command("FT.DROPINDEX", name)
+
+    asyncio.run(run())
+
+
+@pytest.fixture
+def native_session(conversation_app, monkeypatch):
+    url = os.getenv("STARFORGE_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("requires isolated Redis")
+    from starforge.routers import ask as routes
+
+    monkeypatch.setattr(settings, "redis_checkpoint_url", url)
+    monkeypatch.setattr(routes, "schedule_prune", lambda *_: None)
+    thread_id = "test-head-" + uuid.uuid4().hex
+    return conversation_app, AsyncRedisSaver(redis_url=url, connection_args=connection_args(checkpoint=True)), thread_id
+
+
+@pytest.mark.parametrize("fault", ["preparation", "readback", "lost_ack", "unknown_ack", "deadline"])
+def test_native_commit_result_matches_durable_head(native_session, monkeypatch, fault):
+    setup, saver, thread_id = native_session
+
+    async def run():
+        async with saver:
+            await setup(saver=saver, stream_text=True)
+            legacy = M._build_graph().compile(checkpointer=saver)
+            await legacy.ainvoke({"request": "原问题", "request_id": "legacy"}, _config(thread_id),
+                                 durability=M.DURABILITY)
+            seed = await saver.aget_tuple(_config(thread_id))
+            aput, aget, evaluate = saver.aput.__func__, saver.aget_tuple, saver._redis.eval
+            calls = 0
+
+            async def prepared(self, *args, **kwargs):
+                result = await aput(self, *args, **kwargs)
+                raise ConnectionError("synthetic failure after SDK builds the candidate")
+
+            async def read(config):
+                if config["configurable"].get("checkpoint_id"):
+                    raise ConnectionError("synthetic post-publication exact read loss")
+                return await aget(config)
+
+            async def eval_fault(script, nkeys, *args):
+                nonlocal calls
+                if script != R._PUBLISH:
+                    return await evaluate(script, nkeys, *args)
+                calls += 1
+                if fault == "deadline":
+                    await asyncio.sleep(0.35)
+                result = await evaluate(script, nkeys, *args)
+                if fault == "unknown_ack" or fault == "lost_ack" and calls == 1:
+                    raise ConnectionError("synthetic acknowledgement loss after execution")
+                return result
+
+            if fault == "preparation":
+                monkeypatch.setattr(type(saver), "aput", prepared)
+            if fault == "readback":
+                monkeypatch.setattr(saver, "aget_tuple", read)
+            if fault == "deadline":
+                monkeypatch.setattr(settings, "answer_deadline_seconds", 0.25)
+            monkeypatch.setattr(saver._redis, "eval", eval_fault)
+            try:
+                async with _client() as client:
+                    frame = _frames(await client.post("/api/ask/stream", json={
+                        "request": "替换", "history": [], "thread_id": thread_id,
+                    }))[-1]
+                    after = await aget(_config(thread_id))
+                    if fault == "preparation":
+                        assert frame.get("error") and not frame.get("done"), frame
+                        assert after.config == seed.config
+                        monkeypatch.setattr(type(saver), "aput", aput)
+                    elif fault == "unknown_ack":
+                        assert frame.get("outcome") == "unknown", frame
+                        assert not frame.get("done")
+                        assert frame["request_id"] == after.checkpoint["channel_values"]["request_id"]
+                    else:
+                        assert frame.get("done"), frame
+                        assert frame["request_id"] == after.checkpoint["channel_values"]["request_id"]
+                        assert calls == (2 if fault == "lost_ack" else 1)
+                    monkeypatch.setattr(saver._redis, "eval", evaluate)
+                    monkeypatch.setattr(settings, "answer_deadline_seconds", 5)
+                    retry = await client.post("/api/ask", json={"request": "继续", "thread_id": thread_id})
+                    question = "原问题" if fault == "preparation" else "替换"
+                    assert json.loads(retry.json()["answer"])["history"][0] == "用户：" + question
+            finally:
+                await saver.adelete_thread(thread_id)
+                await close_coordination(app)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mutation", ["publish", "publish_after_delete", "delete", "prune"])
+def test_native_stale_mutation_cannot_overwrite_or_remove_a_new_commit(native_session, monkeypatch, mutation):
+    setup, saver, thread_id = native_session
+
+    async def run():
+        async with saver:
+            await setup(saver=saver)
+            newer_app = FastAPI()
+            register_exception_handlers(newer_app)
+            newer_app.include_router(router)
+            evaluate = saver._redis.eval
+            entered = asyncio.Event()
+            resume = asyncio.Event()
+            script_under_test = {"delete": R._DELETE, "prune": R._PRUNE}.get(mutation, R._PUBLISH)
+
+            async def delay(script, nkeys, *args):
+                if script == script_under_test and not entered.is_set():
+                    entered.set()
+                    await resume.wait()
+                return await evaluate(script, nkeys, *args)
+
+            try:
+                async with _client() as first, _client(newer_app) as newer:
+                    for question in ("原问题", "第二轮", "第三轮"):
+                        seed = await first.post("/api/ask", json={"request": question, "thread_id": thread_id})
+                        assert seed.status_code == 200, seed.text
+                    monkeypatch.setattr(saver._redis, "eval", delay)
+                    if mutation in ("publish", "publish_after_delete"):
+                        stale = first.post("/api/ask", json={"request": "旧写入", "thread_id": thread_id, "history": []})
+                    elif mutation == "delete":
+                        stale = first.delete(f"/api/ask/threads/{thread_id}")
+                    else:
+                        stale = M._prune_bg(thread_id, app)
+                    pending = asyncio.create_task(stale)
+                    async with asyncio.timeout(8):
+                        try:
+                            await entered.wait()
+                            if mutation != "prune":
+                                assert await saver._redis.delete(R.thread_lease_key(thread_id)) == 1
+                            if mutation == "publish_after_delete":
+                                deleted = await newer.delete(f"/api/ask/threads/{thread_id}")
+                                assert deleted.json().get("ok"), deleted.text
+                            else:
+                                turn = await newer.post("/api/ask", json={"request": "新提交", "thread_id": thread_id})
+                                assert turn.status_code == 200, turn.text
+                        finally:
+                            resume.set()
+                        result = await pending
+                    if mutation != "prune":
+                        assert result.status_code == 503, result.text
+                    if mutation == "publish_after_delete":
+                        assert not await M.thread_exists(thread_id)
+                        fresh = await newer.post("/api/ask", json={"request": "重新开始", "thread_id": thread_id})
+                        assert json.loads(fresh.json()["answer"])["history"] == []
+                    else:
+                        state = (await saver.aget_tuple(_config(thread_id))).checkpoint["channel_values"]
+                        assert state["request"] == "新提交"
+                        assert state["conversation"][0] == "用户：原问题"
+            finally:
+                await saver.adelete_thread(thread_id)
+                await saver._redis.delete(R.latest_key(saver, thread_id))
+                await close_coordination(app)
+                await close_coordination(newer_app)
+
+    asyncio.run(run())
+
+
+def test_native_disconnect_during_acknowledgement_leaves_a_single_committed_turn(native_session, monkeypatch):
+    setup, saver, thread_id = native_session
+
+    async def run():
+        async with saver:
+            await setup(saver=saver, stream_text=True)
+            entered = asyncio.Event()
+            resume = asyncio.Event()
+            evaluate = saver._redis.eval
+
+            async def delay_ack(script, nkeys, *args):
+                result = await evaluate(script, nkeys, *args)
+                if script == R._PUBLISH:
+                    entered.set()
+                    await resume.wait()
+                return result
+
+            monkeypatch.setattr(saver._redis, "eval", delay_ack)
+            try:
+                async with _client() as client:
+                    turn = asyncio.create_task(client.post("/api/ask/stream", json={
+                        "request": "已提交", "thread_id": thread_id,
+                    }))
+                    async with asyncio.timeout(5):
+                        try:
+                            await entered.wait()
+                            turn.cancel()
+                            blocked = await client.delete(f"/api/ask/threads/{thread_id}")
+                            assert blocked.status_code == 409, blocked.text
+                        finally:
+                            resume.set()
+                        with pytest.raises(asyncio.CancelledError):
+                            await turn
+                    retry = await client.post("/api/ask", json={"request": "继续", "thread_id": thread_id})
+                    assert json.loads(retry.json()["answer"])["history"] == ["用户：已提交", "助手：答复 已提交"]
+            finally:
+                await saver.adelete_thread(thread_id)
+                await close_coordination(app)
+
+    asyncio.run(run())
+
+
+def test_native_delete_reconciles_a_lost_acknowledgement(native_session, monkeypatch):
+    setup, saver, thread_id = native_session
+
+    async def run():
+        async with saver:
+            await setup(saver=saver)
+            evaluate = saver._redis.eval
+            calls = 0
+
+            async def lose_ack(script, nkeys, *args):
+                nonlocal calls
+                result = await evaluate(script, nkeys, *args)
+                if script == R._DELETE:
+                    calls += 1
+                    if calls == 1:
+                        raise ConnectionError("synthetic deletion acknowledgement loss")
+                return result
+
+            try:
+                async with _client() as client:
+                    seed = await client.post("/api/ask", json={"request": "原问题", "thread_id": thread_id})
+                    assert seed.status_code == 200
+                    monkeypatch.setattr(saver._redis, "eval", lose_ack)
+                    deleted = await client.delete(f"/api/ask/threads/{thread_id}")
+                    assert deleted.json().get("ok"), deleted.text
+                    assert calls == 2
+                    assert not await M.thread_exists(thread_id)
+            finally:
+                await saver._redis.delete(R.latest_key(saver, thread_id))
+                await saver.adelete_thread(thread_id)
+                await close_coordination(app)
 
     asyncio.run(run())

@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
-from starforge.core.errors import CheckpointUnavailable, is_storage_unavailable
+from starforge.core.errors import CheckpointOutcomeUnknown, CheckpointUnavailable, is_storage_unavailable
 
 logger = logging.getLogger("starforge")
 
@@ -23,6 +23,13 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     for kind in (CheckpointUnavailable, RedisConnectionError, RedisTimeoutError):
         app.add_exception_handler(kind, storage_unavailable)
+
+    @app.exception_handler(CheckpointOutcomeUnknown)
+    async def checkpoint_outcome_unknown(request: Request, exc: CheckpointOutcomeUnknown):
+        return JSONResponse(status_code=503, content={
+            "success": False, "code": 503, "message": str(exc),
+            "detail": {"outcome": "unknown", "request_id": exc.request_id},
+        })
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException):

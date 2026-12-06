@@ -12,7 +12,29 @@ async function checked(resp: Response): Promise<Response> {
     window.dispatchEvent(new Event('starforge-auth-required'))
     throw new Error('请先设置访问令牌，再重试')
   }
-  if (!resp.ok) throw new Error(`请求失败 ${resp.status}`)
+  if (!resp.ok) {
+    const body = await resp.json().catch(() => null)
+    if (resp.status === 422 && Array.isArray(body?.detail)) {
+      const field = body.detail.find((issue: { loc?: unknown[] }) => issue.loc?.[1] === 'request'
+        || issue.loc?.[1] === 'history')
+      if (field?.type === 'string_too_long' && field.loc[1] === 'request') {
+        throw new Error(`问题不能超过 ${field.ctx.max_length} 字符，请缩短后再发`)
+      }
+      if (field?.loc[1] === 'history') {
+        if (field.type === 'history_too_long' && typeof field.msg === 'string') {
+          throw new Error(field.msg)
+        }
+        if (field.type === 'too_long') {
+          throw new Error(`服务器最多接收 ${field.ctx.max_length} 条历史消息`)
+        }
+        if (field.type === 'string_too_long') {
+          throw new Error(`每条历史消息不能超过 ${field.ctx.max_length} 字符`)
+        }
+        throw new Error('对话历史格式不符')
+      }
+    }
+    throw new Error(typeof body?.message === 'string' ? body.message : `请求失败 ${resp.status}`)
+  }
   return resp
 }
 

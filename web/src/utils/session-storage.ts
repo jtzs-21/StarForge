@@ -20,6 +20,12 @@ export interface RecoveryAttempt {
   token: string
 }
 
+export interface StartedAttempt extends RecoveryAttempt {
+  bases: ReadonlySet<number>
+}
+
+export class StaleSession extends Error {}
+
 interface Recovery {
   id: string
   last: number
@@ -234,14 +240,15 @@ export async function clearUncommittedAttempt(id: string, attempt: RecoveryAttem
   })
 }
 
-/** 持久化无正文的标记后，在再次检查墓碑的事务内同步启动请求。 */
+/** 提交无正文标记后，在再次检查墓碑和会话版本的事务内同步启动请求。 */
 export async function startUnlessDeleted<T>(
-  id: string, canStart: () => boolean,
-  start: (attempt: RecoveryAttempt, pendingThrough: number, confirmed: number) => T,
+  id: string, bases: ReadonlySet<number>, canStart: () => boolean,
+  start: (attempt: StartedAttempt, pendingThrough: number) => T,
 ): Promise<T | null | undefined> {
   if (wasDeletedInLegacyStorage(id)) return null
   let attempt: RecoveryAttempt | undefined
   let deleted = false
+  let stale = false
   let dispatched = false
   try {
     const token = crypto.getRandomValues(new Uint32Array(4)).join('-')
@@ -249,19 +256,24 @@ export async function startUnlessDeleted<T>(
       deleted = session?.data === null || wasDeletedInLegacyStorage(id)
       if (deleted || !canStart()) return
       const recovery: Recovery = existingRecovery ?? { id, last: 0, confirmed: 0, pending: [] }
+      stale = !bases.has(recovery.confirmed)
+      if (stale) return
       attempt = { order: recovery.last + 1, token }
       const pending = [...recovery.pending, attempt]
       const older = pending.length > MAX_PENDING_ATTEMPTS ? pending.shift()?.order : recovery.older
       return { recovery: { ...recovery, last: attempt.order, pending, older } }
     })
     if (deleted) return null
+    if (stale) throw new StaleSession()
     if (!attempt || !canStart()) return
     const reserved = attempt
     return await readSendGate(id, recovery => {
+      if (!canStart()) return
+      if (!bases.has(recovery?.confirmed ?? 0)) throw new StaleSession()
       // A later reservation may have already started. A superseded reservation cannot send out of order.
-      if (!recovery || recovery.pending.at(-1)?.token !== reserved.token || !canStart()) return
+      if (!recovery || recovery.pending.at(-1)?.token !== reserved.token) return
       const pendingThrough = recovery.pending.at(-2)?.order ?? recovery.older ?? 0
-      const result = start(reserved, pendingThrough, recovery.confirmed)
+      const result = start({ ...reserved, bases }, pendingThrough)
       dispatched = true
       return result
     })
@@ -315,7 +327,7 @@ async function readSendGate<T>(id: string, start: (recovery: Recovery | undefine
 }
 
 export async function saveSession(
-  session: Session, knownConfirmed: number, confirmed?: RecoveryAttempt,
+  session: Session, knownConfirmed: number, confirmed?: StartedAttempt,
 ): Promise<SaveResult> {
   const id = session.id
   if (wasDeletedInLegacyStorage(id)) return 'deleted'
@@ -337,8 +349,9 @@ export async function saveSession(
       }
       const latestConfirmed = recovery?.confirmed ?? 0
       const candidate = confirmed?.order ?? knownConfirmed
-      if (candidate < latestConfirmed || (candidate > latestConfirmed
-          && !recovery?.pending.some(mark => mark.token === confirmed?.token))) {
+      const canAdvance = confirmed?.bases.has(latestConfirmed)
+        && recovery?.pending.some(mark => mark.token === confirmed.token)
+      if (candidate < latestConfirmed || (candidate > latestConfirmed && !canAdvance)) {
         result = 'superseded'
         return
       }

@@ -191,6 +191,95 @@ function freshRecoveryTab(id) {
   return tab
 }
 
+for (const mode of ['ordinary', 'edit', 'regenerate']) {
+  test(`obsolete base blocks ${mode} before HTTP and preserves confirmed history on reload`, async () => {
+    const { open, requests, id, marker } = recoveryStore([() => done('另一页确认的回答')])
+    const owner = await open()
+    const tab = freshRecoveryTab(id)
+    const stale = await open(tab)
+    await owner.ask('另一页确认的问题')
+    const original = [...stale.curSession().messages]
+    let accepted = false
+    stale.state.draft = '  我的新草稿  '
+    let recoveryWrites = 0
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function (...args) {
+      if (this.name === 'recovery') recoveryWrites++
+      return put.apply(this, args)
+    }
+    try {
+      if (mode === 'ordinary') await stale.ask('我的新草稿', true, undefined, () => { stale.state.draft = '' })
+      else if (mode === 'edit') await stale.editAndResend(0, '我的编辑稿', () => { accepted = true })
+      else await stale.regenerate(1)
+    } finally { IDBObjectStore.prototype.put = put }
+    assert.equal(requests.length, 1)
+    assert.equal(recoveryWrites, 0)
+    assert.match(stale.state.storageNotice, /未发送.*刷新/)
+    assert.equal(stale.state.draft, '  我的新草稿  ')
+    assert.equal(accepted, false)
+    assert.deepEqual(stale.curSession().messages, original)
+    assert.equal(tab.getItem(marker), null)
+    const fresh = await open(tab)
+    assert.equal(fresh.curSession().messages.at(-1).content, '另一页确认的回答')
+    await fresh.ask('更新后正常追问')
+    assert.equal('history' in requests[1], false)
+    assert.ok((await open(tab)).curSession().messages.some(m => m.content === '另一页确认的回答'))
+  })
+}
+
+test('obsolete base is rechecked after the asynchronous send reservation', async () => {
+  let arrived, respond
+  const atServer = new Promise(resolve => { arrived = resolve })
+  const first = new Promise(resolve => { respond = resolve })
+  const { open, requests, id, marker } = recoveryStore([() => { arrived(); return first }])
+  const owner = await open()
+  const tab = freshRecoveryTab(id)
+  const stale = await open(tab)
+  const finishing = owner.ask('正在完成的提问')
+  await atServer
+  const held = holdWriteAcknowledgement(record => record.id === id && record.pending?.length === 2)
+  const waiting = stale.ask('排在确认之后的旧追问')
+  try {
+    await held.nativeCommit
+    respond(done('在旧追问启动前保存的回答'))
+    await finishing
+  } finally {
+    held.release()
+    held.restore()
+    respond(done('在旧追问启动前保存的回答'))
+    await waiting
+  }
+  assert.equal(requests.length, 1)
+  assert.match(stale.state.storageNotice, /未发送.*刷新/)
+  assert.equal(tab.getItem(marker), null)
+  const fresh = await open(tab)
+  await fresh.ask('重新打开后的追问')
+  assert.equal('history' in requests[1], false)
+  assert.equal(fresh.curSession().messages[3].content, '在旧追问启动前保存的回答')
+})
+
+test('obsolete base cannot publish a late done merely because its reservation has a higher order', async () => {
+  let startedFirst, startedSecond, finishFirst, finishSecond
+  const firstStarted = new Promise(resolve => { startedFirst = resolve })
+  const secondStarted = new Promise(resolve => { startedSecond = resolve })
+  const first = new Promise(resolve => { finishFirst = resolve })
+  const second = new Promise(resolve => { finishSecond = resolve })
+  const { open, id } = recoveryStore([() => { startedFirst(); return first }, () => { startedSecond(); return second }])
+  const a = await open()
+  const b = await open(freshRecoveryTab(id))
+  const savingA = a.ask('较早启动')
+  await firstStarted
+  const savingB = b.ask('较晚启动')
+  await secondStarted
+  finishFirst(done('先确认的回答'))
+  await savingA
+  finishSecond(done('基于旧历史的迟到回答'))
+  await savingB
+  const reloaded = await open(freshRecoveryTab(id))
+  assert.equal(reloaded.curSession().messages.at(-1).content, '先确认的回答')
+  assert.match(b.state.storageNotice, /已在另一标签页更新/)
+})
+
 test('shared recovery covers a committed request whose page disappears before done', async () => {
   let committed, release
   const reachedServer = new Promise(resolve => { committed = resolve })

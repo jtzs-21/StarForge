@@ -5,9 +5,9 @@ import type { Message, Session, StreamFrame } from './types'
 import { createProgress, finishProgress, updateProgress } from './utils/progress'
 import {
   clearUncommittedAttempt, deleteStoredSession, isSessionDeleted, loadSessions, onSessionStorageUpgrade,
-  saveSession, startUnlessDeleted,
+  saveSession, StaleSession, startUnlessDeleted,
 } from './utils/session-storage'
-import type { RecoveryAttempt } from './utils/session-storage'
+import type { StartedAttempt } from './utils/session-storage'
 
 const THREAD_KEY = 'starforge_thread'
 const MAX_SESSION_MESSAGES = 50
@@ -50,7 +50,7 @@ export const state = reactive({
 
 interface AskAttempt {
   controller: AbortController
-  request?: RecoveryAttempt
+  request?: StartedAttempt
   terminal: { answer: string } | null
   finishPresentation: boolean
 }
@@ -59,8 +59,9 @@ let activeAsk: AskAttempt | null = null
 const latestSaves = new Map<string, symbol>()
 interface ReplayState {
   pending?: number
-  confirmed?: RecoveryAttempt
+  confirmed?: StartedAttempt
   savedThrough: number
+  unsavedConfirmations: Set<number>
 }
 const replayStates = new Map<string, ReplayState>()
 let confirmedAttempts = new Map<string, number>()
@@ -106,7 +107,10 @@ function startReplay(id: string): ReplayState {
   let replay = replayStates.get(id)
   if (!replay) {
     // A marker restored after a reload predates every request in this page.
-    replay = { pending: sessionStorage.getItem(key) === null ? undefined : 0, savedThrough: -1 }
+    replay = {
+      pending: sessionStorage.getItem(key) === null ? undefined : 0,
+      savedThrough: -1, unsavedConfirmations: new Set(),
+    }
   }
   if (replay.pending === undefined) sessionStorage.setItem(key, '1')
   replayStates.set(id, replay)
@@ -139,6 +143,9 @@ async function persist(s: Session): Promise<void> {
     // This snapshot can only confirm requests through its own success frame.
     replay.savedThrough = Math.max(replay.savedThrough, confirmed.order)
     confirmedAttempts.set(s.id, Math.max(confirmedAttempts.get(s.id) ?? 0, confirmed.order))
+    for (const order of replay.unsavedConfirmations) {
+      if (order <= replay.savedThrough) replay.unsavedConfirmations.delete(order)
+    }
     clearSavedReplay(s.id, replay)
   }
   if (latestSaves.get(s.id) !== save) return
@@ -365,10 +372,15 @@ async function runAsk(
   try {
     const canStart = () => state.storageStatus === 'ready' && !attempt.controller.signal.aborted
       && options.canStart?.() !== false
-    frames = await startUnlessDeleted(s.id, canStart, (request, pendingThrough, confirmed) => {
-      const known = replayStates.get(s.id)?.confirmed?.order ?? confirmedAttempts.get(s.id) ?? 0
+    const currentReplay = replayStates.get(s.id)
+    const durable = confirmedAttempts.get(s.id) ?? 0
+    const known = currentReplay?.confirmed?.order ?? durable
+    // A save may become durable at any point while we wait for the send reservation.
+    const bases = new Set(currentReplay?.unsavedConfirmations)
+    bases.add(durable)
+    frames = await startUnlessDeleted(s.id, bases, canStart, (request, pendingThrough) => {
       const history = options.history !== undefined || needsReplay(s.id) || hasUnresolvedTurn(s.messages)
-        || Math.max(pendingThrough, confirmed) > known
+        || pendingThrough > known
         ? replayHistory(options.history ?? messages.slice(0, -1)) : undefined
       const stream = askStream(text, s.id, attempt.controller.signal, history)
       replay = startReplay(s.id)
@@ -381,7 +393,9 @@ async function runAsk(
   } catch (error) {
     clearGeneration()
     if ((error as DOMException | null)?.name === 'VersionError') markStorageOutdated()
-    else if (state.storageStatus === 'ready') state.storageNotice = '无法核验会话，提问未发送。请重试。'
+    else if (error instanceof StaleSession) {
+      state.storageNotice = '此会话已在另一标签页更新，未发送。请复制草稿后刷新页面，再重试。'
+    } else if (state.storageStatus === 'ready') state.storageNotice = '无法核验会话，提问未发送。请重试。'
     return
   }
   if (!frames) {
@@ -463,7 +477,10 @@ async function runAsk(
         finishProgress(progress, 'complete')
         const finalAnswer: Message = { ...answer, content: target, disposition: 'confirmed' }
         messageKeys.set(finalAnswer, messageIdentity(answer))
-        if (replay) replay.confirmed = attempt.request
+        if (replay && attempt.request) {
+          replay.confirmed = attempt.request
+          replay.unsavedConfirmations.add(attempt.request.order)
+        }
         saved = publish(finalAnswer)
         if (options.replacement) options.onAccepted?.()
 

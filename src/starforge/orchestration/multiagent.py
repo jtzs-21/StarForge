@@ -61,7 +61,7 @@ from starforge.orchestration.agents import (
     researcher_prompt,
     science_teacher_prompt,
 )
-from starforge.core.cache import qa_get, qa_set, semantic_get_stats
+from starforge.core.cache import qa_get, qa_set, semantic_cache_enabled, semantic_get_stats
 from starforge.core.errors import CheckpointUnavailable
 from starforge.core.redis_runtime import connection_args
 from starforge.middleware.logger import (
@@ -82,6 +82,7 @@ from starforge.sources.memory import (
     save_profile,
     save_topic_sources,
     search_research,
+    try_memory_generation,
     write_guard,
 )
 from starforge.core.structured import (
@@ -1067,7 +1068,13 @@ def load_memory_node(state: AgentState) -> dict:
     """
     t0 = time.monotonic()
     request = state.request
-    cached = None if is_evaluating() else qa_get(state.user_id, request)
+    deletion_revision = try_memory_generation() if semantic_cache_enabled() else None
+    cached = (qa_get(state.user_id, request, deletion_revision=deletion_revision)
+              if deletion_revision is not None else None)
+    if cached and try_memory_generation() != deletion_revision:
+        # Redis 查询期间可能已删除；回到检索流程，本轮跳过 QA 回填。
+        cached = None
+        deletion_revision = None
     if cached:
         memory_text = _drop_stale_tags(cached.get("memory_text", ""),
                                        cached.get("query"), request)
@@ -1122,10 +1129,13 @@ def load_memory_node(state: AgentState) -> dict:
             "以下是此前搜索到的资料（含来源），可作参考：\n"
             + wrap_untrusted(search_hit, "search_cache")
         )
-    if not is_evaluating() and not cached and memory_hits:
+    if (deletion_revision is not None and not cached and memory_hits
+            and try_memory_generation() == deletion_revision):
         topics = list({hit["entity"].get("topic", "") for _q, hit in rows
                        if hit["entity"].get("topic")})
-        qa_set(state.user_id, request, memory_text, old_memory, old_topic, topics)
+        # 校验之后仍可能有删除，写入必须使用开始检索前观察到的版本。
+        qa_set(state.user_id, request, memory_text, old_memory, old_topic, topics,
+               deletion_revision=deletion_revision)
     _time_sensitive = any(w in request for w in ("最新", "今年", "最近", "现在", "现状", "当前", "进展", "2026"))
     memory_high = high_score >= 0.7 and not _time_sensitive
 

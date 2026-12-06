@@ -165,6 +165,15 @@ def memory_generation() -> int:
     return _generations()[0]
 
 
+def try_memory_generation() -> int | None:
+    """读取失败时返回 None，区分正常的初始删除版本 0。"""
+    try:
+        return memory_generation()
+    except Exception:
+        logger.warning("记忆删除版本不可用，跳过 QA 缓存", exc_info=True)
+        return None
+
+
 def memory_cache_generation() -> int:
     """知识写入版本，进检索缓存键。"""
     return _generations()[1]

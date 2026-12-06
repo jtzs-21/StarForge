@@ -54,40 +54,40 @@ def test_native_single_document_search_invalidation_and_ttl(native, monkeypatch)
     r, _, _ = native
     idx = C._get_index()
     assert idx is not None
-    C.qa_set("u", "原问题", "记忆正文", topics=["木星,大红斑"])
-    C.qa_set("other", "原问题", "其他用户正文")
+    C.qa_set("u", "原问题", "记忆正文", topics=["木星,大红斑"], deletion_revision=0)
+    C.qa_set("other", "原问题", "其他用户正文", deletion_revision=0)
     C.semantic_set("搜索原问题", "搜索正文", 60, scope="u")
-    assert C.qa_get("u", "改写问题")["memory_text"] == "记忆正文"
-    assert C.qa_get("missing", "改写问题") is None
+    assert C.qa_get("u", "改写问题", deletion_revision=0)["memory_text"] == "记忆正文"
+    assert C.qa_get("missing", "改写问题", deletion_revision=0) is None
     assert C.semantic_get("改写搜索", scope="u") == "搜索正文"
     assert C.semantic_get("搜索原问题", scope="other") is None
-    key = C._record_key("qa", "u", "原问题")
+    key = C._record_key("qa", "u", "原问题", deletion_revision=0)
     assert r.type(key) == "hash" and 0 < r.ttl(key) <= C.QA_TTL
     assert "body" not in [a.name for a in idx.schema.fields.values()]
     C.invalidate_qa_for_topic("木星,大红斑")
     assert not r.exists(key)
-    assert C.qa_get("u", "改写问题") is None
+    assert C.qa_get("u", "改写问题", deletion_revision=0) is None
     semantic_key = C._record_key("semantic", "u", "搜索原问题")
     r.pexpire(semantic_key, 1)
     time.sleep(0.02)
     assert C.semantic_get("改写搜索", scope="u") is None
-    assert C.qa_get("other", "原问题")["memory_text"] == "其他用户正文"
+    assert C.qa_get("other", "原问题", deletion_revision=0)["memory_text"] == "其他用户正文"
 
 
 def test_native_exact_only_rewrite_and_page_quality(native, monkeypatch):
     r, _, url = native
     C._get_index()
-    C.qa_set("u", "问题", "旧正文")
+    C.qa_set("u", "问题", "旧正文", deletion_revision=0)
 
     def fail(_):
         raise RuntimeError("embedding unavailable")
 
     monkeypatch.setattr(C, "_embed", fail)
-    C.qa_set("u", "问题", "新正文")
-    assert C.qa_get("u", "问题")["memory_text"] == "新正文"
-    assert r.hget(C._record_key("qa", "u", "问题"), "has_vector") == "0"
-    assert not r.hexists(C._record_key("qa", "u", "问题"), "emb")
-    assert C.qa_get("u", "改写问题") is None
+    C.qa_set("u", "问题", "新正文", deletion_revision=0)
+    assert C.qa_get("u", "问题", deletion_revision=0)["memory_text"] == "新正文"
+    assert r.hget(C._record_key("qa", "u", "问题", deletion_revision=0), "has_vector") == "0"
+    assert not r.hexists(C._record_key("qa", "u", "问题", deletion_revision=0), "emb")
+    assert C.qa_get("u", "改写问题", deletion_revision=0) is None
     C.page_set(url, "全文", "fetch")
     C.page_set(url, "节选", "search")
     assert C.page_get(url)["text"] == "全文"
@@ -184,7 +184,7 @@ def test_native_clearing_content_keeps_live_search_and_ask_leases(native, monkey
             assert all(key.startswith(namespace + ":") for key in keys)
             return r.unlink(*keys)
 
-    C.qa_set("u", "问题", "正文")
+    C.qa_set("u", "问题", "正文", deletion_revision=0)
     C.semantic_set("问题", "搜索正文", 60)
     lease_key = namespace + ":lease:search:active"
     lock = r.lock(lease_key, timeout=10)

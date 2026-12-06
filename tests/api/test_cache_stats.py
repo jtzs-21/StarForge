@@ -30,14 +30,14 @@ def test_metrics_separate_exact_semantic_miss_and_error(redis_cache, monkeypatch
     monkeypatch.setattr(metrics, "_times", {})
     from collections import Counter
     monkeypatch.setattr(metrics, "_bytes", Counter())
-    C.qa_set("u", "原问题", "正文")
-    C.qa_get("u", "原问题")
-    C.qa_get("u", "改写问题")
-    C.qa_get("other", "原问题")
+    C.qa_set("u", "原问题", "正文", deletion_revision=0)
+    C.qa_get("u", "原问题", deletion_revision=0)
+    C.qa_get("u", "改写问题", deletion_revision=0)
+    C.qa_get("other", "原问题", deletion_revision=0)
     def fail(*args):
         raise RuntimeError("unavailable")
     monkeypatch.setattr(r, "hget", fail)
-    C.qa_get("u", "原问题")
+    C.qa_get("u", "原问题", deletion_revision=0)
     stats = snapshot()["operations"]["qa.get"]
     assert stats["counts"] == {"exact_hit": 1, "semantic_hit": 1, "miss": 1, "error": 1}
     assert stats["bytes"] > 0

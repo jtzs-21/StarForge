@@ -1,12 +1,171 @@
 """QA 的单文档一致性、作用域和失效契约。"""
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from types import SimpleNamespace
+
 import pytest
 from starforge.core import cache as C
 from starforge.config import settings
+from starforge.orchestration import multiagent as MA
+from starforge.sources import memory as M
+
+
+@pytest.fixture
+def memory_node(redis_cache, monkeypatch, tmp_path):
+    """真实检索与删除流程，使用临时 SQLite 和合成的召回结果。"""
+    rows = [{"id": "r1", "text": "合成旧条目", "topic": "合成主题",
+             "created_at": None, "metadata": {"sources": ["https://example.invalid/1"]},
+             "cosine": 0.9, "sparse_rank": None, "rank_score": 0.03}]
+
+    def delete(*args):
+        count = len(rows)
+        rows.clear()
+        return count
+
+    monkeypatch.setattr(M, "DB_PATH", tmp_path / "memory.db")
+    monkeypatch.setattr(M, "hybrid_recall", lambda *a, **k: list(rows))
+    monkeypatch.setattr(M.store, "get_client", lambda: SimpleNamespace(has_collection=lambda _: True))
+    monkeypatch.setattr(M.store, "delete_by_expr", delete)
+
+    def load(request="合成问题"):
+        state = MA.AgentState(request=request, user_id="u")
+        return MA.load_memory_node(state)["memory_text"]
+
+    return load
+
+
+@pytest.mark.parametrize("request_text", ["合成问题", "相似问法"])
+def test_qa_misses_on_first_request_after_redis_recovers(
+    memory_node, redis_cache, monkeypatch, request_text,
+):
+    r, _ = redis_cache
+    assert memory_node() == "- 合成旧条目"
+    with monkeypatch.context() as offline:
+        offline.setattr(C, "_get_redis", lambda: None)
+        assert M.delete_research("合成主题") == 1
+    assert M.memory_generation() == 1
+    assert any(key.startswith(C._prefix() + "qa:") for key in r.data)
+    assert memory_node(request_text) == ""
+
+
+def test_slow_retrieval_cannot_refill_qa_after_delete(memory_node, monkeypatch):
+    started, release = Event(), Event()
+    recall = M.hybrid_recall
+
+    def delayed_recall(*args, **kwargs):
+        snapshot = recall(*args, **kwargs)
+        if snapshot:
+            started.set()
+            assert release.wait(timeout=5)
+        return snapshot
+
+    monkeypatch.setattr(M, "hybrid_recall", delayed_recall)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delayed = pool.submit(memory_node)
+        try:
+            assert started.wait(timeout=5)
+            assert M.delete_research("合成主题") == 1
+        finally:
+            release.set()
+        delayed.result(timeout=5)
+
+    assert memory_node() == ""
+    assert memory_node("相似问法") == ""
+
+
+def test_qa_write_overlapping_delete_cannot_overwrite_fresh_entry(
+    memory_node, redis_cache, monkeypatch,
+):
+    r, _ = redis_cache
+    write = r.eval
+    fresh = {**M.hybrid_recall()[0], "topic": "新主题", "text": "合成新条目"}
+
+    def write_after_delete(script, numkeys, key, *args):
+        if key.startswith(C._prefix() + "qa:"):
+            monkeypatch.setattr(r, "eval", write)
+            assert M.delete_research("合成主题") == 1
+            monkeypatch.setattr(M, "hybrid_recall", lambda *a, **k: [fresh])
+            assert memory_node() == "- 合成新条目"
+        return write(script, numkeys, key, *args)
+
+    monkeypatch.setattr(r, "eval", write_after_delete)
+    memory_node()
+
+    assert memory_node() == "- 合成新条目"
+    assert memory_node("相似问法") == "- 合成新条目"
+
+
+@pytest.mark.parametrize("request_text", ["合成问题", "相似问法"])
+def test_qa_rejects_legacy_records_at_initial_revision(
+    memory_node, redis_cache, monkeypatch, request_text,
+):
+    r, _ = redis_cache
+    monkeypatch.setattr(M, "hybrid_recall", lambda *a, **k: [])
+    assert M.memory_generation() == 0
+    r.data[C._record_key("qa", "u", "合成问题")] = {
+        "kind": "qa", "scope": C._key_hash("u"), "has_vector": "1",
+        "emb": C._vector("合成问题"), "topics": C._key_hash("合成主题"),
+        "body": json.dumps({"query": "合成问题", "memory_text": "旧版缓存正文",
+                            "old_memory": "", "old_topic": "", "topics": ["合成主题"]}),
+    }
+
+    assert memory_node(request_text) == ""
+
+
+@pytest.mark.parametrize("request_text", ["合成问题", "相似问法"])
+def test_qa_is_skipped_when_deletion_revision_is_unavailable(
+    memory_node, monkeypatch, tmp_path, request_text,
+):
+    assert memory_node() == "- 合成旧条目"
+    monkeypatch.setattr(M, "DB_PATH", tmp_path / "missing" / "memory.db")
+
+    assert memory_node(request_text) == ""
+
+
+def test_retrieval_started_without_revision_does_not_write_qa(memory_node, monkeypatch):
+    generations = M._generations
+    available = False
+
+    def read_generations():
+        if not available:
+            raise sqlite3.OperationalError("database is locked")
+        return generations()
+
+    def search(*args, **kwargs):
+        nonlocal available
+        if available:
+            return []
+        available = True
+        return [{"entity": {"topic": "合成主题", "text": "合成回退条目", "sources": [],
+                            "semantic_score": 0.9}, "score": 0.9, "rank_score": 0.03}]
+
+    monkeypatch.setattr(M, "_generations", read_generations)
+    monkeypatch.setattr(MA, "search_research", search)
+    assert memory_node() == "- 合成回退条目"
+    assert M.memory_generation() == 0
+    assert memory_node("相似问法") == ""
+
+
+def test_qa_rechecks_revision_if_cache_read_overlaps_delete(memory_node, redis_cache, monkeypatch):
+    r, _ = redis_cache
+    assert memory_node() == "- 合成旧条目"
+    hget = r.hget
+
+    def read_and_delete(key, field):
+        raw = hget(key, field)
+        if raw is not None and field == "body" and key.startswith(C._prefix() + "qa:"):
+            assert M.delete_research("合成主题") == 1
+        return raw
+
+    monkeypatch.setattr(r, "hget", read_and_delete)
+    assert memory_node() == ""
 
 
 def test_qa_has_one_authoritative_document(redis_cache):
     r, _ = redis_cache
-    C.qa_set("u", "问题", "长" * 2000, old_topic="旧主题", topics=["主题"])
+    C.qa_set("u", "问题", "长" * 2000, old_topic="旧主题", topics=["主题"], deletion_revision=0)
     assert len(r.data) == 1
     row = next(iter(r.data.values()))
     assert "ref" not in row
@@ -16,10 +175,10 @@ def test_qa_has_one_authoritative_document(redis_cache):
 
 
 def test_qa_semantic_lookup_is_scoped_to_user(redis_cache):
-    C.qa_set("u1", "原问题", "自己的记忆")
-    C.qa_set("u2", "另一个问题", "别人的记忆")
-    assert C.qa_get("u1", "新问法")["memory_text"] == "自己的记忆"
-    assert C.qa_get("u3", "原问题") is None
+    C.qa_set("u1", "原问题", "自己的记忆", deletion_revision=0)
+    C.qa_set("u2", "另一个问题", "别人的记忆", deletion_revision=0)
+    assert C.qa_get("u1", "新问法", deletion_revision=0)["memory_text"] == "自己的记忆"
+    assert C.qa_get("u3", "原问题", deletion_revision=0) is None
 
 
 def test_search_cache_is_also_scoped(redis_cache):
@@ -29,28 +188,28 @@ def test_search_cache_is_also_scoped(redis_cache):
 
 
 def test_qa_respects_semantic_threshold(redis_cache, monkeypatch):
-    C.qa_set("u", "原问题", "正文")
+    C.qa_set("u", "原问题", "正文", deletion_revision=0)
     monkeypatch.setattr(C, "_embed", lambda q: [0.0, 1.0, 0.0])
-    assert C.qa_get("u", "无关问题", 0.7) is None
-    assert C.qa_get("u", "无关问题", 0.0)["sim"] == pytest.approx(0.0)
+    assert C.qa_get("u", "无关问题", 0.7, deletion_revision=0) is None
+    assert C.qa_get("u", "无关问题", 0.0, deletion_revision=0)["sim"] == pytest.approx(0.0)
 
 
 def test_invalidation_deletes_body_and_vector_together(redis_cache):
     r, _ = redis_cache
-    C.qa_set("u", "问题一", "失效的正文", topics=["木星,大红斑"])
-    C.qa_set("u", "问题二", "保留的正文", old_topic="土星")
+    C.qa_set("u", "问题一", "失效的正文", topics=["木星,大红斑"], deletion_revision=0)
+    C.qa_set("u", "问题二", "保留的正文", old_topic="土星", deletion_revision=0)
     C.invalidate_qa_for_topic("木星,大红斑")
     assert len(r.data) == 1
-    assert C.qa_get("u", "问题一")["memory_text"] == "保留的正文"
+    assert C.qa_get("u", "问题一", deletion_revision=0)["memory_text"] == "保留的正文"
     C.invalidate_qa_for_topic("土星")
     assert r.data == {}
-    assert C.qa_get("u", "问题一") is None
+    assert C.qa_get("u", "问题一", deletion_revision=0) is None
 
 
 def test_invalidation_falls_back_to_bounded_maintenance(redis_cache, monkeypatch):
     r, _ = redis_cache
     for n in range(140):
-        C.qa_set("u", f"问题{n}", "正文", topics=["主题"])
+        C.qa_set("u", f"问题{n}", "正文", topics=["主题"], deletion_revision=0)
     monkeypatch.setattr(C, "_get_index", lambda: None)
     C.invalidate_qa_for_topic("主题")
     assert not r.data
@@ -60,26 +219,26 @@ def test_invalidation_falls_back_to_bounded_maintenance(redis_cache, monkeypatch
 
 def test_embedding_failure_replaces_old_vector_atomically(redis_cache, monkeypatch):
     r, _ = redis_cache
-    C.qa_set("u", "问题", "旧正文")
+    C.qa_set("u", "问题", "旧正文", deletion_revision=0)
     def fail(_):
         raise RuntimeError("embedding down")
     monkeypatch.setattr(C, "_embed", fail)
-    C.qa_set("u", "问题", "新正文")
+    C.qa_set("u", "问题", "新正文", deletion_revision=0)
     row = next(iter(r.data.values()))
     assert row["has_vector"] == "0" and "emb" not in row
-    assert C.qa_get("u", "问题")["memory_text"] == "新正文"
-    assert C.qa_get("u", "类似问题") is None
+    assert C.qa_get("u", "问题", deletion_revision=0)["memory_text"] == "新正文"
+    assert C.qa_get("u", "类似问题", deletion_revision=0) is None
 
 
 def test_changed_model_or_policy_cannot_hit_old_cache(redis_cache, monkeypatch):
-    C.qa_set("u", "问题", "正文")
+    C.qa_set("u", "问题", "正文", deletion_revision=0)
     monkeypatch.setattr(settings, "redis_cache_version", "next")
-    assert C.qa_get("u", "问题") is None
+    assert C.qa_get("u", "问题", deletion_revision=0) is None
 
 
 def test_clearing_cache_includes_old_vectors_and_preserves_sessions(redis_cache):
     r, _ = redis_cache
-    C.qa_set("u", "问题", "正文")
+    C.qa_set("u", "问题", "正文", deletion_revision=0)
     r.data.update({"qa:old": "x", "qavec:old": {}, "semantic:old": "x",
                    "mem:old": "x", "checkpoint:keep": "session"})
     assert C.clear_caches() == 5
@@ -88,7 +247,7 @@ def test_clearing_cache_includes_old_vectors_and_preserves_sessions(redis_cache)
 
 def test_clearing_cache_preserves_coordination_keys_and_other_namespaces(redis_cache):
     r, _ = redis_cache
-    C.qa_set("u", "问题", "记忆")
+    C.qa_set("u", "问题", "记忆", deletion_revision=0)
     C.semantic_set("问题", "搜索", 60)
     previous = C._prefix().replace(C._fingerprint(), "previous")
     r.data[previous + "qa:user:query"] = {"body": "old version"}

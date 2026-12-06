@@ -19,6 +19,8 @@ export interface Message {
   error?: string
   /** 用户自己按了停止 */
   stopped?: boolean
+  /** 助手轮次的检查点结果。旧记录可能缺少此字段。 */
+  disposition?: 'confirmed' | 'uncommitted' | 'unresolved'
   /** 本次打开页面期间的处理详情；不写入 localStorage。 */
   progress?: ResponseProgress
 }

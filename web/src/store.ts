@@ -123,12 +123,26 @@ export async function removeSession(id: string): Promise<void> {
   }
 }
 
+function hasUnresolvedTurn(messages: Message[]): boolean {
+  // Older clients could persist the question before receiving its answer.
+  if (messages.at(-1)?.role === 'user') return true
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (message.role !== 'assistant') continue
+    if (message.disposition === 'confirmed') return false
+    if (message.disposition === 'unresolved') return true
+    if (message.disposition === undefined && (message.error || message.stopped || !message.content)) return true
+  }
+  return false
+}
+
 function replayHistory(prefix: Message[]): Pick<Message, 'role' | 'content'>[] {
   const pairs: Message[][] = []
   for (let i = 0; i + 1 < prefix.length; i++) {
     const user = prefix[i], assistant = prefix[i + 1]
-    if (user.role === 'user' && assistant.role === 'assistant' && user.content && assistant.content
-        && !assistant.error && !assistant.stopped) {
+    const confirmed = assistant.disposition === 'confirmed'
+      || (assistant.disposition === undefined && !assistant.error && !assistant.stopped)
+    if (user.role === 'user' && assistant.role === 'assistant' && user.content && assistant.content && confirmed) {
       pairs.push([user, assistant])
       i++
     }
@@ -175,12 +189,14 @@ async function runAsk(text: string, options: {
   const prefix = explicitHistory ?? (replaceAt !== undefined
     ? s.messages.slice(0, replaceAt) : appendUser ? s.messages : s.messages.slice(0, -1))
   const replayKey = pendingReplayKey(s.id)
-  const replayWasPending = sessionStorage.getItem(replayKey) !== null
-  const history = explicitHistory !== undefined || replaceAt !== undefined
-    || replayWasPending || prefix.some(m => m.error || m.stopped)
+  const markerWasPending = sessionStorage.getItem(replayKey) !== null
+  const replayWasPending = markerWasPending || hasUnresolvedTurn(s.messages)
+  const history = explicitHistory !== undefined || replaceAt !== undefined || replayWasPending
     ? replayHistory(prefix) : undefined
   const question: Message = reuseQuestion && replaceAt !== undefined
     ? s.messages[replaceAt] : { role: 'user', content: text, ts: Date.now() }
+  // Keep in-flight uncertainty across reload, before any response can arrive.
+  if (!markerWasPending) sessionStorage.setItem(replayKey, '1')
   if (replaceAt === undefined) {
     if (appendUser) {
       s.messages.push(question)
@@ -189,9 +205,6 @@ async function runAsk(text: string, options: {
     }
   } else {
     state.replacement = { threadId: s.id, messages: [...prefix, question] }
-    // A disconnect can lose the commit acknowledgement. The next request
-    // should replay the retained timeline, including after a reload.
-    if (!replayWasPending) sessionStorage.setItem(replayKey, '1')
   }
   const messages = state.replacement?.messages ?? s.messages
 
@@ -210,7 +223,9 @@ async function runAsk(text: string, options: {
 
   // 从响应式会话读取占位消息，确保后续更新触发渲染。
   const idx = messages.length
-  messages.push({ role: 'assistant', content: '', ts: Date.now(), progress: createProgress() })
+  messages.push({
+    role: 'assistant', content: '', ts: Date.now(), disposition: 'unresolved', progress: createProgress(),
+  })
   const progress = messages[idx].progress!
   let pendingText = ''
   let renderTimer: ReturnType<typeof setTimeout> | undefined
@@ -315,13 +330,13 @@ async function runAsk(text: string, options: {
   } finally {
     flushText()
     const answer = messages[idx]
+    answer.disposition = completed ? 'confirmed' : definitelyRejected ? 'uncommitted' : 'unresolved'
     finishProgress(progress, state.stopped ? 'stopped' : answer.error || !completed ? 'error' : 'complete')
     if (replaceAt !== undefined) {
       if (completed) {
         s.messages.splice(0, s.messages.length, ...messages)
         s.stats = st
       } else {
-        if (definitelyRejected && !replayWasPending) sessionStorage.removeItem(replayKey)
         state.askError = answer.error || '本次修改未完成，已保留原会话'
         state.askErrorThreadId = s.id
         state.askPartial = answer.content
@@ -333,14 +348,12 @@ async function runAsk(text: string, options: {
     state.stopped = false
     state.hasContent = false
     abortC = null
-    if (completed && !answer.error) {
-      state.expired[s.id] = false
-      sessionStorage.removeItem(replayKey)
-    }
+    if (completed) state.expired[s.id] = false
     if (replaceAt === undefined || completed) {
       s.ts = Date.now()
       persist()
     }
+    if (completed || (definitelyRejected && !replayWasPending)) sessionStorage.removeItem(replayKey)
   }
 }
 

@@ -7,7 +7,7 @@ import os
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -516,30 +516,25 @@ def delete_research(topic: str) -> int:
 
 
 
-def _get_profile_db() -> sqlite3.Connection:
-    """获取画像库连接（user_profile 表）。"""
-    conn = sqlite3.connect(str(DB_PATH))
-    try:
+@contextmanager
+def _profile_transaction():
+    """画像迁移、校验和写入都在取得共享 SQLite 写锁后执行。"""
+    with closing(sqlite3.connect(str(DB_PATH))) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         columns = conn.execute("PRAGMA table_info(user_profile)").fetchall()
-        if _profile_primary_key(columns) == ["user_id", "key"]:
-            return conn
-        with conn:
-            conn.execute("BEGIN IMMEDIATE")
+        if not columns:
             _profile_table(conn)
-            # 另一个进程可能已在等待写锁期间完成迁移。
-            columns = conn.execute("PRAGMA table_info(user_profile)").fetchall()
-            if _profile_primary_key(columns) != ["user_id", "key"]:
-                conn.execute("ALTER TABLE user_profile RENAME TO user_profile_legacy")
-                _profile_table(conn)
-                scope = ("COALESCE(user_id, 'starforge')" if any(r[1] == "user_id" for r in columns)
-                         else "'starforge'")
-                conn.execute(f"""INSERT INTO user_profile (user_id, key, value, updated_at)
-                                 SELECT {scope}, key, value, updated_at FROM user_profile_legacy""")
-                conn.execute("DROP TABLE user_profile_legacy")
-        return conn
-    except BaseException:
-        conn.close()
-        raise
+        elif _profile_primary_key(columns) != ["user_id", "key"]:
+            conn.execute("ALTER TABLE user_profile RENAME TO user_profile_legacy")
+            _profile_table(conn)
+            scope = ("COALESCE(user_id, 'starforge')" if any(r[1] == "user_id" for r in columns)
+                     else "'starforge'")
+            conn.execute(f"""INSERT INTO user_profile (user_id, key, value, updated_at)
+                             SELECT {scope}, key, value, updated_at FROM user_profile_legacy""")
+            conn.execute("DROP TABLE user_profile_legacy")
+        conn.execute("""CREATE TABLE IF NOT EXISTS profile_revision (
+                            user_id TEXT NOT NULL PRIMARY KEY, version INTEGER NOT NULL)""")
+        yield conn
 
 
 def _profile_primary_key(columns: list[tuple]) -> list[str]:
@@ -555,50 +550,82 @@ def _profile_table(conn: sqlite3.Connection) -> None:
                         PRIMARY KEY (user_id, key))""")
 
 
+def _open_profile_reader() -> sqlite3.Connection | None:
+    path = DB_PATH.resolve()
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return None
+    return sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)
+
+
+def _profile_revision(conn: sqlite3.Connection, user_id: str) -> int:
+    row = conn.execute("SELECT version FROM profile_revision WHERE user_id = ?", (user_id,)).fetchone()
+    return int(row[0]) if row else 0
+
+
+def profile_generation(user_id: str) -> int:
+    """读取用户画像删除版本，未初始化的库为 0。"""
+    reader = _open_profile_reader()
+    if reader is None:
+        return 0
+    with closing(reader) as conn:
+        conn.execute("BEGIN")
+        if not conn.execute("PRAGMA table_info(profile_revision)").fetchall():
+            return 0
+        return _profile_revision(conn, user_id)
+
+
 def save_profile(key: str, value: str, user_id: str = USER_ID) -> None:
     """存一条用户画像（如家乡/兴趣）。"""
     save_profiles([(key, value)], user_id=user_id)
 
 
-def save_profiles(fields: list[tuple[str, str]], user_id: str = USER_ID) -> None:
+def save_profiles(fields: list[tuple[str, str]], user_id: str = USER_ID, *,
+                  expected_revision: int | None = None) -> None:
     """同一轮的画像字段在一个事务中提交。"""
     if not fields:
         return
-    conn = _get_profile_db()
-    try:
-        with conn:
-            updated_at = time.time()
-            conn.executemany(
-                "REPLACE INTO user_profile (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
-                [(user_id, key, value, updated_at) for key, value in fields],
-            )
-    finally:
-        conn.close()
+    with _profile_transaction() as conn:
+        if expected_revision is not None and _profile_revision(conn, user_id) != expected_revision:
+            return
+        updated_at = time.time()
+        conn.executemany(
+            "REPLACE INTO user_profile (user_id, key, value, updated_at) VALUES (?, ?, ?, ?)",
+            [(user_id, key, value, updated_at) for key, value in fields],
+        )
 
 
 def load_profiles(user_id: str = USER_ID) -> list[dict]:
-    """返回全部用户画像，如 [{"key": "家乡", "value": "武汉"}, ...]。"""
-    conn = _get_profile_db()
-    try:
-        rows = conn.execute(
-            "SELECT key, value FROM user_profile WHERE user_id = ?", (user_id,)
-        ).fetchall()
-    finally:
-        conn.close()
+    """以只读快照兼容历史表，遇到 SQLite 锁冲突立即返回异常。"""
+    reader = _open_profile_reader()
+    if reader is None:
+        return []
+    with closing(reader) as conn:
+        conn.execute("BEGIN")  # 表结构与数据同一快照，避免读到迁移前后的混合状态。
+        columns = conn.execute("PRAGMA table_info(user_profile)").fetchall()
+        if not columns:
+            return []
+        if _profile_primary_key(columns) == ["user_id", "key"]:
+            rows = conn.execute("SELECT key, value FROM user_profile WHERE user_id = ?", (user_id,)).fetchall()
+        elif any(row[1] == "user_id" for row in columns):
+            rows = conn.execute("SELECT key, value FROM user_profile WHERE COALESCE(user_id, 'starforge') = ?",
+                                (user_id,)).fetchall()
+        elif user_id == "starforge":
+            rows = conn.execute("SELECT key, value FROM user_profile").fetchall()
+        else:
+            return []
     return [{"key": r[0], "value": r[1]} for r in rows]
 
 
 def delete_profile(key: str, user_id: str = USER_ID) -> int:
     """删掉一条用户画像，返回删除行数（0 = 这个 key 本来就不在）。"""
-    conn = _get_profile_db()
-    try:
-        with conn:
-            cur = conn.execute(
-                "DELETE FROM user_profile WHERE user_id = ? AND key = ?", (user_id, key)
-            )
-        return cur.rowcount
-    finally:
-        conn.close()
+    with _profile_transaction() as conn:
+        deleted = conn.execute("DELETE FROM user_profile WHERE user_id = ? AND key = ?", (user_id, key)).rowcount
+        # 即使当前没有该字段，也禁止先前轮次排队中的画像恢复它。
+        conn.execute("""INSERT INTO profile_revision (user_id, version) VALUES (?, 1)
+                        ON CONFLICT(user_id) DO UPDATE SET version = version + 1""", (user_id,))
+        return deleted
 
 
 

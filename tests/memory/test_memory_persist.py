@@ -90,7 +90,7 @@ def test_profile_updater_skips_when_off(monkeypatch):
     pending = []
     monkeypatch.setattr(ma, "defer_turn_effect", pending.append)
     monkeypatch.setattr(ma, "_MEMORY_PERSIST", False)
-    ma.profile_updater_node(ma.AgentState(profiles=[{"key": "家乡", "value": "武汉"}]))
+    ma.profile_updater_node(ma.AgentState(profile_revision=0, profiles=[{"key": "家乡", "value": "武汉"}]))
     assert pending == []
 
 

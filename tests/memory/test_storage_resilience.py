@@ -4,6 +4,7 @@ import multiprocessing as mp
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 
 import pytest
 
@@ -28,6 +29,10 @@ def test_legacy_profile_migration(db, with_user):
             conn.execute("ALTER TABLE user_profile ADD COLUMN user_id TEXT DEFAULT 'starforge'")
             conn.execute("UPDATE user_profile SET user_id='legacy'")
     old_scope = 'legacy' if with_user else 'starforge'
+    assert M.load_profiles(old_scope) == [{'key': 'interest', 'value': 'astronomy'}]
+    assert M.load_profiles('other') == []
+    with closing(sqlite3.connect(db)) as conn:
+        assert [row[1] for row in conn.execute('PRAGMA table_info(user_profile)') if row[5]] == ['key']
     M.save_profile('interest', 'geology', user_id='other')
     assert M.load_profiles(old_scope) == [{'key': 'interest', 'value': 'astronomy'}]
     assert M.load_profiles('other') == [{'key': 'interest', 'value': 'geology'}]
@@ -40,9 +45,86 @@ def test_optional_profile_update_is_atomic_and_nonfatal(db, caplog):
     with sqlite3.connect(db) as conn:
         conn.execute("""CREATE TRIGGER reject_field BEFORE INSERT ON user_profile
                         WHEN NEW.key = 'rejected' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END""")
-    MA._persist_profile([('existing', 'new'), ('rejected', 'value')], 'test', ('request', 'thread'))
+    MA._persist_profile([('existing', 'new'), ('rejected', 'value')], 'test', ('request', 'thread'), 0)
     assert M.load_profiles('test') == [{'key': 'existing', 'value': 'old'}]
     assert 'synthetic failure' in caplog.text
+
+
+def test_profile_reader_on_missing_file_does_not_create_database(db):
+    assert M.load_profiles('test') == []
+    assert M.profile_generation('test') == 0
+    assert not db.exists()
+
+
+def test_direct_profile_prompt_degrades_on_exclusive_sqlite_lock(db, caplog):
+    M.save_profile('interest', 'astronomy', 'test')
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute('BEGIN EXCLUSIVE')
+        assert MA._profile_context({'user_id': 'test'}) == ''
+    assert 'database is locked' in caplog.text
+    assert 'astronomy' in MA._profile_context({'user_id': 'test'})
+
+
+def _save_profiles_after_lock_conflict(path, channel):
+    M.DB_PATH = path
+    observed = M.profile_generation('waiting')
+    real_connect = sqlite3.connect
+
+    class WaitForDelete(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == 'BEGIN IMMEDIATE':
+                super().execute('PRAGMA busy_timeout=0')
+                try:
+                    super().execute(sql)
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                        raise
+                    channel.send('busy')
+                    assert channel.poll(10) and channel.recv() == 'deleted'
+                else:
+                    raise AssertionError('profile writer did not meet the independent SQLite lock')
+            return super().execute(sql, *args)
+
+    sqlite3.connect = lambda *a, **kw: real_connect(*a, **kw, factory=WaitForDelete)
+    try:
+        M.save_profiles([('interest', 'stale'), ('extra', 'stale')], 'waiting', expected_revision=observed)
+        channel.send('done')
+    finally:
+        channel.close()
+
+
+def test_profile_delete_fences_another_process_already_waiting_for_sqlite(db):
+    M.save_profile('interest', 'old', 'waiting')
+    M.save_profile('interest', 'other scope', 'other')
+    ctx = mp.get_context('spawn')
+    parent, child = ctx.Pipe()
+    with parent, child, closing(sqlite3.connect(db)) as external_writer:
+        external_writer.execute('BEGIN IMMEDIATE')
+        process = ctx.Process(target=_save_profiles_after_lock_conflict, args=(db, child))
+        process.start()
+        try:
+            assert parent.poll(25) and parent.recv() == 'busy'
+            external_writer.rollback()
+            assert M.delete_profile('interest', 'waiting') == 1
+            parent.send('deleted')
+            assert parent.poll(10) and parent.recv() == 'done'
+            assert M.load_profiles('waiting') == []
+            assert M.load_profiles('other') == [{'key': 'interest', 'value': 'other scope'}]
+        finally:
+            process.join(5)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+
+
+def test_profile_delete_of_absent_key_fences_pending_write_only_in_its_scope(db):
+    expected = M.profile_generation('target')
+    other = M.profile_generation('other')
+    assert M.delete_profile('interest', 'target') == 0
+    M.save_profiles([('interest', 'stale')], 'target', expected_revision=expected)
+    M.save_profiles([('interest', 'unaffected')], 'other', expected_revision=other)
+    assert M.load_profiles('target') == []
+    assert M.load_profiles('other') == [{'key': 'interest', 'value': 'unaffected'}]
 
 
 def test_memory_mutation_holds_shared_sqlite_writer(db, monkeypatch):

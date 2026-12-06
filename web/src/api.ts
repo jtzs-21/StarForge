@@ -141,11 +141,13 @@ export async function* askStream(
   }
 }
 
+export const THREADS_EXIST_BATCH_SIZE = 100
+
 export async function threadsExist(ids: string[]): Promise<Record<string, boolean>> {
   if (!ids.length) return {}
   const resp = await checked(await fetch('/api/ask/threads/exists', {
     method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ thread_ids: ids.slice(0, 100) }),
+    body: JSON.stringify({ thread_ids: ids }),
   }))
   const data = await resp.json() as { exists: Record<string, boolean> }
   return data.exists ?? {}

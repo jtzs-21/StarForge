@@ -15,7 +15,7 @@ from langchain_deepseek import ChatDeepSeek
 
 from starforge.config import settings
 from starforge.orchestration.chatbot_model import ChatbotDeepSeek
-from starforge.orchestration.context import RemoveDuplicateSearchCacheEdit
+from starforge.orchestration.context import DeduplicateSearchResultsEdit
 from starforge.middleware.logger import make_model_log, tool_monitor, usage_log
 from starforge.middleware.safety import safety_middleware
 from starforge.sources.memory import DURABLE_ONLY_RULE
@@ -184,8 +184,8 @@ def _build_middleware(enable_search: bool, route: str):
         # 工具循环里旧的工具结果会一直堆在上下文里：超阈值就清掉最老的几轮，保留最近 3 个。
         ContextEditingMiddleware(edits=[
             ClearToolUsesEdit(trigger=settings.context_tool_trigger_tokens, keep=3),
-            # 裁剪后只根据模型仍能看到的工具正文移除重复的缓存参考。
-            RemoveDuplicateSearchCacheEdit(),
+            # 裁剪后只引用模型仍能看到的完整搜索结果。
+            DeduplicateSearchResultsEdit(),
         ]),
         # fetch 不再单独限次：提示词已说明「搜索结果自带正文」，抓取只在用户给链接时发生，
         # 再叠一层硬上限只会让正当的补抓被截断。

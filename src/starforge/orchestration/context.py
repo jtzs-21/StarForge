@@ -25,22 +25,31 @@ _SEARCH_CACHE_RE = re.compile(
 )
 
 
-class RemoveDuplicateSearchCacheEdit:
-    """当模型仍能看到完整搜索结果时，移除系统提示中的同一份缓存参考。"""
+class DeduplicateSearchResultsEdit:
+    """按当前模型输入保留完整搜索正文，并保留每次工具调用的配对。"""
 
     def apply(self, messages: list[AnyMessage], *, count_tokens) -> None:
-        search_results: set[str] = set()
-        for message in messages:
-            if (isinstance(message, ToolMessage) and message.name == "search_web"
-                    and message.status == "success" and isinstance(message.content, str)):
-                result = _SEARCH_RESULT_RE.fullmatch(message.content)
-                if result:
-                    search_results.add(result["body"])
-        if not search_results:
+        first_calls: dict[str, str] = {}
+        for index, message in enumerate(messages):
+            if (not isinstance(message, ToolMessage) or message.name != "search_web"
+                    or message.status != "success" or not isinstance(message.content, str)):
+                continue
+            result = _SEARCH_RESULT_RE.fullmatch(message.content)
+            if result is None:
+                continue
+            body = result["body"]
+            first_call = first_calls.get(body)
+            if first_call is None:
+                first_calls[body] = message.tool_call_id
+            else:
+                reference = f"本次搜索返回的资料与工具调用 {first_call} 相同。正文和来源见该调用的工具结果。"
+                messages[index] = message.model_copy(update={"content": reference})
+
+        if not first_calls:
             return
 
         def replace_if_repeated(match: re.Match[str]) -> str:
-            return "" if match["body"] in search_results else match[0]
+            return "" if match["body"] in first_calls else match[0]
 
         for index, message in enumerate(messages):
             if isinstance(message, SystemMessage) and isinstance(message.content, str):

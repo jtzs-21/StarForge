@@ -103,7 +103,48 @@ def test_researcher_model_receives_search_reference_once_after_tool_use(run_rese
     assert any("记忆正文" in msg.content for msg in followup if isinstance(msg, SystemMessage))
 
 
-def test_researcher_keeps_distinct_search_result_and_cached_context(run_researcher, monkeypatch):
+@pytest.mark.parametrize("trim_original", [False, True], ids=["two-searches", "original-trimmed"])
+def test_researcher_model_deduplicates_exact_and_semantic_tool_results(
+    run_researcher, monkeypatch, trim_original,
+):
+    assert C.semantic_get_stats(QUERY)[1]["mode"] == "exact_hit"
+    assert C.semantic_get_stats(REPHRASED)[1]["mode"] == "semantic_hit"
+    exact = {"name": "search_web", "args": {"query": QUERY}, "id": "search-original"}
+    rewritten = {"name": "search_web", "args": {"query": REPHRASED}, "id": "search-rewritten"}
+    calls = [[exact], [rewritten]]
+    if trim_original:
+        monkeypatch.setattr(settings, "context_tool_trigger_tokens", 1000)
+        fetches = []
+        for index in range(2):
+            url = f"https://example.invalid/after-search-{index}"
+            C.page_set(url, "合成页面正文" * 600, "fetch")
+            fetches.append({"name": "fetch_web_page", "args": {"url": url}, "id": f"page-{index}"})
+        calls.append(fetches)
+
+    inputs = run_researcher(*calls)
+    after_searches = inputs[2]
+    searches = [msg for msg in after_searches if isinstance(msg, ToolMessage)]
+    assert [(msg.name, msg.tool_call_id, msg.status) for msg in searches] == [
+        ("search_web", "search-original", "success"),
+        ("search_web", "search-rewritten", "success"),
+    ]
+    assert [(call["id"], call["args"]["query"])
+            for msg in after_searches if isinstance(msg, AIMessage) for call in msg.tool_calls] == [
+        ("search-original", QUERY), ("search-rewritten", REPHRASED),
+    ]
+    assert [sum(msg.content.count(SEARCH_TEXT) for msg in messages) for messages in inputs] == [1] * len(inputs)
+    assert SEARCH_TEXT in searches[0].content and 'source="search"' in searches[0].content
+    assert "search-original" in searches[1].content
+
+    if trim_original:
+        tools = [msg for msg in inputs[-1] if isinstance(msg, ToolMessage)]
+        assert [msg.tool_call_id for msg in tools] == ["search-original", "search-rewritten", "page-0", "page-1"]
+        assert tools[0].response_metadata["context_editing"]["cleared"]
+        assert SEARCH_TEXT in tools[1].content and 'source="search"' in tools[1].content
+
+
+@pytest.mark.parametrize("search_original_first", [False, True], ids=["cache-reference", "two-results"])
+def test_researcher_keeps_distinct_search_results(run_researcher, monkeypatch, search_original_first):
     query = "查证不同主题"
     monkeypatch.setattr(C, "_embed", lambda q: [0.0, 1.0, 0.0] if q == query else [1.0, 0.0, 0.0])
 
@@ -114,9 +155,12 @@ def test_researcher_keeps_distinct_search_result_and_cached_context(run_research
 
     monkeypatch.setattr(W, "_provider", lambda *args: object())
     monkeypatch.setattr(W, "FallbackProvider", lambda providers: SimpleNamespace(search=search))
-    _, followup = run_researcher([{"name": "search_web", "args": {"query": query}, "id": "search-new"}])
+    calls = [[{"name": "search_web", "args": {"query": query}, "id": "search-new"}]]
+    if search_original_first:
+        calls.insert(0, [{"name": "search_web", "args": {"query": QUERY}, "id": "search-original"}])
+    followup = run_researcher(*calls)[-1]
 
-    assert any(SEARCH_TEXT in msg.content for msg in followup if isinstance(msg, SystemMessage))
+    assert sum(msg.content.count(SEARCH_TEXT) for msg in followup) == 1
     tool = followup[-1]
     assert isinstance(tool, ToolMessage) and tool.tool_call_id == "search-new"
     assert "https://example.invalid/fresh" in tool.content and "新搜索补充信息" in tool.content

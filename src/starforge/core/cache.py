@@ -69,8 +69,8 @@ def _prefix() -> str:
 
 def _scope_tag(scope: str, deletion_revision: int | None = None) -> str:
     scope_hash = _key_hash(scope)
-    # 带删除版本的 QA 作用域与旧版作用域不同，复用现有 scope TAG 索引。
-    return scope_hash if deletion_revision is None else f"{scope_hash}_{deletion_revision}"
+    # 强一致检索生成的 QA 与旧格式隔离，复用现有 scope TAG 索引。
+    return scope_hash if deletion_revision is None else f"{scope_hash}_strong_{deletion_revision}"
 
 
 def _record_key(kind: str, scope: str, query: str, *, deletion_revision: int | None = None) -> str:

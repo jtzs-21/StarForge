@@ -55,7 +55,8 @@ def _search(client, method: str = "search", **kwargs):
     last: Exception | None = None
     for attempt in range(3):
         try:
-            return getattr(client, method)(**kwargs)
+            # 删除确认后才推进 SQLite 版本，随后开始的检索必须看见该次删除。
+            return getattr(client, method)(consistency_level="Strong", **kwargs)
         except Exception as exc:      # noqa: BLE001 —— 就是要把各种客户端异常都兜住
             last = exc
             if attempt < 2:

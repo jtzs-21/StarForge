@@ -6,10 +6,14 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from pymilvus import MilvusClient
+from pymilvus.client.grpc_handler import GrpcHandler
+from pymilvus.grpc_gen.common_pb2 import ConsistencyLevel
 from starforge.core import cache as C
 from starforge.config import settings
 from starforge.orchestration import multiagent as MA
 from starforge.sources import memory as M
+from starforge.sources import retrieval as R
 
 
 @pytest.fixture
@@ -98,20 +102,91 @@ def test_qa_write_overlapping_delete_cannot_overwrite_fresh_entry(
 
 
 @pytest.mark.parametrize("request_text", ["合成问题", "相似问法"])
+@pytest.mark.parametrize("revision_suffix", ["", "_0"], ids=["legacy", "bounded"])
 def test_qa_rejects_legacy_records_at_initial_revision(
-    memory_node, redis_cache, monkeypatch, request_text,
+    memory_node, redis_cache, monkeypatch, request_text, revision_suffix,
 ):
     r, _ = redis_cache
     monkeypatch.setattr(M, "hybrid_recall", lambda *a, **k: [])
     assert M.memory_generation() == 0
-    r.data[C._record_key("qa", "u", "合成问题")] = {
-        "kind": "qa", "scope": C._key_hash("u"), "has_vector": "1",
+    old_scope = C._key_hash("u") + revision_suffix
+    old_key = f"{C._prefix()}qa:{old_scope}:{C._key_hash('合成问题')}"
+    r.data[old_key] = {
+        "kind": "qa", "scope": old_scope, "has_vector": "1",
         "emb": C._vector("合成问题"), "topics": C._key_hash("合成主题"),
         "body": json.dumps({"query": "合成问题", "memory_text": "旧版缓存正文",
                             "old_memory": "", "old_topic": "", "topics": ["合成主题"]}),
     }
 
     assert memory_node(request_text) == ""
+
+
+def test_qa_cannot_refill_from_old_bounded_retrieval_cache(memory_node):
+    assert M.delete_research("合成主题") == 1
+    old_key = f"mem:{M.COLLECTION}:1:0:u:合成问题:10:False:0.75"
+    C.cache_set(old_key, [{
+        "entity": {"topic": "合成主题", "text": "已删除的合成条目", "sources": [],
+                   "semantic_score": 0.9}, "score": 0.9, "rank_score": 0.03,
+    }], ttl=60)
+
+    assert memory_node() == ""
+
+
+@pytest.mark.parametrize("hybrid", [True, False], ids=["hybrid", "bm25-fallback"])
+def test_post_delete_recall_caches_only_visible_rows(redis_cache, monkeypatch, tmp_path, hybrid):
+    # 模拟已有的 Bounded 集合：删除确认后，旧副本仍可返回被删条目。
+    # 保留真正的 PyMilvus 请求构造，仅替换 RPC 和搜索响应解包后的数据。
+    source = "https://example.invalid/synthetic"
+    kept = {"id": "keep", "distance": 0.9, "entity": {"text": "合成保留条目",
+            "metadata": {"topic": "保留主题", "sources": [source]}}}
+    removed = {"id": "delete", "distance": 0.95, "entity": {"text": "合成删除条目",
+               "metadata": {"topic": "合成主题", "sources": [source]}}}
+    requests = []
+    deleted = replica_current = False
+
+    def delete(*, collection_name, expression, **kwargs):
+        nonlocal deleted
+        assert collection_name == M.COLLECTION and expression == 'metadata["topic"] == "合成主题"'
+        deleted = True
+        return SimpleNamespace(primary_keys=[], delete_count=1, cost=0)
+
+    def execute(request, *_args, **_kwargs):
+        requests.append(request)
+        strong = (not request.use_default_consistency
+                  and request.consistency_level == ConsistencyLevel.Strong
+                  and request.guarantee_timestamp == 0)
+        return [[kept]] if deleted and (strong or replica_current) else [[removed, kept]]
+
+    def embed(_query):
+        if not hybrid:
+            raise RuntimeError("synthetic embedding unavailable")
+        return [0.1] * 4
+
+    handler = object.__new__(GrpcHandler)
+    handler.has_collection = lambda name, **kwargs: name == M.COLLECTION
+    handler.delete = delete
+    handler._execute_search = handler._execute_hybrid_search = execute
+    client = object.__new__(MilvusClient)
+    client._get_connection = lambda: handler
+    monkeypatch.setattr(R, "_embed", embed)
+    monkeypatch.setattr(M, "DB_PATH", tmp_path / "memory.db")
+    monkeypatch.setattr(M.store, "get_client", lambda: client)
+
+    assert M.delete_research("合成主题") == 1
+    assert M.memory_generation() == 1
+    query = "合成问题"
+    first = MA.load_memory_node(MA.AgentState(request=query, user_id="u"))["memory_text"]
+    replica_current = True
+    hits = M.search_research(query, user_id="u")
+    exact = MA.load_memory_node(MA.AgentState(request=query, user_id="u"))["memory_text"]
+    similar = MA.load_memory_node(MA.AgentState(request="相似问法", user_id="u"))["memory_text"]
+
+    assert [hit["entity"]["text"] for hit in hits] == ["合成保留条目"]
+    assert (first, exact, similar) == ("- 合成保留条目",) * 3
+    assert len(requests) == (2 if hybrid else 1)
+    all_requests = [req for request in requests for req in (request, *getattr(request, "requests", ()))]
+    assert all(not req.use_default_consistency and req.consistency_level == ConsistencyLevel.Strong
+               and req.guarantee_timestamp == 0 for req in all_requests)
 
 
 @pytest.mark.parametrize("request_text", ["合成问题", "相似问法"])
